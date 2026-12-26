@@ -11,4 +11,3 @@ workspace = true
 [dependencies]
 loro.workspace = true
 tgtrunk-model = { path = "../tgtrunk-model" }
-uuid.workspace = true

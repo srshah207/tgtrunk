@@ -17,10 +17,16 @@ const TREE_CONTAINER: &str = "fs_tree";
 const KIND_DIR: &str = "dir";
 const KIND_FILE: &str = "file";
 
+struct StoreState {
+    doc: LoroDoc,
+    // Keeps NodeId -> TreeID lookups O(1) across mutations and snapshots.
+    node_index: HashMap<NodeId, TreeID>,
+}
+
 /// CRDT-backed metadata store using `loro::LoroTree` under container `"fs_tree"`.
 pub struct LoroMetadataStore {
     // Mutex serializes multi-step tree queries/mutations across `&self` port calls.
-    doc: Mutex<LoroDoc>,
+    state: Mutex<StoreState>,
 }
 
 impl LoroMetadataStore {
@@ -28,7 +34,10 @@ impl LoroMetadataStore {
         let doc = LoroDoc::new();
         doc.set_peer_id(peer_id).map_err(meta_err)?;
         Ok(Self {
-            doc: Mutex::new(doc),
+            state: Mutex::new(StoreState {
+                doc,
+                node_index: HashMap::new(),
+            }),
         })
     }
 
@@ -36,13 +45,14 @@ impl LoroMetadataStore {
         let doc = LoroDoc::new();
         doc.set_peer_id(peer_id).map_err(meta_err)?;
         doc.import(bytes).map_err(meta_err)?;
+        let node_index = rebuild_node_index(&doc)?;
         Ok(Self {
-            doc: Mutex::new(doc),
+            state: Mutex::new(StoreState { doc, node_index }),
         })
     }
 
-    fn lock_doc(&self) -> Result<MutexGuard<'_, LoroDoc>, TgTrunkError> {
-        self.doc
+    fn lock_state(&self) -> Result<MutexGuard<'_, StoreState>, TgTrunkError> {
+        self.state
             .lock()
             .map_err(|err| TgTrunkError::Metadata(format!("metadata lock poisoned: {err}")))
     }
@@ -50,52 +60,65 @@ impl LoroMetadataStore {
 
 impl MetadataStore for LoroMetadataStore {
     fn export_snapshot(&self) -> Result<Vec<u8>, TgTrunkError> {
-        self.lock_doc()?
+        self.lock_state()?
+            .doc
             .export(ExportMode::Snapshot)
             .map_err(meta_err)
     }
 
     fn export_delta_since(&self, vv_bytes: &[u8]) -> Result<Vec<u8>, TgTrunkError> {
         let vv = VersionVector::decode(vv_bytes).map_err(meta_err)?;
-        self.lock_doc()?
+        self.lock_state()?
+            .doc
             .export(ExportMode::updates(&vv))
             .map_err(meta_err)
     }
 
     fn version_vector(&self) -> Vec<u8> {
-        self.lock_doc()
-            .map(|doc| doc.oplog_vv().encode())
+        self.lock_state()
+            .map(|state| state.doc.oplog_vv().encode())
             .unwrap_or_default()
     }
 
     fn import_bytes(&self, bytes: &[u8]) -> Result<(), TgTrunkError> {
-        self.lock_doc()?.import(bytes).map(|_| ()).map_err(meta_err)
+        let mut state = self.lock_state()?;
+        state.doc.import(bytes).map_err(meta_err)?;
+        state.node_index = rebuild_node_index(&state.doc)?;
+        Ok(())
     }
 
     fn upsert_dir(&self, rel_path: &RelPath) -> Result<NodeId, TgTrunkError> {
-        let doc = self.lock_doc()?;
+        let mut state = self.lock_state()?;
+        let StoreState { doc, node_index } = &mut *state;
         let tree = doc.get_tree(TREE_CONTAINER);
         let segments: Vec<&str> = rel_path.segments().collect();
-        let (_, last_id) = ensure_dir_chain(&tree, &segments)?;
+        let (_, last_id) = ensure_dir_chain(&tree, node_index, &segments)?;
         last_id.ok_or_else(|| TgTrunkError::Metadata("empty directory path".to_owned()))
     }
 
     fn upsert_file(&self, entry: &FileEntry) -> Result<NodeId, TgTrunkError> {
-        let doc = self.lock_doc()?;
+        let mut state = self.lock_state()?;
+        let StoreState { doc, node_index } = &mut *state;
         let tree = doc.get_tree(TREE_CONTAINER);
         let segments: Vec<&str> = entry.rel_path.segments().collect();
         let (file_name, parent_segments) = segments
             .split_last()
             .ok_or_else(|| TgTrunkError::Metadata("empty file path".to_owned()))?;
 
-        let (parent_tree_id, _) = ensure_dir_chain(&tree, parent_segments)?;
+        let (parent_tree_id, _) = ensure_dir_chain(&tree, node_index, parent_segments)?;
 
-        if let Some(existing_tree_id) = find_tree_id_by_node_id(&tree, &entry.node_id)? {
+        if let Some(&existing_tree_id) = node_index.get(&entry.node_id) {
+            let meta = tree.get_meta(existing_tree_id).map_err(meta_err)?;
+            if read_string(&meta, "kind")? != KIND_FILE {
+                return Err(TgTrunkError::Metadata(format!(
+                    "node '{}' is not a file",
+                    entry.node_id
+                )));
+            }
             if tree.parent(existing_tree_id) != Some(parent_tree_id) {
                 tree.mov(existing_tree_id, parent_tree_id)
                     .map_err(meta_err)?;
             }
-            let meta = tree.get_meta(existing_tree_id).map_err(meta_err)?;
             write_file_meta(&meta, entry, file_name)?;
             return Ok(entry.node_id);
         }
@@ -108,13 +131,22 @@ impl MetadataStore for LoroMetadataStore {
                     entry.rel_path
                 )));
             }
+            if let Some(old_id) = read_opt_string(&meta, "node_id")?
+                .map(|raw| parse_node_id(&raw))
+                .transpose()?
+                && old_id != entry.node_id
+            {
+                node_index.remove(&old_id);
+            }
             write_file_meta(&meta, entry, file_name)?;
+            node_index.insert(entry.node_id, existing_at_path);
             return Ok(entry.node_id);
         }
 
         let tree_id = tree.create(parent_tree_id).map_err(meta_err)?;
         let meta = tree.get_meta(tree_id).map_err(meta_err)?;
         write_file_meta(&meta, entry, file_name)?;
+        node_index.insert(entry.node_id, tree_id);
         Ok(entry.node_id)
     }
 
@@ -125,17 +157,28 @@ impl MetadataStore for LoroMetadataStore {
         new_name: &str,
     ) -> Result<(), TgTrunkError> {
         validate_segment(new_name)?;
-        let doc = self.lock_doc()?;
-        let tree = doc.get_tree(TREE_CONTAINER);
+        let state = self.lock_state()?;
+        let tree = state.doc.get_tree(TREE_CONTAINER);
 
-        let target_tree_id = find_tree_id_by_node_id(&tree, node_id)?
+        let target_tree_id = state
+            .node_index
+            .get(node_id)
+            .copied()
             .ok_or_else(|| TgTrunkError::NotFound(format!("node {node_id}")))?;
 
         let parent_tree_id = match new_parent {
             None => TreeParentId::Root,
             Some(parent_id) => {
-                let id = find_tree_id_by_node_id(&tree, parent_id)?
-                    .ok_or_else(|| TgTrunkError::NotFound(format!("parent node {parent_id}")))?;
+                let id =
+                    state.node_index.get(parent_id).copied().ok_or_else(|| {
+                        TgTrunkError::NotFound(format!("parent node {parent_id}"))
+                    })?;
+                let parent_meta = tree.get_meta(id).map_err(meta_err)?;
+                if read_string(&parent_meta, "kind")? != KIND_DIR {
+                    return Err(TgTrunkError::Metadata(format!(
+                        "move target parent '{parent_id}' is not a directory"
+                    )));
+                }
                 TreeParentId::Node(id)
             }
         };
@@ -147,24 +190,32 @@ impl MetadataStore for LoroMetadataStore {
     }
 
     fn delete_node(&self, node_id: &NodeId) -> Result<(), TgTrunkError> {
-        let doc = self.lock_doc()?;
-        let tree = doc.get_tree(TREE_CONTAINER);
-        let target_tree_id = find_tree_id_by_node_id(&tree, node_id)?
+        let mut state = self.lock_state()?;
+        let tree = state.doc.get_tree(TREE_CONTAINER);
+        let target_tree_id = state
+            .node_index
+            .get(node_id)
+            .copied()
             .ok_or_else(|| TgTrunkError::NotFound(format!("node {node_id}")))?;
-        tree.delete(target_tree_id).map_err(meta_err)
+        tree.delete(target_tree_id).map_err(meta_err)?;
+        state.node_index.remove(node_id);
+        Ok(())
     }
 
     fn to_tree_snapshot(&self) -> Result<TreeSnapshot, TgTrunkError> {
-        let doc = self.lock_doc()?;
-        let tree = doc.get_tree(TREE_CONTAINER);
+        let state = self.lock_state()?;
+        let tree = state.doc.get_tree(TREE_CONTAINER);
         let nodes = tree.get_nodes(false);
         let node_map: HashMap<TreeID, &TreeNode> = nodes.iter().map(|n| (n.id, n)).collect();
+        let mut path_cache: HashMap<TreeID, RelPath> = HashMap::with_capacity(nodes.len());
 
         let mut dirs = Vec::new();
         let mut files = Vec::new();
 
         for node in &nodes {
-            let rel_path = reconstruct_rel_path(&tree, &node_map, node.id)?;
+            let mut visited = HashSet::new();
+            let rel_path =
+                reconstruct_rel_path(&tree, &node_map, &mut path_cache, &mut visited, node.id)?;
             let meta = tree.get_meta(node.id).map_err(meta_err)?;
             let node_id = parse_node_id(&read_string(&meta, "node_id")?)?;
             let name = read_string(&meta, "name")?;
@@ -219,6 +270,18 @@ fn meta_err(err: impl std::fmt::Display) -> TgTrunkError {
     TgTrunkError::Metadata(err.to_string())
 }
 
+fn rebuild_node_index(doc: &LoroDoc) -> Result<HashMap<NodeId, TreeID>, TgTrunkError> {
+    let tree = doc.get_tree(TREE_CONTAINER);
+    let nodes = tree.get_nodes(false);
+    let mut index = HashMap::with_capacity(nodes.len());
+    for node in nodes {
+        let meta = tree.get_meta(node.id).map_err(meta_err)?;
+        let node_id = parse_node_id(&read_string(&meta, "node_id")?)?;
+        index.insert(node_id, node.id);
+    }
+    Ok(index)
+}
+
 fn validate_segment(segment: &str) -> Result<(), TgTrunkError> {
     if segment.is_empty()
         || segment == "."
@@ -235,6 +298,7 @@ fn validate_segment(segment: &str) -> Result<(), TgTrunkError> {
 
 fn ensure_dir_chain(
     tree: &LoroTree,
+    node_index: &mut HashMap<NodeId, TreeID>,
     segments: &[&str],
 ) -> Result<(TreeParentId, Option<NodeId>), TgTrunkError> {
     let mut current_parent = TreeParentId::Root;
@@ -248,7 +312,9 @@ fn ensure_dir_chain(
                     "segment '{seg}' already exists as a file"
                 )));
             }
-            last_node_id = Some(parse_node_id(&read_string(&meta, "node_id")?)?);
+            let node_id = parse_node_id(&read_string(&meta, "node_id")?)?;
+            node_index.insert(node_id, child_id);
+            last_node_id = Some(node_id);
             current_parent = TreeParentId::Node(child_id);
         } else {
             let node_id = NodeId::new();
@@ -258,6 +324,7 @@ fn ensure_dir_chain(
                 .map_err(meta_err)?;
             meta.insert("kind", KIND_DIR).map_err(meta_err)?;
             meta.insert("name", seg).map_err(meta_err)?;
+            node_index.insert(node_id, child_id);
             last_node_id = Some(node_id);
             current_parent = TreeParentId::Node(child_id);
         }
@@ -297,20 +364,6 @@ fn write_file_meta(meta: &LoroMap, entry: &FileEntry, file_name: &str) -> Result
     Ok(())
 }
 
-fn find_tree_id_by_node_id(
-    tree: &LoroTree,
-    target: &NodeId,
-) -> Result<Option<TreeID>, TgTrunkError> {
-    let target_str = target.to_string();
-    for node in tree.get_nodes(false) {
-        let meta = tree.get_meta(node.id).map_err(meta_err)?;
-        if read_opt_string(&meta, "node_id")?.as_deref() == Some(target_str.as_str()) {
-            return Ok(Some(node.id));
-        }
-    }
-    Ok(None)
-}
-
 fn find_child_by_name(
     tree: &LoroTree,
     parent: TreeParentId,
@@ -333,35 +386,38 @@ fn find_child_by_name(
 fn reconstruct_rel_path(
     tree: &LoroTree,
     node_map: &HashMap<TreeID, &TreeNode>,
-    start: TreeID,
+    path_cache: &mut HashMap<TreeID, RelPath>,
+    visited: &mut HashSet<TreeID>,
+    tree_id: TreeID,
 ) -> Result<RelPath, TgTrunkError> {
-    let mut segments = Vec::new();
-    let mut visited = HashSet::new();
-    let mut cursor = Some(start);
-
-    while let Some(tree_id) = cursor {
-        if !visited.insert(tree_id) {
-            return Err(TgTrunkError::Metadata("cycle detected in tree".to_owned()));
-        }
-        let meta = tree.get_meta(tree_id).map_err(meta_err)?;
-        segments.push(read_string(&meta, "name")?);
-
-        let node = node_map
-            .get(&tree_id)
-            .ok_or_else(|| TgTrunkError::Metadata(format!("missing tree node {tree_id:?}")))?;
-        cursor = match node.parent {
-            TreeParentId::Root => None,
-            TreeParentId::Node(parent_id) => Some(parent_id),
-            TreeParentId::Deleted | TreeParentId::Unexist => {
-                return Err(TgTrunkError::Metadata(format!(
-                    "active node {tree_id:?} has non-active parent"
-                )));
-            }
-        };
+    if let Some(cached) = path_cache.get(&tree_id) {
+        return Ok(cached.clone());
+    }
+    if !visited.insert(tree_id) {
+        return Err(TgTrunkError::Metadata("cycle detected in tree".to_owned()));
     }
 
-    segments.reverse();
-    RelPath::parse(&segments.join("/"))
+    let meta = tree.get_meta(tree_id).map_err(meta_err)?;
+    let name = read_string(&meta, "name")?;
+    let node = node_map
+        .get(&tree_id)
+        .ok_or_else(|| TgTrunkError::Metadata(format!("missing tree node {tree_id:?}")))?;
+
+    let rel_path = match node.parent {
+        TreeParentId::Root => RelPath::parse(&name)?,
+        TreeParentId::Node(parent_id) => {
+            let parent_path = reconstruct_rel_path(tree, node_map, path_cache, visited, parent_id)?;
+            parent_path.join_segment(&name)?
+        }
+        TreeParentId::Deleted | TreeParentId::Unexist => {
+            return Err(TgTrunkError::Metadata(format!(
+                "active node {tree_id:?} has non-active parent"
+            )));
+        }
+    };
+
+    path_cache.insert(tree_id, rel_path.clone());
+    Ok(rel_path)
 }
 
 fn read_string(meta: &LoroMap, key: &str) -> Result<String, TgTrunkError> {
@@ -560,5 +616,39 @@ mod tests {
         assert_eq!(tree.files[0].node_id, original_file_id);
         assert_eq!(tree.files[0].msg_id, Some(MessageId::new(102)));
         assert_eq!(tree.files[0].rel_path.as_str(), "Accounting/budget.xlsx");
+    }
+
+    #[test]
+    fn delete_node_omits_deleted_entry_after_snapshot_round_trip() {
+        let store = LoroMetadataStore::new(1).unwrap();
+        let dev = DeviceId::new();
+        let keep = make_file("keep.txt", Some(10), 128, dev);
+        let gone = make_file("gone.txt", Some(11), 256, dev);
+        store.upsert_file(&keep).unwrap();
+        store.upsert_file(&gone).unwrap();
+
+        store.delete_node(&gone.node_id).unwrap();
+
+        let snap_bytes = store.export_snapshot().unwrap();
+        let restored = LoroMetadataStore::from_snapshot(2, &snap_bytes).unwrap();
+        let tree = restored.to_tree_snapshot().unwrap();
+        assert_eq!(tree.files.len(), 1);
+        assert_eq!(tree.files[0].node_id, keep.node_id);
+        assert_eq!(tree.files[0].rel_path.as_str(), "keep.txt");
+    }
+
+    #[test]
+    fn move_node_into_file_parent_returns_metadata_error() {
+        let store = LoroMetadataStore::new(1).unwrap();
+        let dev = DeviceId::new();
+        let file_parent = make_file("target.txt", Some(1), 64, dev);
+        let child = make_file("child.txt", Some(2), 64, dev);
+        store.upsert_file(&file_parent).unwrap();
+        store.upsert_file(&child).unwrap();
+
+        let err = store
+            .move_node(&child.node_id, Some(&file_parent.node_id), "child.txt")
+            .unwrap_err();
+        assert!(matches!(err, TgTrunkError::Metadata(_)));
     }
 }

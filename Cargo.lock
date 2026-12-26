@@ -1123,7 +1123,6 @@ version = "0.1.0"
 dependencies = [
  "loro",
  "tgtrunk-model",
- "uuid",
 ]
 
 [[package]]
