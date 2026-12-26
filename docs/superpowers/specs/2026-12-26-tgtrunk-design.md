@@ -229,7 +229,7 @@ Stored under OS standard app-data dir (via `directories` crate):
   - Identical SHA-256 on both sides = adopt remote metadata silently (no re-upload).
   - Edit vs delete = **edit wins** (never silently discard modified data).
 - **Deletion policy per folder/binding *(user-decided)*:**
-  - `DeletePolicy::Mirror` *(default)*: deletions mirror both ways, **paused on deletes only** for confirmation if a single sync cycle would delete **≥ 2 files AND > 50%** of the synced tree (non-destructive uploads/downloads continue while blocked deletes wait; Cancel leaves deletes paused without auto-wiping or auto-reuploading).
+  - `DeletePolicy::Mirror` *(default)*: deletions mirror both ways, **paused on deletes only** until the user explicitly confirms if a single sync cycle would delete **≥ 2 files AND > 50%** of the synced tree (zero timeout auto-approve; non-destructive uploads/downloads continue while blocked deletes wait; Cancel leaves deletes paused without auto-wiping or auto-reuploading).
   - `DeletePolicy::KeepRemote`: deleting a file locally keeps the raw file safe in Telegram (recorded in `local.db` as locally dismissed so it is not immediately re-downloaded on the next sync).
   - Deleted Telegram messages (in `Mirror` mode) are removed after updating `LoroTree` + posting delta/checkpoint.
 - **Sync mode API boundary *(our call)*:**
