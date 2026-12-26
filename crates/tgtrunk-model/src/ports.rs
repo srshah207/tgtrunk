@@ -1,0 +1,187 @@
+//! Hexagonal port traits decoupling `tgtrunk` domain logic from I/O adapters.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::sync::{broadcast, mpsc};
+
+use crate::error::TgTrunkError;
+use crate::types::{
+    AppState, ChannelId, ChannelSummary, FileEntry, MessageId, NodeId, QueueJob, QueueJobKind,
+    RelPath, RemoteMessage, RemoteUpdate, ScanResult, Sha256Hex, TreeSnapshot,
+};
+
+/// Remote channel transport port (implemented by `tgtrunk-transport-tdlib` and test fakes).
+/// Takes `&self` so callers can run bounded concurrent transfers via `Semaphore` / `JoinSet`.
+#[async_trait]
+pub trait Transport: Send + Sync {
+    async fn auth_login(&self) -> Result<(), TgTrunkError>;
+    async fn list_channels(&self) -> Result<Vec<ChannelSummary>, TgTrunkError>;
+    async fn create_private_channel(&self, title: &str) -> Result<ChannelSummary, TgTrunkError>;
+    async fn get_pinned_message(
+        &self,
+        channel_id: ChannelId,
+    ) -> Result<Option<RemoteMessage>, TgTrunkError>;
+    async fn list_messages_after(
+        &self,
+        channel_id: ChannelId,
+        after_msg_id: MessageId,
+    ) -> Result<Vec<RemoteMessage>, TgTrunkError>;
+    async fn upload_document(
+        &self,
+        channel_id: ChannelId,
+        path: &Path,
+        file_name: &str,
+        caption: &str,
+    ) -> Result<RemoteMessage, TgTrunkError>;
+    async fn upload_bytes(
+        &self,
+        channel_id: ChannelId,
+        bytes: &[u8],
+        file_name: &str,
+        caption: &str,
+    ) -> Result<RemoteMessage, TgTrunkError>;
+    /// Replaces a pinned metadata document in place; never call on user files.
+    async fn edit_message_media_bytes(
+        &self,
+        channel_id: ChannelId,
+        msg_id: MessageId,
+        bytes: &[u8],
+        file_name: &str,
+        caption: &str,
+    ) -> Result<RemoteMessage, TgTrunkError>;
+    /// Downloads into transport staging dir; `file_id` avoids an extra lookup when already cached.
+    async fn download_to_staging(
+        &self,
+        remote_file_id: &str,
+        file_id: Option<i32>,
+    ) -> Result<PathBuf, TgTrunkError>;
+    /// Deletes a staged cache copy; adapters must refuse paths outside their staging directory.
+    async fn remove_staged_file(&self, staged_path: &Path) -> Result<(), TgTrunkError>;
+    async fn delete_messages(
+        &self,
+        channel_id: ChannelId,
+        msg_ids: &[MessageId],
+    ) -> Result<(), TgTrunkError>;
+    async fn pin_message(
+        &self,
+        channel_id: ChannelId,
+        msg_id: MessageId,
+    ) -> Result<(), TgTrunkError>;
+    async fn is_premium(&self) -> Result<bool, TgTrunkError>;
+    fn subscribe_updates(&self) -> broadcast::Receiver<RemoteUpdate>;
+}
+
+/// Shared CRDT folder/file metadata port (implemented by `tgtrunk-meta` via `loro`).
+pub trait MetadataStore: Send + Sync {
+    fn export_snapshot(&self) -> Result<Vec<u8>, TgTrunkError>;
+    fn export_delta_since(&self, vv_bytes: &[u8]) -> Result<Vec<u8>, TgTrunkError>;
+    fn version_vector(&self) -> Vec<u8>;
+    fn import_bytes(&self, bytes: &[u8]) -> Result<(), TgTrunkError>;
+    fn upsert_dir(&self, rel_path: &RelPath) -> Result<NodeId, TgTrunkError>;
+    fn upsert_file(&self, entry: &FileEntry) -> Result<NodeId, TgTrunkError>;
+    fn move_node(
+        &self,
+        node_id: &NodeId,
+        new_parent: Option<&NodeId>,
+        new_name: &str,
+    ) -> Result<(), TgTrunkError>;
+    fn delete_node(&self, node_id: &NodeId) -> Result<(), TgTrunkError>;
+    fn to_tree_snapshot(&self) -> Result<TreeSnapshot, TgTrunkError>;
+}
+
+/// Machine-local persistence port (implemented by `tgtrunk-store` via `rusqlite`).
+pub trait LocalStore: Send + Sync {
+    fn upsert_synced_file(&self, entry: &FileEntry) -> Result<(), TgTrunkError>;
+    fn get_synced_file_by_path(
+        &self,
+        rel_path: &RelPath,
+    ) -> Result<Option<FileEntry>, TgTrunkError>;
+    fn get_synced_file_by_node(&self, node_id: &NodeId) -> Result<Option<FileEntry>, TgTrunkError>;
+    fn delete_synced_file(&self, node_id: &NodeId) -> Result<(), TgTrunkError>;
+    fn list_synced_files(&self) -> Result<Vec<FileEntry>, TgTrunkError>;
+
+    fn enqueue_job(
+        &self,
+        kind: QueueJobKind,
+        node_id: Option<NodeId>,
+        rel_path: &RelPath,
+        target_msg_id: Option<MessageId>,
+    ) -> Result<i64, TgTrunkError>;
+    fn list_pending_jobs(&self) -> Result<Vec<QueueJob>, TgTrunkError>;
+    fn record_job_failure(&self, job_id: i64, error: &str) -> Result<(), TgTrunkError>;
+    fn complete_job(&self, job_id: i64) -> Result<(), TgTrunkError>;
+
+    fn load_app_state(&self) -> Result<Option<AppState>, TgTrunkError>;
+    fn save_app_state(&self, state: &AppState) -> Result<(), TgTrunkError>;
+
+    /// Tracks nodes skipped on this OS (e.g. Windows reserved names) so sync never treats them as deleted.
+    fn mark_os_skipped(
+        &self,
+        node_id: &NodeId,
+        rel_path: &RelPath,
+        reason: &str,
+    ) -> Result<(), TgTrunkError>;
+    fn clear_os_skipped(&self, node_id: &NodeId) -> Result<(), TgTrunkError>;
+    fn list_os_skipped(&self) -> Result<HashSet<NodeId>, TgTrunkError>;
+
+    /// Tracks nodes deleted locally under `DeletePolicy::KeepRemote` so they are not re-downloaded.
+    fn mark_local_dismissed(
+        &self,
+        node_id: &NodeId,
+        rel_path: &RelPath,
+    ) -> Result<(), TgTrunkError>;
+    fn clear_local_dismissed(&self, node_id: &NodeId) -> Result<(), TgTrunkError>;
+    fn list_local_dismissed(&self) -> Result<HashSet<NodeId>, TgTrunkError>;
+}
+
+/// Local folder I/O and watcher port (implemented by `tgtrunk-fs`).
+/// Takes `&self` so callers can hash and commit files concurrently without external locking.
+pub trait FileSystem: Send + Sync {
+    fn scan(&self) -> Result<ScanResult, TgTrunkError>;
+    fn sha256_file(&self, rel_path: &RelPath) -> Result<Sha256Hex, TgTrunkError>;
+    /// Verifies `expected_sha256`, writes atomically into `dest_rel`, and suppresses watcher echo.
+    fn commit_staged_file(
+        &self,
+        staged_path: &Path,
+        dest_rel: &RelPath,
+        expected_sha256: &Sha256Hex,
+    ) -> Result<(), TgTrunkError>;
+    fn watch(&self, debounce: Duration) -> Result<mpsc::Receiver<Vec<RelPath>>, TgTrunkError>;
+    fn create_dir_all(&self, rel_path: &RelPath) -> Result<(), TgTrunkError>;
+    fn write_empty_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError>;
+    fn rename_file(&self, from: &RelPath, to: &RelPath) -> Result<(), TgTrunkError>;
+    fn remove_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError>;
+    fn absolute_path(&self, rel_path: &RelPath) -> PathBuf;
+}
+
+/// OS keychain port for API credentials and TDLib session DB key (implemented by `tgtrunk-secrets`).
+pub trait SecretStore: Send + Sync {
+    fn get(&self, key: &str) -> Result<Option<String>, TgTrunkError>;
+    fn set(&self, key: &str, value: &str) -> Result<(), TgTrunkError>;
+    fn delete(&self, key: &str) -> Result<(), TgTrunkError>;
+}
+
+/// Wall-clock time port so conflict names and snapshot timestamps stay deterministic in tests.
+pub trait Clock: Send + Sync {
+    fn now_unix(&self) -> i64;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_send_sync_dyn<T: Send + Sync + ?Sized>() {}
+
+    #[test]
+    fn port_traits_are_send_sync_and_dyn_compatible() {
+        assert_send_sync_dyn::<dyn Transport>();
+        assert_send_sync_dyn::<dyn MetadataStore>();
+        assert_send_sync_dyn::<dyn LocalStore>();
+        assert_send_sync_dyn::<dyn FileSystem>();
+        assert_send_sync_dyn::<dyn SecretStore>();
+        assert_send_sync_dyn::<dyn Clock>();
+    }
+}
