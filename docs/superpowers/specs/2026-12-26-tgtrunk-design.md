@@ -228,9 +228,10 @@ Stored under OS standard app-data dir (via `directories` crate):
   - If `local.sha256 != synced.sha256` AND `remote.sha256 != synced.sha256` (different bytes): rename local file to `name (conflict <device> <YYYY-MM-DD_HHMM>).ext`, download remote to `name.ext`, then upload the renamed conflict copy so every device sees both versions.
   - Identical SHA-256 on both sides = adopt remote metadata silently (no re-upload).
   - Edit vs delete = **edit wins** (never silently discard modified data).
-- **Deletion mirroring & safety guard *(builder-check default)*:**
-  - Deletions mirror across both sides, **paused on deletes only** for confirmation if a single sync cycle would delete **≥ 2 files AND > 50%** of the synced tree (non-destructive uploads/downloads continue while blocked deletes wait; Cancel leaves deletes paused without auto-wiping or auto-reuploading).
-  - Deleted Telegram messages are removed after updating `LoroTree` + posting delta/checkpoint.
+- **Deletion policy per folder/binding *(user-decided)*:**
+  - `DeletePolicy::Mirror` *(default)*: deletions mirror both ways, **paused on deletes only** for confirmation if a single sync cycle would delete **≥ 2 files AND > 50%** of the synced tree (non-destructive uploads/downloads continue while blocked deletes wait; Cancel leaves deletes paused without auto-wiping or auto-reuploading).
+  - `DeletePolicy::KeepRemote`: deleting a file locally keeps the raw file safe in Telegram (recorded in `local.db` as locally dismissed so it is not immediately re-downloaded on the next sync).
+  - Deleted Telegram messages (in `Mirror` mode) are removed after updating `LoroTree` + posting delta/checkpoint.
 - **Sync mode API boundary *(our call)*:**
   - `tgtrunk-engine` and `tgtrunk-sync` support both `SyncMode::Mirror` (desktop full sync) and `SyncMode::OnDemand` (M4 mobile browse/upload/download, future desktop selective sync) from day one so absent local files are never misread as deletions outside `Mirror` mode.
 - **Concurrent snapshot compaction race:** Telegram has no atomic compare-and-swap on `editMessageMedia`. Before replacing `snapshot.loro`, re-fetch latest pinned message + any newer deltas, merge into `LoroDoc`, then upload; wait ~2s and verify pinned `edit_date`/hash (retry up to 3 times with jitter on race). Even if a snapshot write races, `delta-*.loro` messages and file captions keep all raw files intact.
