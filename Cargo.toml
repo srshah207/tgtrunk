@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/tgtrunk-model"]
+members = [
+  "crates/tgtrunk-model",
+  "crates/tgtrunk-meta",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,6 +27,7 @@ opt-level = 2
 
 [workspace.dependencies]
 async-trait = "0.1"
+loro = "1.21"
 relative-path = { version = "1.9", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
