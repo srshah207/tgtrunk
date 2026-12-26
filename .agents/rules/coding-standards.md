@@ -7,6 +7,8 @@ description: "Enforce mature-library reuse, SOLID/DRY minimal optimized code, an
 
 - **Reuse mature libraries first.** Never rebuild a solved problem. Check existing ecosystem libraries before writing helpers (Rust list: `docs/rust.md`). Skip obscure micro-crates for trivial ~5-line predicates.
 - **SOLID & DRY, minimal surface.** One responsibility per crate, module, and function; depend on `tgtrunk-model` port traits; extract shared code once used twice (no speculative abstractions, dead code, or extra layers).
+- **Strict types always.** Use domain newtypes and enums (`NodeId`, `DeviceId`, `MessageId`, `RelPath`, `Sha256Hex`, `SyncMode`, `QueueJobKind`) — no bare `String`/`i64` for IDs, paths, hashes, or flags.
+- **Versioned SQL migrations only.** Store each schema change as a new numbered file (`migrations/000N_<name>.sql`) via `rusqlite_migration` (`PRAGMA user_version`). Never edit a shipped migration; test `Migrations::validate()` and round-trips.
 - **Small, readable, maintainable.** Prefer early returns, flat control flow, clear names from `GLOSSARY.md`, and the smallest diff that satisfies the task.
 - **Optimized by default.** Stream large files in bounded chunks (never buffer whole files into RAM); avoid unnecessary clones/allocations in sync loops and hot paths.
 - **ADHD-friendly comments & docstrings.** Lead with the *why* or invariant in one short line. No filler, no restating obvious code, no narrative paragraphs. For OS stubs (`docs/os-matrix.md`), state the missing target and milestone.
