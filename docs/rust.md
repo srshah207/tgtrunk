@@ -13,6 +13,7 @@ Before writing a helper, check whether one of these mature crates already solves
 - Filesystem: `walkdir` (or `ignore` when `.tgtrunkignore` is added), `tempfile` (`NamedTempFile::persist`), `notify-debouncer-full`
 - CRDT & Telegram: `loro` (`LoroDoc` / `LoroTree`), `tdlib-rs` (`download-tdlib`)
 - Utilities: `sha2`, `hex`, `uuid`, `jiff`, `keyring`, `directories`, `tokio`, `tokio-util` (`CancellationToken`), `tracing`, `tracing-subscriber`, `thiserror`, `anyhow` (binaries only), `clap`
+- CLI UX (binaries only): `cliclack` (interactive setup wizards, masked password/key prompts, channel select), `indicatif` (multi-progress bars & spinners for live transfers)
 - Skip obscure micro-crates for trivial ~5-line predicates (e.g., Windows reserved filename check).
 
 ## Deep Modules & Code Hygiene
