@@ -1,0 +1,3 @@
+# Allow unwrap/expect inside tests while keeping production code fallible and explicit.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

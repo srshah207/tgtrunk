@@ -1,0 +1,75 @@
+name: Static Analyzers
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**/Cargo.toml"
+      - ".github/workflows/analyzers.yml"
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  udeps:
+    name: Unused Dependencies (cargo-udeps)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-udeps
+      - run: cargo +nightly udeps --workspace --all-targets
+
+  semver:
+    name: Public API SemVer (cargo-semver-checks)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks
+      - run: cargo semver-checks check-release --workspace --baseline-rev "origin/${{ github.base_ref }}"
+        continue-on-error: true
+
+  bloat:
+    name: Binary Size Report (cargo-bloat)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-bloat
+      - name: Measure tgtrunk-cli binary bloat when present
+        run: |
+          if [ -f crates/tgtrunk-cli/Cargo.toml ]; then
+            cargo bloat --release -p tgtrunk-cli --crates -n 20 | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "tgtrunk-cli not created yet — skipping bloat report." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+  geiger:
+    name: Unsafe Code Audit (cargo-geiger)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-geiger
+      - run: cargo geiger --output-format GitHubMarkdown --all-features | tee -a "$GITHUB_STEP_SUMMARY"
+        continue-on-error: true
