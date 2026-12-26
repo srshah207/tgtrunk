@@ -20,6 +20,7 @@ Cross-platform, multi-device, Google Drive/Dropbox-style two-way folder sync ove
 - Designing modules, error messages, CLI/UI flows, or reviewing PRs: read [docs/patterns-and-ux.md](docs/patterns-and-ux.md)
 
 ## Maintenance
-- Never run auto-init generators or grow this file into a long rulebook; add new domain rules to the matching `docs/*.md` file and prune stale lines.
-- Add nested `apps/desktop/AGENTS.md` (M3) and `apps/mobile/AGENTS.md` (M4+) only when those directories exist.
+- Keep docs in sync with code: update the matching `docs/*.md`, `GLOSSARY.md`, `README.md`, or a new `docs/adr/NNNN-<slug>.md` in the same change whenever behavior, schema, public APIs, OS support, or settled decisions change.
+- Create new `docs/<topic>.md` files (with a 1-line context pointer above) only when a distinct domain emerges, and prune stale lines instead of duplicating rules or bloating this file.
+- Never run auto-init generators; add nested `apps/desktop/AGENTS.md` (M3) and `apps/mobile/AGENTS.md` (M4+) only when those directories exist.
 - Optional: symlink `CLAUDE.md -> AGENTS.md` only if Claude Code is used alongside Antigravity.
