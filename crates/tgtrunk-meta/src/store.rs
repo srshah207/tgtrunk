@@ -197,8 +197,11 @@ impl MetadataStore for LoroMetadataStore {
             .get(node_id)
             .copied()
             .ok_or_else(|| TgTrunkError::NotFound(format!("node {node_id}")))?;
+        let subtree_node_ids = collect_subtree_node_ids(&tree, target_tree_id)?;
         tree.delete(target_tree_id).map_err(meta_err)?;
-        state.node_index.remove(node_id);
+        for id in subtree_node_ids {
+            state.node_index.remove(&id);
+        }
         Ok(())
     }
 
@@ -362,6 +365,21 @@ fn write_file_meta(meta: &LoroMap, entry: &FileEntry, file_name: &str) -> Result
             .map_err(meta_err)?,
     }
     Ok(())
+}
+
+fn collect_subtree_node_ids(tree: &LoroTree, root: TreeID) -> Result<Vec<NodeId>, TgTrunkError> {
+    let mut node_ids = Vec::new();
+    let mut stack = vec![root];
+    while let Some(tree_id) = stack.pop() {
+        let meta = tree.get_meta(tree_id).map_err(meta_err)?;
+        if let Some(raw) = read_opt_string(&meta, "node_id")? {
+            node_ids.push(parse_node_id(&raw)?);
+        }
+        if let Some(children) = tree.children(tree_id) {
+            stack.extend(children);
+        }
+    }
+    Ok(node_ids)
 }
 
 fn find_child_by_name(
@@ -650,5 +668,32 @@ mod tests {
             .move_node(&child.node_id, Some(&file_parent.node_id), "child.txt")
             .unwrap_err();
         assert!(matches!(err, TgTrunkError::Metadata(_)));
+    }
+
+    #[test]
+    fn delete_non_empty_dir_purges_descendants_from_index() {
+        let store = LoroMetadataStore::new(1).unwrap();
+        let dev = DeviceId::new();
+        let dir_id = store.upsert_dir(&RelPath::parse("Dir").unwrap()).unwrap();
+        let child = make_file("Dir/child.txt", Some(1), 64, dev);
+        store.upsert_file(&child).unwrap();
+
+        store.delete_node(&dir_id).unwrap();
+
+        assert!(matches!(
+            store.move_node(&child.node_id, None, "child.txt"),
+            Err(TgTrunkError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.delete_node(&child.node_id),
+            Err(TgTrunkError::NotFound(_))
+        ));
+
+        let replacement = make_file("Dir/child.txt", Some(2), 128, dev);
+        store.upsert_file(&replacement).unwrap();
+        let tree = store.to_tree_snapshot().unwrap();
+        assert_eq!(tree.files.len(), 1);
+        assert_eq!(tree.files[0].node_id, replacement.node_id);
+        assert_eq!(tree.files[0].msg_id, Some(MessageId::new(2)));
     }
 }
