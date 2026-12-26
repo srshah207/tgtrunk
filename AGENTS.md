@@ -15,6 +15,7 @@ Cross-platform, multi-device, Google Drive/Dropbox-style two-way folder sync ove
 - Checking Telegram API limits, TDLib quirks, or past mistakes: read [docs/learnings.md](docs/learnings.md)
 - Reviewing settled architecture decisions: browse [docs/adr/](docs/adr/)
 - Checking product design or active milestone tasks: browse [docs/superpowers/specs/](docs/superpowers/specs/) and [docs/superpowers/plans/](docs/superpowers/plans/)
+- Writing git commit messages: follow [.agents/rules/conventional-commits.md](.agents/rules/conventional-commits.md) (Conventional Commits v1.0.0; enforced by `.githooks/commit-msg`)
 
 ## Maintenance
 - Never run auto-init generators or grow this file into a long rulebook; add new domain rules to the matching `docs/*.md` file and prune stale lines.
