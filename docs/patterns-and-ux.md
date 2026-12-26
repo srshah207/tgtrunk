@@ -22,3 +22,4 @@ Apply these concrete patterns and standards when designing modules, writing feat
 3. **Honest live state:** emit typed `SyncEvent`s (`Progress`, `Uploaded`, `Downloaded`, `Skipped`, `Conflict`, `DeleteGuardPaused`, `IndexUnavailable`) consistently across CLI, desktop, and mobile.
 4. **Reversible by default:** keep both versions on conflict; edit beats delete; pause deletes if `>= 2` files and `> 50%` would vanish or if `snapshot.loro` is missing.
 5. **Fast offline dev loop:** `cargo test --workspace` must stay fast, deterministic, and runnable without Telegram credentials.
+6. **UX over bare-minimum UI:** invest in polished, responsive interfaces (`ratatui` + `cliclack` + `indicatif` on CLI; Tauri v2 on desktop) while keeping core engine crates small and modular.
