@@ -36,12 +36,28 @@ impl LocalFs {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryDisposition {
+    SkipSymlink,
+    Ignore,
+    Include,
+}
+
+pub(crate) fn classify_walk_entry(is_symlink: bool, file_name: &str) -> EntryDisposition {
+    if is_symlink {
+        EntryDisposition::SkipSymlink
+    } else if is_ignored_file_name(file_name) {
+        EntryDisposition::Ignore
+    } else {
+        EntryDisposition::Include
+    }
+}
+
 fn is_ignored_file_name(name: &str) -> bool {
     name.ends_with(".tgtrunk-part") || matches!(name, ".DS_Store" | "desktop.ini" | "Thumbs.db")
 }
 
-fn path_to_rel_path(root: &Path, path: &Path) -> Option<RelPath> {
-    let stripped = path.strip_prefix(root).ok()?;
+fn stripped_to_rel_path(stripped: &Path) -> Option<RelPath> {
     let mut segments = Vec::new();
     for comp in stripped.components() {
         match comp {
@@ -54,6 +70,19 @@ fn path_to_rel_path(root: &Path, path: &Path) -> Option<RelPath> {
         return None;
     }
     RelPath::parse(&segments.join("/")).ok()
+}
+
+fn path_to_rel_path(root: &Path, canonical_root: Option<&Path>, path: &Path) -> Option<RelPath> {
+    if let Ok(stripped) = path.strip_prefix(root) {
+        return stripped_to_rel_path(stripped);
+    }
+    let canonical_root = canonical_root?;
+    if let Ok(stripped) = path.strip_prefix(canonical_root) {
+        return stripped_to_rel_path(stripped);
+    }
+    let canonical_path = fs::canonicalize(path).ok()?;
+    let stripped = canonical_path.strip_prefix(canonical_root).ok()?;
+    stripped_to_rel_path(stripped)
 }
 
 fn modified_unix_secs(meta: &walkdir::Metadata) -> i64 {
@@ -108,23 +137,25 @@ impl FileSystem for LocalFs {
             let file_name = entry.file_name().to_string_lossy();
             let rel_path_buf = path.strip_prefix(&self.root).unwrap_or(path).to_path_buf();
 
-            if entry.file_type().is_symlink() {
-                result.skipped_symlinks.push(rel_path_buf);
-                if entry.file_type().is_dir() {
-                    iter.skip_current_dir();
+            match classify_walk_entry(entry.file_type().is_symlink(), &file_name) {
+                EntryDisposition::SkipSymlink => {
+                    result.skipped_symlinks.push(rel_path_buf);
+                    if entry.file_type().is_dir() {
+                        iter.skip_current_dir();
+                    }
+                    continue;
                 }
-                continue;
+                EntryDisposition::Ignore => {
+                    result.ignored_paths.push(rel_path_buf);
+                    if entry.file_type().is_dir() {
+                        iter.skip_current_dir();
+                    }
+                    continue;
+                }
+                EntryDisposition::Include => {}
             }
 
-            if is_ignored_file_name(&file_name) {
-                result.ignored_paths.push(rel_path_buf);
-                if entry.file_type().is_dir() {
-                    iter.skip_current_dir();
-                }
-                continue;
-            }
-
-            let Some(rel_path) = path_to_rel_path(&self.root, path) else {
+            let Some(rel_path) = path_to_rel_path(&self.root, None, path) else {
                 result.ignored_paths.push(rel_path_buf);
                 continue;
             };
@@ -157,70 +188,34 @@ impl FileSystem for LocalFs {
         dest_rel: &RelPath,
         expected_sha256: &Sha256Hex,
     ) -> Result<(), TgTrunkError> {
-        // Verify staged content before touching the destination so a corrupt download never clobbers local data.
-        let actual = sha256_path(staged_path)?;
-        if &actual != expected_sha256 {
-            return Err(TgTrunkError::HashMismatch {
-                rel_path: dest_rel.to_string(),
-                expected: expected_sha256.to_string(),
-                actual: actual.to_string(),
-            });
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        {
+            commit_staged_file_desktop(
+                &self.absolute_path(dest_rel),
+                staged_path,
+                dest_rel,
+                expected_sha256,
+                &self.echo_guard,
+            )
         }
 
-        let dest = self.absolute_path(dest_rel);
-        let parent = dest.parent().ok_or_else(|| {
-            TgTrunkError::Filesystem(format!("destination '{}' has no parent", dest.display()))
-        })?;
-        fs::create_dir_all(parent)
-            .map_err(|err| fs_err("failed to create parent directory", parent, err))?;
-
-        self.echo_guard
-            .mark_in_flight(dest_rel, expected_sha256.clone());
-
-        let mut temp = Builder::new()
-            .prefix(".tgtrunk-")
-            .suffix(".tgtrunk-part")
-            .tempfile_in(parent)
-            .map_err(|err| fs_err("failed to create temp file in", parent, err))?;
-
-        if let Err(err) = stream_copy_file(staged_path, temp.as_file_mut()) {
-            self.echo_guard.cancel(dest_rel);
-            return Err(err);
-        }
-
-        match temp.persist(&dest) {
-            Ok(_) => {
-                self.echo_guard.finish(dest_rel);
-                Ok(())
-            }
-            Err(persist_err) => {
-                // Fallback for cross-device / special mount setups where persist cannot rename directly.
-                if let Err(copy_err) = fs::copy(staged_path, &dest) {
-                    self.echo_guard.cancel(dest_rel);
-                    return Err(TgTrunkError::Filesystem(format!(
-                        "failed to persist '{}' ({}); fallback copy also failed ({copy_err})",
-                        dest.display(),
-                        persist_err.error
-                    )));
-                }
-                let copied_hash = match sha256_path(&dest) {
-                    Ok(h) => h,
-                    Err(err) => {
-                        self.echo_guard.cancel(dest_rel);
-                        return Err(err);
-                    }
-                };
-                if &copied_hash != expected_sha256 {
-                    self.echo_guard.cancel(dest_rel);
-                    return Err(TgTrunkError::HashMismatch {
-                        rel_path: dest_rel.to_string(),
-                        expected: expected_sha256.to_string(),
-                        actual: copied_hash.to_string(),
-                    });
-                }
-                self.echo_guard.finish(dest_rel);
-                Ok(())
-            }
+        #[cfg(any(
+            target_os = "android",
+            target_os = "ios",
+            not(any(
+                target_os = "windows",
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "android",
+                target_os = "ios"
+            ))
+        ))]
+        {
+            let _ = (staged_path, dest_rel, expected_sha256);
+            Err(TgTrunkError::UnsupportedOs {
+                os: std::env::consts::OS,
+                feature: "atomic file commit",
+            })
         }
     }
 
@@ -317,6 +312,81 @@ impl FileSystem for LocalFs {
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn commit_staged_file_desktop(
+    dest: &Path,
+    staged_path: &Path,
+    dest_rel: &RelPath,
+    expected_sha256: &Sha256Hex,
+    echo_guard: &EchoGuard,
+) -> Result<(), TgTrunkError> {
+    // Verify staged content before touching the destination so a corrupt download never clobbers local data.
+    let actual = sha256_path(staged_path)?;
+    if &actual != expected_sha256 {
+        return Err(TgTrunkError::HashMismatch {
+            rel_path: dest_rel.to_string(),
+            expected: expected_sha256.to_string(),
+            actual: actual.to_string(),
+        });
+    }
+
+    let parent = dest.parent().ok_or_else(|| {
+        TgTrunkError::Filesystem(format!("destination '{}' has no parent", dest.display()))
+    })?;
+    fs::create_dir_all(parent)
+        .map_err(|err| fs_err("failed to create parent directory", parent, err))?;
+
+    echo_guard.mark_in_flight(dest_rel, expected_sha256.clone());
+
+    let mut temp = match Builder::new()
+        .prefix(".tgtrunk-")
+        .suffix(".tgtrunk-part")
+        .tempfile_in(parent)
+    {
+        Ok(temp) => temp,
+        Err(err) => {
+            echo_guard.cancel(dest_rel);
+            return Err(fs_err("failed to create temp file in", parent, err));
+        }
+    };
+
+    if let Err(err) = stream_copy_file(staged_path, temp.as_file_mut()) {
+        echo_guard.cancel(dest_rel);
+        return Err(err);
+    }
+
+    let temp_hash = match sha256_path(temp.path()) {
+        Ok(hash) => hash,
+        Err(err) => {
+            echo_guard.cancel(dest_rel);
+            return Err(err);
+        }
+    };
+    if &temp_hash != expected_sha256 {
+        echo_guard.cancel(dest_rel);
+        return Err(TgTrunkError::HashMismatch {
+            rel_path: dest_rel.to_string(),
+            expected: expected_sha256.to_string(),
+            actual: temp_hash.to_string(),
+        });
+    }
+
+    match temp.persist(dest) {
+        Ok(_) => {
+            echo_guard.finish(dest_rel);
+            Ok(())
+        }
+        Err(persist_err) => {
+            echo_guard.cancel(dest_rel);
+            Err(TgTrunkError::Filesystem(format!(
+                "failed to atomically persist '{}': {}",
+                dest.display(),
+                persist_err.error
+            )))
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn watch_desktop(
     root: &Path,
     debounce: Duration,
@@ -327,6 +397,7 @@ fn watch_desktop(
     let (tx, rx) = mpsc::channel::<Vec<RelPath>>(64);
     let tx_events = tx.clone();
     let root_owned = root.to_path_buf();
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
 
     let mut debouncer = new_debouncer(debounce, None, move |res: DebounceEventResult| {
         let Ok(events) = res else {
@@ -343,7 +414,7 @@ fn watch_desktop(
                 {
                     continue;
                 }
-                if let Some(rel) = path_to_rel_path(&root_owned, path)
+                if let Some(rel) = path_to_rel_path(&root_owned, Some(&canonical_root), path)
                     && seen.insert(rel.clone())
                 {
                     batch.push(rel);

@@ -18,6 +18,7 @@ mod tests {
     use tgtrunk_model::{FileSystem, RelPath, Sha256Hex, TgTrunkError};
 
     use super::*;
+    use crate::local_fs::{EntryDisposition, classify_walk_entry};
 
     #[test]
     fn scan_skips_symlinks_and_records_zero_byte_files() {
@@ -31,11 +32,20 @@ mod tests {
         fs::write(&target_file, b"hello").expect("write real file");
 
         let symlink_path = root.join("link.txt");
-        #[cfg(windows)]
-        let symlink_created =
-            std::os::windows::fs::symlink_file(&target_file, &symlink_path).is_ok();
-        #[cfg(not(windows))]
-        let symlink_created = std::os::unix::fs::symlink(&target_file, &symlink_path).is_ok();
+        #[cfg(target_os = "windows")]
+        let symlink_created = match std::os::windows::fs::symlink_file(&target_file, &symlink_path)
+        {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("skipping live Windows symlink assertion (privilege required): {err}");
+                false
+            }
+        };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let symlink_created = {
+            std::os::unix::fs::symlink(&target_file, &symlink_path).expect("create symlink");
+            true
+        };
 
         let fs_adapter = LocalFs::new(root.to_path_buf(), Arc::new(EchoGuard::new()));
         let result = fs_adapter.scan().expect("scan should succeed");
@@ -65,16 +75,70 @@ mod tests {
     }
 
     #[test]
+    fn classify_walk_entry_skips_symlinks_and_ignored_files() {
+        assert_eq!(
+            classify_walk_entry(true, "normal.txt"),
+            EntryDisposition::SkipSymlink
+        );
+        for ignored in [
+            "partial.tgtrunk-part",
+            ".DS_Store",
+            "desktop.ini",
+            "Thumbs.db",
+        ] {
+            assert_eq!(
+                classify_walk_entry(false, ignored),
+                EntryDisposition::Ignore,
+                "expected {ignored:?} to be ignored"
+            );
+        }
+        assert_eq!(
+            classify_walk_entry(false, "report.pdf"),
+            EntryDisposition::Include
+        );
+    }
+
+    #[test]
+    fn scan_ignores_temp_and_os_junk_files() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path();
+
+        for name in [
+            "download.tgtrunk-part",
+            ".DS_Store",
+            "desktop.ini",
+            "Thumbs.db",
+            "keep.txt",
+        ] {
+            fs::write(root.join(name), b"x").expect("write file");
+        }
+
+        let fs_adapter = LocalFs::new(root.to_path_buf(), Arc::new(EchoGuard::new()));
+        let result = fs_adapter.scan().expect("scan should succeed");
+
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].rel_path.as_str(), "keep.txt");
+        assert_eq!(result.ignored_paths.len(), 4);
+    }
+
+    #[test]
     fn sha256_matches_known_vector_streaming() {
         let dir = TempDir::new().expect("temp dir");
-        let file_path = dir.path().join("large.bin");
 
-        // Write > 512 KiB (600 KiB of 'a') to exercise multi-chunk streaming.
-        let total_bytes = 600 * 1024;
+        let abc_path = dir.path().join("abc.txt");
+        fs::write(&abc_path, b"abc").expect("write abc");
+        let abc_digest = sha256_path(&abc_path).expect("hash abc");
+        assert_eq!(
+            abc_digest.as_str(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // NIST FIPS 180-4 known-answer vector for 1,000,000 'a' bytes (> 512 KiB streaming).
+        let million_a_path = dir.path().join("million_a.bin");
         {
-            let mut f = fs::File::create(&file_path).expect("create file");
+            let mut f = fs::File::create(&million_a_path).expect("create file");
             let chunk = vec![b'a'; 64 * 1024];
-            let mut remaining = total_bytes;
+            let mut remaining = 1_000_000;
             while remaining > 0 {
                 let n = remaining.min(chunk.len());
                 f.write_all(&chunk[..n]).expect("write chunk");
@@ -82,16 +146,11 @@ mod tests {
             }
         }
 
-        // Known SHA-256 of 614400 bytes of 0x61 ('a').
-        let expected = {
-            use sha2::Digest;
-            let mut hasher = sha2::Sha256::new();
-            hasher.update(vec![b'a'; total_bytes]);
-            hex::encode(hasher.finalize())
-        };
-
-        let actual = sha256_path(&file_path).expect("sha256_path should succeed");
-        assert_eq!(actual.as_str(), expected);
+        let actual = sha256_path(&million_a_path).expect("sha256_path should succeed");
+        assert_eq!(
+            actual.as_str(),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
     }
 
     #[test]
@@ -123,22 +182,24 @@ mod tests {
     fn commit_staged_file_replaces_atomically_and_suppresses_echo() {
         let dir = TempDir::new().expect("temp dir");
         let root = dir.path().join("root");
-        fs::create_dir_all(&root).expect("create root");
+        fs::create_dir_all(root.join("sub")).expect("create sub");
 
         let dest_rel = RelPath::parse("sub/report.bin").expect("valid relpath");
+        let dest_abs = root.join("sub").join("report.bin");
+        fs::write(&dest_abs, b"old content").expect("write existing dest");
+
         let staged = dir.path().join("staged.bin");
         let payload = b"new synced payload";
         fs::write(&staged, payload).expect("write staged");
         let expected_hash = sha256_path(&staged).expect("hash staged");
 
         let echo_guard = Arc::new(EchoGuard::new());
-        let fs_adapter = LocalFs::new(root.clone(), Arc::clone(&echo_guard));
+        let fs_adapter = LocalFs::new(root, Arc::clone(&echo_guard));
 
         fs_adapter
             .commit_staged_file(&staged, &dest_rel, &expected_hash)
             .expect("commit should succeed");
 
-        let dest_abs = root.join("sub").join("report.bin");
         assert_eq!(fs::read(&dest_abs).expect("read dest"), payload);
         assert!(
             echo_guard.should_suppress(&dest_rel, &expected_hash),
@@ -149,6 +210,29 @@ mod tests {
         assert!(
             !echo_guard.should_suppress(&dest_rel, &edited_hash),
             "echo_guard must not suppress a different hash after user edit"
+        );
+    }
+
+    #[test]
+    fn echo_guard_preserves_in_flight_on_mismatch_and_clears_finished_on_mismatch() {
+        let guard = EchoGuard::new();
+        let path = RelPath::parse("notes.md").expect("valid relpath");
+        let expected = Sha256Hex::parse(&"a".repeat(64)).expect("valid hex");
+        let other = Sha256Hex::parse(&"b".repeat(64)).expect("valid hex");
+
+        guard.mark_in_flight(&path, expected.clone());
+        assert!(!guard.should_suppress(&path, &other));
+
+        guard.finish(&path);
+        assert!(
+            guard.should_suppress(&path, &expected),
+            "in-flight entry must survive a pre-finish mismatch"
+        );
+
+        assert!(!guard.should_suppress(&path, &other));
+        assert!(
+            !guard.should_suppress(&path, &expected),
+            "finished entry must be cleared after observing a different hash"
         );
     }
 
@@ -166,5 +250,51 @@ mod tests {
                 "expected {good:?} to be valid on Windows"
             );
         }
+    }
+
+    #[test]
+    fn validate_segment_for_current_os_enforces_platform_rules() {
+        assert!(validate_segment_for_current_os("valid-name.txt").is_ok());
+        assert!(validate_segment_for_current_os("").is_err());
+        assert!(validate_segment_for_current_os("bad/name").is_err());
+
+        #[cfg(target_os = "windows")]
+        assert!(validate_segment_for_current_os("CON.txt").is_err());
+    }
+
+    #[test]
+    fn ruling_p9_filesystem_helpers_work_end_to_end() {
+        let dir = TempDir::new().expect("temp dir");
+        let fs_adapter = LocalFs::new(dir.path().to_path_buf(), Arc::new(EchoGuard::new()));
+
+        let nested_dir = RelPath::parse("a/b").expect("valid dir");
+        fs_adapter
+            .create_dir_all(&nested_dir)
+            .expect("create_dir_all");
+        assert!(fs_adapter.absolute_path(&nested_dir).is_dir());
+
+        let empty_rel = RelPath::parse("a/b/.gitkeep").expect("valid file");
+        fs_adapter
+            .write_empty_file(&empty_rel)
+            .expect("write_empty_file");
+        assert_eq!(
+            fs::metadata(fs_adapter.absolute_path(&empty_rel))
+                .expect("metadata")
+                .len(),
+            0
+        );
+
+        let moved_rel = RelPath::parse("c/moved.txt").expect("valid dest");
+        fs_adapter
+            .rename_file(&empty_rel, &moved_rel)
+            .expect("rename_file");
+        assert!(!fs_adapter.absolute_path(&empty_rel).exists());
+        assert!(fs_adapter.absolute_path(&moved_rel).exists());
+
+        fs_adapter.remove_file(&moved_rel).expect("remove_file");
+        assert!(!fs_adapter.absolute_path(&moved_rel).exists());
+        fs_adapter
+            .remove_file(&moved_rel)
+            .expect("remove_file is idempotent on missing files");
     }
 }

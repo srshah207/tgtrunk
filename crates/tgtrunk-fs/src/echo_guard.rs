@@ -75,9 +75,11 @@ impl EchoGuard {
 
         match guard.get(path) {
             Some(entry) if &entry.expected_sha256 == current_sha256 => true,
-            Some(_) => {
-                // Hash changed on disk (user edited the file), so stop suppressing immediately.
-                guard.remove(path);
+            Some(entry) => {
+                // Keep active in-flight entries so a pre-persist check on the old file doesn't disable echo suppression.
+                if !entry.in_flight {
+                    guard.remove(path);
+                }
                 false
             }
             None => false,
