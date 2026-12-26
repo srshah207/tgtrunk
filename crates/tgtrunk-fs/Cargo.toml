@@ -1,0 +1,18 @@
+[package]
+name = "tgtrunk-fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hex.workspace = true
+notify-debouncer-full.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tgtrunk-model = { path = "../tgtrunk-model" }
+tokio.workspace = true
+walkdir.workspace = true

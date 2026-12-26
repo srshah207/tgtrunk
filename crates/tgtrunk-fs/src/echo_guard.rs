@@ -1,0 +1,86 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use tgtrunk_model::{RelPath, Sha256Hex};
+
+const DEFAULT_ECHO_TTL: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone)]
+struct EchoEntry {
+    expected_sha256: Sha256Hex,
+    in_flight: bool,
+    finished_at: Option<Instant>,
+}
+
+/// Suppresses filesystem watcher echo events caused by our own atomic download commits.
+#[derive(Debug)]
+pub struct EchoGuard {
+    entries: Mutex<HashMap<RelPath, EchoEntry>>,
+    ttl: Duration,
+}
+
+impl Default for EchoGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EchoGuard {
+    pub fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            ttl: DEFAULT_ECHO_TTL,
+        }
+    }
+
+    /// Marks `path` as actively being written with `expected_sha256`.
+    pub fn mark_in_flight(&self, path: &RelPath, expected_sha256: Sha256Hex) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            path.clone(),
+            EchoEntry {
+                expected_sha256,
+                in_flight: true,
+                finished_at: None,
+            },
+        );
+    }
+
+    /// Transitions `path` from in-flight to recently committed so asynchronous watcher events are suppressed.
+    pub fn finish(&self, path: &RelPath) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(path) {
+            entry.in_flight = false;
+            entry.finished_at = Some(Instant::now());
+        }
+    }
+
+    /// Clears `path` if a commit aborted before modifying the destination.
+    pub fn cancel(&self, path: &RelPath) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(path);
+    }
+
+    /// Returns `true` when `current_sha256` matches a recent or in-flight commit for `path`.
+    pub fn should_suppress(&self, path: &RelPath, current_sha256: &Sha256Hex) -> bool {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        guard.retain(|_, entry| {
+            entry.in_flight
+                || entry
+                    .finished_at
+                    .is_some_and(|ts| now.saturating_duration_since(ts) <= self.ttl)
+        });
+
+        match guard.get(path) {
+            Some(entry) if &entry.expected_sha256 == current_sha256 => true,
+            Some(_) => {
+                // Hash changed on disk (user edited the file), so stop suppressing immediately.
+                guard.remove(path);
+                false
+            }
+            None => false,
+        }
+    }
+}
