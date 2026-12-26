@@ -1,6 +1,5 @@
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -11,7 +10,7 @@ use tokio::sync::mpsc;
 use walkdir::WalkDir;
 
 use crate::echo_guard::EchoGuard;
-use crate::hash::{HASH_BUFFER_BYTES, sha256_path};
+use crate::hash::{copy_and_hash_file, sha256_path};
 
 const EMPTY_FILE_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -72,9 +71,19 @@ fn stripped_to_rel_path(stripped: &Path) -> Option<RelPath> {
     RelPath::parse(&segments.join("/")).ok()
 }
 
-fn path_to_rel_path(root: &Path, canonical_root: Option<&Path>, path: &Path) -> Option<RelPath> {
+fn path_to_rel_path(
+    root: &Path,
+    extra_roots: &[&Path],
+    canonical_root: Option<&Path>,
+    path: &Path,
+) -> Option<RelPath> {
     if let Ok(stripped) = path.strip_prefix(root) {
         return stripped_to_rel_path(stripped);
+    }
+    for extra in extra_roots {
+        if let Ok(stripped) = path.strip_prefix(extra) {
+            return stripped_to_rel_path(stripped);
+        }
     }
     let canonical_root = canonical_root?;
     if let Ok(stripped) = path.strip_prefix(canonical_root) {
@@ -95,25 +104,6 @@ fn modified_unix_secs(meta: &walkdir::Metadata) -> i64 {
 
 fn fs_err(action: &str, path: &Path, err: impl std::fmt::Display) -> TgTrunkError {
     TgTrunkError::Filesystem(format!("{action} '{}': {err}", path.display()))
-}
-
-fn stream_copy_file(src: &Path, dst: &mut File) -> Result<(), TgTrunkError> {
-    let mut reader =
-        File::open(src).map_err(|err| fs_err("failed to open staged file", src, err))?;
-    let mut buffer = vec![0u8; HASH_BUFFER_BYTES];
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|err| fs_err("failed to read staged file", src, err))?;
-        if read == 0 {
-            break;
-        }
-        dst.write_all(&buffer[..read])
-            .map_err(|err| TgTrunkError::Filesystem(format!("failed to write temp file: {err}")))?;
-    }
-    dst.flush()
-        .map_err(|err| TgTrunkError::Filesystem(format!("failed to flush temp file: {err}")))?;
-    Ok(())
 }
 
 impl FileSystem for LocalFs {
@@ -155,7 +145,7 @@ impl FileSystem for LocalFs {
                 EntryDisposition::Include => {}
             }
 
-            let Some(rel_path) = path_to_rel_path(&self.root, None, path) else {
+            let Some(rel_path) = path_to_rel_path(&self.root, &[], None, path) else {
                 result.ignored_paths.push(rel_path_buf);
                 continue;
             };
@@ -319,8 +309,20 @@ fn commit_staged_file_desktop(
     expected_sha256: &Sha256Hex,
     echo_guard: &EchoGuard,
 ) -> Result<(), TgTrunkError> {
-    // Verify staged content before touching the destination so a corrupt download never clobbers local data.
-    let actual = sha256_path(staged_path)?;
+    let parent = dest.parent().ok_or_else(|| {
+        TgTrunkError::Filesystem(format!("destination '{}' has no parent", dest.display()))
+    })?;
+    fs::create_dir_all(parent)
+        .map_err(|err| fs_err("failed to create parent directory", parent, err))?;
+
+    let mut temp = Builder::new()
+        .prefix(".tgtrunk-")
+        .suffix(".tgtrunk-part")
+        .tempfile_in(parent)
+        .map_err(|err| fs_err("failed to create temp file in", parent, err))?;
+
+    // Stream and hash in one pass before touching dest or marking echo_guard in-flight.
+    let actual = copy_and_hash_file(staged_path, temp.as_file_mut())?;
     if &actual != expected_sha256 {
         return Err(TgTrunkError::HashMismatch {
             rel_path: dest_rel.to_string(),
@@ -329,46 +331,11 @@ fn commit_staged_file_desktop(
         });
     }
 
-    let parent = dest.parent().ok_or_else(|| {
-        TgTrunkError::Filesystem(format!("destination '{}' has no parent", dest.display()))
-    })?;
-    fs::create_dir_all(parent)
-        .map_err(|err| fs_err("failed to create parent directory", parent, err))?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|err| fs_err("failed to sync temp file", temp.path(), err))?;
 
     echo_guard.mark_in_flight(dest_rel, expected_sha256.clone());
-
-    let mut temp = match Builder::new()
-        .prefix(".tgtrunk-")
-        .suffix(".tgtrunk-part")
-        .tempfile_in(parent)
-    {
-        Ok(temp) => temp,
-        Err(err) => {
-            echo_guard.cancel(dest_rel);
-            return Err(fs_err("failed to create temp file in", parent, err));
-        }
-    };
-
-    if let Err(err) = stream_copy_file(staged_path, temp.as_file_mut()) {
-        echo_guard.cancel(dest_rel);
-        return Err(err);
-    }
-
-    let temp_hash = match sha256_path(temp.path()) {
-        Ok(hash) => hash,
-        Err(err) => {
-            echo_guard.cancel(dest_rel);
-            return Err(err);
-        }
-    };
-    if &temp_hash != expected_sha256 {
-        echo_guard.cancel(dest_rel);
-        return Err(TgTrunkError::HashMismatch {
-            rel_path: dest_rel.to_string(),
-            expected: expected_sha256.to_string(),
-            actual: temp_hash.to_string(),
-        });
-    }
 
     match temp.persist(dest) {
         Ok(_) => {
@@ -397,11 +364,18 @@ fn watch_desktop(
     let (tx, rx) = mpsc::channel::<Vec<RelPath>>(64);
     let tx_events = tx.clone();
     let root_owned = root.to_path_buf();
-    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let abs_root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| abs_root.clone());
 
     let mut debouncer = new_debouncer(debounce, None, move |res: DebounceEventResult| {
-        let Ok(events) = res else {
-            return;
+        let events = match res {
+            Ok(events) => events,
+            Err(errors) => {
+                for err in errors {
+                    tracing::warn!(error = %err, "filesystem watcher error");
+                }
+                return;
+            }
         };
         let mut seen = HashSet::new();
         let mut batch = Vec::new();
@@ -414,8 +388,12 @@ fn watch_desktop(
                 {
                     continue;
                 }
-                if let Some(rel) = path_to_rel_path(&root_owned, Some(&canonical_root), path)
-                    && seen.insert(rel.clone())
+                if let Some(rel) = path_to_rel_path(
+                    &root_owned,
+                    &[abs_root.as_path()],
+                    Some(&canonical_root),
+                    path,
+                ) && seen.insert(rel.clone())
                 {
                     batch.push(rel);
                 }

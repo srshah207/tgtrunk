@@ -1496,6 +1496,7 @@ dependencies = [
  "tempfile",
  "tgtrunk-model",
  "tokio",
+ "tracing",
  "walkdir 3.1.1",
 ]
 

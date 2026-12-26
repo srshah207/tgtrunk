@@ -15,4 +15,5 @@ sha2.workspace = true
 tempfile.workspace = true
 tgtrunk-model = { path = "../tgtrunk-model" }
 tokio.workspace = true
+tracing.workspace = true
 walkdir.workspace = true

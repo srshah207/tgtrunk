@@ -28,9 +28,13 @@ impl Default for EchoGuard {
 
 impl EchoGuard {
     pub fn new() -> Self {
+        Self::with_ttl(DEFAULT_ECHO_TTL)
+    }
+
+    pub fn with_ttl(ttl: Duration) -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
-            ttl: DEFAULT_ECHO_TTL,
+            ttl,
         }
     }
 

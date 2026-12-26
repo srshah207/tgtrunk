@@ -4,7 +4,7 @@ pub mod local_fs;
 pub mod naming;
 
 pub use echo_guard::EchoGuard;
-pub use hash::sha256_path;
+pub use hash::{copy_and_hash_file, sha256_path};
 pub use local_fs::LocalFs;
 pub use naming::{is_windows_invalid_segment, validate_segment_for_current_os};
 
@@ -13,6 +13,7 @@ mod tests {
     use std::fs;
     use std::io::Write;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use tempfile::TempDir;
     use tgtrunk_model::{FileSystem, RelPath, Sha256Hex, TgTrunkError};
@@ -46,6 +47,18 @@ mod tests {
             std::os::unix::fs::symlink(&target_file, &symlink_path).expect("create symlink");
             true
         };
+        #[cfg(any(
+            target_os = "android",
+            target_os = "ios",
+            not(any(
+                target_os = "windows",
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "android",
+                target_os = "ios"
+            ))
+        ))]
+        let symlink_created = false;
 
         let fs_adapter = LocalFs::new(root.to_path_buf(), Arc::new(EchoGuard::new()));
         let result = fs_adapter.scan().expect("scan should succeed");
@@ -263,7 +276,62 @@ mod tests {
     }
 
     #[test]
-    fn ruling_p9_filesystem_helpers_work_end_to_end() {
+    fn echo_guard_expires_suppression_after_ttl() {
+        let guard = EchoGuard::with_ttl(Duration::from_millis(20));
+        let path = RelPath::parse("ephemeral.txt").expect("valid relpath");
+        let hash = Sha256Hex::parse(&"c".repeat(64)).expect("valid hex");
+
+        guard.mark_in_flight(&path, hash.clone());
+        guard.finish(&path);
+        assert!(guard.should_suppress(&path, &hash));
+
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(
+            !guard.should_suppress(&path, &hash),
+            "echo_guard suppression must expire after TTL"
+        );
+    }
+
+    #[test]
+    fn watch_emits_created_file_and_ignores_part_files() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().to_path_buf();
+        let fs_adapter = LocalFs::new(root.clone(), Arc::new(EchoGuard::new()));
+
+        let mut rx = fs_adapter
+            .watch(Duration::from_millis(50))
+            .expect("watch should start");
+
+        fs::write(root.join("temp.tgtrunk-part"), b"partial").expect("write part file");
+        fs::write(root.join("hello.txt"), b"hello").expect("write real file");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_hello = false;
+        let mut saw_part = false;
+
+        while Instant::now() < deadline && !saw_hello {
+            match rx.try_recv() {
+                Ok(batch) => {
+                    for rel in batch {
+                        if rel.as_str() == "hello.txt" {
+                            saw_hello = true;
+                        }
+                        if rel.as_str().ends_with(".tgtrunk-part") {
+                            saw_part = true;
+                        }
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+
+        drop(rx);
+        assert!(saw_hello, "watcher should emit created hello.txt");
+        assert!(!saw_part, "watcher must ignore .tgtrunk-part files");
+    }
+
+    #[test]
+    fn dir_empty_file_rename_and_remove_work_end_to_end() {
         let dir = TempDir::new().expect("temp dir");
         let fs_adapter = LocalFs::new(dir.path().to_path_buf(), Arc::new(EchoGuard::new()));
 
