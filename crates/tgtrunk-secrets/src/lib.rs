@@ -15,6 +15,7 @@ pub const KEY_API_HASH: &str = "api_hash";
 pub const KEY_TDLIB_DB_KEY: &str = "tdlib_db_key";
 
 /// OS keychain-backed [`SecretStore`] using `keyring` on desktop targets.
+/// Callers must serialize concurrent access to the same key.
 #[derive(Debug, Clone)]
 pub struct KeyringSecretStore {
     service: String,
@@ -30,24 +31,24 @@ impl KeyringSecretStore {
 
     fn open_entry(&self, key: &str) -> Result<keyring::Entry, TgTrunkError> {
         #[cfg(target_os = "windows")]
-        {
-            // Uses Windows Credential Manager via keyring v4's `v1` default store.
-            keyring::Entry::new(&self.service, key)
-                .map_err(|err| map_keyring_error("open Windows Credential Manager entry", key, err))
-        }
+        let operation = "open Windows Credential Manager entry";
 
         #[cfg(target_os = "macos")]
-        {
-            // Uses macOS Keychain Services via keyring v4's `v1` default store.
-            keyring::Entry::new(&self.service, key)
-                .map_err(|err| map_keyring_error("open macOS Keychain entry", key, err))
-        }
+        let operation = "open macOS Keychain entry";
 
         #[cfg(target_os = "linux")]
+        let operation = "open Linux Secret Service entry";
+
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         {
-            // Uses Linux Secret Service via keyring v4's `v1` default store.
-            keyring::Entry::new(&self.service, key)
-                .map_err(|err| map_keyring_error("open Linux Secret Service entry", key, err))
+            // Uses keyring v4's `v1` default native store for the target desktop OS.
+            keyring::Entry::new(&self.service, key).map_err(|err| match err {
+                keyring::Error::NoDefaultStore => {
+                    let status_err = keyring::Entry::store_status().as_ref().err();
+                    map_no_default_store_error(operation, key, status_err)
+                }
+                other => map_keyring_error(operation, key, other),
+            })
         }
 
         #[cfg(any(
@@ -62,6 +63,7 @@ impl KeyringSecretStore {
             ))
         ))]
         {
+            // M4+: Android Keystore and iOS Keychain adapters.
             let _ = (&self.service, key);
             Err(TgTrunkError::UnsupportedOs {
                 os: std::env::consts::OS,
@@ -97,9 +99,9 @@ impl SecretStore for KeyringSecretStore {
     }
 }
 
-fn map_keyring_error(operation: &str, key: &str, err: keyring::Error) -> TgTrunkError {
+fn describe_keyring_error(err: &keyring::Error) -> String {
     // Drop raw secret payloads on encoding/format errors and never format entry lists.
-    let detail = match err {
+    match err {
         keyring::Error::NoStorageAccess(source) => format!("storage access denied ({source})"),
         keyring::Error::PlatformFailure(source) => format!("platform failure ({source})"),
         keyring::Error::BadEncoding(_) => "stored secret is not valid UTF-8".to_owned(),
@@ -116,11 +118,34 @@ fn map_keyring_error(operation: &str, key: &str, err: keyring::Error) -> TgTrunk
         keyring::Error::NotSupportedByStore(reason) => format!("unsupported by store ({reason})"),
         keyring::Error::NoEntry => "entry not found".to_owned(),
         _ => "unexpected keyring error".to_owned(),
+    }
+}
+
+fn map_keyring_error(operation: &str, key: &str, err: keyring::Error) -> TgTrunkError {
+    TgTrunkError::SecretStore(format!(
+        "{operation} failed for key '{key}': {}",
+        describe_keyring_error(&err)
+    ))
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn map_no_default_store_error(
+    operation: &str,
+    key: &str,
+    init_err: Option<&keyring::Error>,
+) -> TgTrunkError {
+    let detail = match init_err {
+        Some(source) => format!(
+            "default credential store unavailable ({})",
+            describe_keyring_error(source)
+        ),
+        None => "default credential store unavailable".to_owned(),
     };
     TgTrunkError::SecretStore(format!("{operation} failed for key '{key}': {detail}"))
 }
 
 /// Loads `tdlib_db_key` from `store`, or generates and stores 32 OS-random bytes as 64 lowercase hex chars.
+/// Callers must serialize first-time initialization to avoid generating competing keys.
 pub fn get_or_create_tdlib_db_key(store: &dyn SecretStore) -> Result<String, TgTrunkError> {
     if let Some(existing) = store.get(KEY_TDLIB_DB_KEY)? {
         if existing.is_empty() {
@@ -369,7 +394,33 @@ mod tests {
     }
 
     #[test]
-    fn keyring_secret_store_new_does_not_mutate_keychain() {
+    fn no_default_store_error_includes_store_status_detail() {
+        let init_err =
+            keyring::Error::PlatformFailure(Box::new(io::Error::other("dbus daemon missing")));
+        let with_source = map_no_default_store_error(
+            "open Linux Secret Service entry",
+            KEY_API_ID,
+            Some(&init_err),
+        );
+        let TgTrunkError::SecretStore(msg) = with_source else {
+            panic!("expected TgTrunkError::SecretStore");
+        };
+        assert!(msg.contains("open Linux Secret Service entry"));
+        assert!(msg.contains(KEY_API_ID));
+        assert!(msg.contains("default credential store unavailable"));
+        assert!(msg.contains("dbus daemon missing"));
+
+        let without_source =
+            map_no_default_store_error("open Windows Credential Manager entry", KEY_API_ID, None);
+        let TgTrunkError::SecretStore(fallback) = without_source else {
+            panic!("expected TgTrunkError::SecretStore");
+        };
+        assert!(fallback.contains("default credential store unavailable"));
+        assert!(!fallback.contains("()"));
+    }
+
+    #[test]
+    fn keyring_secret_store_debug_includes_service_name() {
         let store = KeyringSecretStore::new("tgtrunk-unit-test-service");
         let rendered = format!("{store:?}");
         assert!(rendered.contains("tgtrunk-unit-test-service"));
