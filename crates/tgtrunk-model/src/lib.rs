@@ -10,6 +10,7 @@ pub use error::TgTrunkError;
 pub use ports::{Clock, FileSystem, LocalStore, MetadataStore, SecretStore, Transport};
 pub use types::{
     AppState, ChannelId, ChannelSummary, DeletePolicy, DeviceId, DirEntry, FileEntry,
-    LocalScanEntry, MessageId, NodeId, NodeKind, QueueJob, QueueJobKind, RelPath, RemoteMessage,
-    RemoteUpdate, ScanResult, Sha256Hex, SyncEvent, SyncMode, SyncSide, TreeSnapshot,
+    LocalScanEntry, MessageId, NodeId, NodeKind, QueueJob, QueueJobId, QueueJobKind, RelPath,
+    RemoteMessage, RemoteUpdate, ScanResult, Sha256Hex, SyncEvent, SyncMode, SyncSide,
+    TreeSnapshot,
 };

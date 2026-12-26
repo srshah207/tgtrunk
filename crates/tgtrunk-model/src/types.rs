@@ -146,6 +146,33 @@ impl From<i64> for MessageId {
     }
 }
 
+/// Persisted `local.db` `transfer_queue` row identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct QueueJobId(pub i64);
+
+impl QueueJobId {
+    pub const fn new(raw: i64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
+impl fmt::Display for QueueJobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<i64> for QueueJobId {
+    fn from(raw: i64) -> Self {
+        Self(raw)
+    }
+}
+
 /// Lowercase 64-char hexadecimal SHA-256 content digest.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -425,7 +452,7 @@ pub enum QueueJobKind {
 /// Persisted transfer or delete job stored in `local.db`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueJob {
-    pub id: i64,
+    pub id: QueueJobId,
     pub kind: QueueJobKind,
     pub node_id: Option<NodeId>,
     pub rel_path: RelPath,

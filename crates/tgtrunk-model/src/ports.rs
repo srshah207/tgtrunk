@@ -9,8 +9,8 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::error::TgTrunkError;
 use crate::types::{
-    AppState, ChannelId, ChannelSummary, FileEntry, MessageId, NodeId, QueueJob, QueueJobKind,
-    RelPath, RemoteMessage, RemoteUpdate, ScanResult, Sha256Hex, TreeSnapshot,
+    AppState, ChannelId, ChannelSummary, FileEntry, MessageId, NodeId, QueueJob, QueueJobId,
+    QueueJobKind, RelPath, RemoteMessage, RemoteUpdate, ScanResult, Sha256Hex, TreeSnapshot,
 };
 
 /// Remote channel transport port (implemented by `tgtrunk-transport-tdlib` and test fakes).
@@ -109,10 +109,10 @@ pub trait LocalStore: Send + Sync {
         node_id: Option<NodeId>,
         rel_path: &RelPath,
         target_msg_id: Option<MessageId>,
-    ) -> Result<i64, TgTrunkError>;
+    ) -> Result<QueueJobId, TgTrunkError>;
     fn list_pending_jobs(&self) -> Result<Vec<QueueJob>, TgTrunkError>;
-    fn record_job_failure(&self, job_id: i64, error: &str) -> Result<(), TgTrunkError>;
-    fn complete_job(&self, job_id: i64) -> Result<(), TgTrunkError>;
+    fn record_job_failure(&self, job_id: QueueJobId, error: &str) -> Result<(), TgTrunkError>;
+    fn complete_job(&self, job_id: QueueJobId) -> Result<(), TgTrunkError>;
 
     fn load_app_state(&self) -> Result<Option<AppState>, TgTrunkError>;
     fn save_app_state(&self, state: &AppState) -> Result<(), TgTrunkError>;
