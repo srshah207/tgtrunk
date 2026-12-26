@@ -1,0 +1,19 @@
+[package]
+name = "tgtrunk-secrets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+test-util = []
+
+[lints]
+workspace = true
+
+[dependencies]
+getrandom.workspace = true
+hex.workspace = true
+keyring.workspace = true
+tgtrunk-model = { path = "../tgtrunk-model" }

@@ -5,6 +5,7 @@ members = [
   "crates/tgtrunk-meta",
   "crates/tgtrunk-store",
   "crates/tgtrunk-fs",
+  "crates/tgtrunk-secrets",
 ]
 
 [workspace.package]
@@ -29,7 +30,9 @@ opt-level = 2
 
 [workspace.dependencies]
 async-trait = "0.1"
+getrandom = "0.4"
 hex = "0.4"
+keyring = "4.2"
 loro = "1.21"
 notify-debouncer-full = "0.8"
 relative-path = { version = "1.9", features = ["serde"] }
