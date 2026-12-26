@@ -196,7 +196,7 @@ pub fn plan_sync(
                 match (local_changed, remote_changed) {
                     (false, false) => {}
                     (true, false) => {
-                        let existing = Some((rem.node_id, rem.msg_id.or(syn.msg_id)));
+                        let existing = Some((rem.node_id, effective_msg_id(rem, syn)));
                         plan_local_write(rel_path, loc, existing, size_limit, &mut plan);
                     }
                     (false, true) => {
@@ -234,7 +234,7 @@ pub fn plan_sync(
                     plan.actions.push(SyncAction::DeleteRemote {
                         node_id: rem.node_id,
                         rel_path: rel_path.clone(),
-                        msg_id: rem.msg_id.or(syn.msg_id),
+                        msg_id: effective_msg_id(rem, syn),
                     });
                 }
             }
@@ -256,16 +256,21 @@ fn split_file_name(file_name: &str) -> (&str, Option<&str>) {
 
 fn plan_dirs(local: &LocalState, remote: &TreeSnapshot, plan: &mut SyncPlan) {
     let local_dirs: BTreeSet<&RelPath> = local.dirs.iter().collect();
-    let remote_dirs: BTreeSet<&RelPath> = remote.dirs.iter().map(|dir| &dir.rel_path).collect();
+    // Retain suppressed remote dir paths so matching local paths do not trigger CreateRemoteDir.
+    let remote_dirs: BTreeMap<&RelPath, NodeId> = remote
+        .dirs
+        .iter()
+        .map(|dir| (&dir.rel_path, dir.node_id))
+        .collect();
 
-    for dir in &remote_dirs {
-        if !local_dirs.contains(dir) {
+    for (dir, node_id) in &remote_dirs {
+        if !local_dirs.contains(dir) && !is_suppressed(*node_id, local) {
             plan.actions
                 .push(SyncAction::CreateLocalDir((*dir).clone()));
         }
     }
     for dir in &local_dirs {
-        if !remote_dirs.contains(dir) {
+        if !remote_dirs.contains_key(dir) {
             plan.actions
                 .push(SyncAction::CreateRemoteDir((*dir).clone()));
         }
@@ -276,11 +281,16 @@ fn is_suppressed(node_id: NodeId, local: &LocalState) -> bool {
     local.os_skipped_nodes.contains(&node_id) || local.local_dismissed_nodes.contains(&node_id)
 }
 
+fn effective_msg_id(rem: &FileEntry, syn: &FileEntry) -> Option<MessageId> {
+    rem.msg_id
+        .or_else(|| (rem.node_id == syn.node_id).then_some(syn.msg_id).flatten())
+}
+
 fn is_local_changed(loc: &LocalFileInput, syn: &FileEntry) -> bool {
-    match &loc.sha256 {
-        None => false,
-        Some(hash) => hash != &syn.sha256 || loc.size != syn.size,
+    if loc.size != syn.size {
+        return true;
     }
+    loc.sha256.as_ref().is_some_and(|hash| hash != &syn.sha256)
 }
 
 fn is_remote_changed(rem: &FileEntry, syn: &FileEntry) -> bool {
@@ -1113,5 +1123,145 @@ mod tests {
                 SyncAction::CreateRemoteDir(rel("local_only")),
             ]
         );
+    }
+
+    #[test]
+    fn suppressed_dirs_are_not_created_locally_or_remotely() {
+        let os_skipped_dir = test_node(510);
+        let dismissed_dir = test_node(511);
+        let matched_suppressed_dir = test_node(512);
+        let active_dir = test_node(513);
+
+        let mut local = LocalState {
+            dirs: vec![rel("matched_dismissed")],
+            ..LocalState::default()
+        };
+        local.os_skipped_nodes.insert(os_skipped_dir);
+        local.local_dismissed_nodes.insert(dismissed_dir);
+        local.local_dismissed_nodes.insert(matched_suppressed_dir);
+
+        let remote = TreeSnapshot {
+            dirs: vec![
+                DirEntry {
+                    node_id: os_skipped_dir,
+                    rel_path: rel("CON"),
+                    name: "CON".to_owned(),
+                },
+                DirEntry {
+                    node_id: dismissed_dir,
+                    rel_path: rel("dismissed"),
+                    name: "dismissed".to_owned(),
+                },
+                DirEntry {
+                    node_id: matched_suppressed_dir,
+                    rel_path: rel("matched_dismissed"),
+                    name: "matched_dismissed".to_owned(),
+                },
+                DirEntry {
+                    node_id: active_dir,
+                    rel_path: rel("active"),
+                    name: "active".to_owned(),
+                },
+            ],
+            files: vec![],
+        };
+
+        let plan = plan_sync(&local, &remote, &[], &default_opts());
+        assert_eq!(
+            plan.actions,
+            vec![SyncAction::CreateLocalDir(rel("active"))]
+        );
+    }
+
+    #[test]
+    fn replaced_remote_node_does_not_inherit_previous_msg_id() {
+        let old_node = test_node(520);
+        let new_node = test_node(521);
+
+        let syn_edit = file_entry(
+            old_node,
+            "edit.txt",
+            10,
+            100,
+            test_sha('1'),
+            Some(MessageId::new(80)),
+        );
+        let rem_edit = file_entry(new_node, "edit.txt", 10, 100, test_sha('1'), None);
+        let local_edit = LocalState {
+            files: vec![local_file("edit.txt", 12, 200, Some(test_sha('2')))],
+            ..LocalState::default()
+        };
+        let edit_plan = plan_sync(
+            &local_edit,
+            &TreeSnapshot {
+                dirs: vec![],
+                files: vec![rem_edit],
+            },
+            std::slice::from_ref(&syn_edit),
+            &default_opts(),
+        );
+        assert_eq!(
+            edit_plan.actions,
+            vec![SyncAction::UploadEdit {
+                node_id: new_node,
+                rel_path: rel("edit.txt"),
+                old_msg_id: None,
+                size: 12,
+                mtime: 200,
+                sha256: test_sha('2'),
+            }]
+        );
+
+        let syn_del = file_entry(
+            old_node,
+            "gone.txt",
+            10,
+            100,
+            test_sha('3'),
+            Some(MessageId::new(81)),
+        );
+        let rem_del = file_entry(new_node, "gone.txt", 10, 100, test_sha('3'), None);
+        let del_plan = plan_sync(
+            &LocalState::default(),
+            &TreeSnapshot {
+                dirs: vec![],
+                files: vec![rem_del],
+            },
+            std::slice::from_ref(&syn_del),
+            &default_opts(),
+        );
+        assert_eq!(
+            del_plan.actions,
+            vec![SyncAction::DeleteRemote {
+                node_id: new_node,
+                rel_path: rel("gone.txt"),
+                msg_id: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn local_size_change_without_sha256_is_treated_as_changed() {
+        let node = test_node(530);
+        let syn = file_entry(
+            node,
+            "resized.bin",
+            10,
+            100,
+            test_sha('a'),
+            Some(MessageId::new(90)),
+        );
+        let local = LocalState {
+            files: vec![local_file("resized.bin", 20, 100, None)],
+            ..LocalState::default()
+        };
+        let plan = plan_sync(
+            &local,
+            &TreeSnapshot::default(),
+            std::slice::from_ref(&syn),
+            &default_opts(),
+        );
+        assert!(plan.actions.is_empty());
+        assert_eq!(plan.warnings.len(), 1);
     }
 }
