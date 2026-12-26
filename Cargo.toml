@@ -6,6 +6,21 @@ members = ["crates/tgtrunk-model"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+# Optimize dependencies once in dev builds so tests run fast while workspace edits stay incremental.
+[profile.dev.package."*"]
+opt-level = 2
 
 [workspace.dependencies]
 async-trait = "0.1"

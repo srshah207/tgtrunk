@@ -110,7 +110,9 @@ impl SnapshotCaptionV1 {
 
         for (key, value) in parse_versioned_kv(raw, SNAPSHOT_HEADER)? {
             match key {
-                "checkpoint_msg_id" => checkpoint_msg_id = value.parse::<i64>().ok().map(MessageId::new),
+                "checkpoint_msg_id" => {
+                    checkpoint_msg_id = value.parse::<i64>().ok().map(MessageId::new)
+                }
                 "device" => device_id = value.parse().ok(),
                 "created" => created_unix = value.parse().ok(),
                 _ => {}
@@ -159,9 +161,11 @@ mod tests {
 
     #[test]
     fn caption_v1_trims_or_omits_path_at_1024_chars() {
-        let deep_segments = (0..150).map(|i| format!("folder_{i:03}")).collect::<Vec<_>>();
-        let deep_path =
-            RelPath::parse(&format!("{}/budget.xlsx", deep_segments.join("/"))).expect("valid path");
+        let deep_segments = (0..150)
+            .map(|i| format!("folder_{i:03}"))
+            .collect::<Vec<_>>();
+        let deep_path = RelPath::parse(&format!("{}/budget.xlsx", deep_segments.join("/")))
+            .expect("valid path");
         assert!(deep_path.as_str().chars().count() > 1_500);
 
         let caption = sample_caption(Some(deep_path));

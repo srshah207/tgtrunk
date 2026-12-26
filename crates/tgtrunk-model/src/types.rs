@@ -581,7 +581,9 @@ mod tests {
     fn rel_path_join_segment_validates_single_segment() {
         let base = RelPath::parse("Finance/2026").expect("valid base path");
         assert_eq!(
-            base.join_segment("budget.xlsx").expect("valid segment").as_str(),
+            base.join_segment("budget.xlsx")
+                .expect("valid segment")
+                .as_str(),
             "Finance/2026/budget.xlsx"
         );
         for invalid in ["", ".", "..", "a/b", r"a\b", "a\0b"] {
