@@ -407,23 +407,44 @@ impl TransferProgressRegistry {
         is_completed: bool,
         now: Instant,
     ) {
+        let normalized = normalize_progress_path(local_path);
+        {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if state.uploads.is_empty()
+                || try_emit_upload(
+                    &mut state.uploads,
+                    &normalized,
+                    local_path,
+                    file_id,
+                    done,
+                    total,
+                    is_completed,
+                    now,
+                )
+            {
+                return;
+            }
+        }
+        // Canonicalize only on lookup miss so normal updates incur zero disk I/O or lock contention.
+        let Ok(canon) = fs::canonicalize(local_path) else {
+            return;
+        };
+        let canon_normalized = normalize_progress_path(&canon);
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        let normalized = normalize_progress_path(local_path);
-        let matched_key = if state.uploads.contains_key(&normalized) {
-            Some(normalized)
-        } else if normalized != local_path && state.uploads.contains_key(local_path) {
-            Some(local_path.to_path_buf())
-        } else {
-            None
-        };
-        if let Some(key) = matched_key
-            && let Some(entry) = state.uploads.get_mut(&key)
-            && !maybe_emit_progress(entry, file_id, done, total, is_completed, now)
-        {
-            state.uploads.remove(&key);
-        }
+        let _ = try_emit_upload(
+            &mut state.uploads,
+            &canon_normalized,
+            &canon,
+            file_id,
+            done,
+            total,
+            is_completed,
+            now,
+        );
     }
 
     fn record_download_progress(
@@ -490,8 +511,56 @@ impl TransferProgressRegistry {
 }
 
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn try_emit_upload(
+    uploads: &mut HashMap<PathBuf, ProgressEntry>,
+    normalized: &Path,
+    raw: &Path,
+    file_id: i32,
+    done: u64,
+    total: u64,
+    is_completed: bool,
+    now: Instant,
+) -> bool {
+    let matched_key = if uploads.contains_key(normalized) {
+        normalized.to_path_buf()
+    } else if normalized != raw && uploads.contains_key(raw) {
+        raw.to_path_buf()
+    } else {
+        return false;
+    };
+    if let Some(entry) = uploads.get_mut(&matched_key)
+        && !maybe_emit_progress(entry, file_id, done, total, is_completed, now)
+    {
+        uploads.remove(&matched_key);
+    }
+    true
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn normalize_progress_path(path: &Path) -> PathBuf {
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_verbatim_prefix(abs)
+}
+
+// Windows `fs::canonicalize` adds `\\?\` while TDLib reports plain paths in `Update::File`.
+#[cfg(target_os = "windows")]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    if let Some(unc_tail) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc_tail}"))
+    } else if let Some(plain_tail) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(plain_tail)
+    } else {
+        path
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
 }
 
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -1629,6 +1698,33 @@ mod tests {
         assert_eq!(
             tdlib_log_path(Path::new("db")),
             PathBuf::from("db/tdlib.log")
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn transfer_progress_registry_matches_windows_verbatim_and_plain_paths() {
+        let registry = Arc::new(TransferProgressRegistry::default());
+        let (tx, mut rx) = mpsc::channel(4);
+        let verbatim = Path::new(r"\\?\D:\sync\video.mp4");
+        let plain = Path::new(r"D:\sync\video.mp4");
+        let _guard = registry.register_upload(verbatim, tx);
+
+        registry.record_upload_progress(plain, 42, 512, 1024, false, Instant::now());
+        assert_eq!(
+            rx.try_recv()
+                .expect("plain TDLib path must match verbatim sync_root"),
+            TransferProgress {
+                done: 512,
+                total: 1024
+            }
+        );
+
+        let verbatim_unc = Path::new(r"\\?\UNC\server\share\doc.pdf");
+        let plain_unc = Path::new(r"\\server\share\doc.pdf");
+        assert_eq!(
+            normalize_progress_path(verbatim_unc),
+            normalize_progress_path(plain_unc)
         );
     }
 
