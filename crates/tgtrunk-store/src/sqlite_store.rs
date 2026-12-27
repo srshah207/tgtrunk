@@ -117,15 +117,53 @@ impl LocalStore for SqliteLocalStore {
 
     fn load_app_state(&self) -> Result<Option<AppState>, TgTrunkError> {
         let conn = lock_connection(&self.conn)?;
-        conn.query_row(
-            "SELECT device_id, channel_id, sync_root, checkpoint_msg_id, last_loro_vv,
-                    last_snapshot_edit_date, paused
-             FROM app_state WHERE singleton_id = 1",
-            [],
-            row_to_app_state,
-        )
-        .optional()
-        .map_err(storage_err)
+        let Some(mut state) = conn
+            .query_row(
+                "SELECT device_id, channel_id, sync_root, checkpoint_msg_id, last_loro_vv,
+                        last_snapshot_edit_date, paused
+                 FROM app_state WHERE singleton_id = 1",
+                [],
+                row_to_app_state,
+            )
+            .optional()
+            .map_err(storage_err)?
+        else {
+            return Ok(None);
+        };
+
+        // Overlay live primary binding and channel state so WorkspaceStore mutations show through.
+        if let Some(primary_id) = resolve_primary_binding_id(&conn)? {
+            let live = conn
+                .query_row(
+                    "SELECT sb.channel_id, sb.local_root, c.checkpoint_msg_id, c.last_loro_vv,
+                            c.last_snapshot_edit_date, sb.paused
+                     FROM sync_bindings sb
+                     JOIN channels c ON c.channel_id = sb.channel_id
+                     WHERE sb.binding_id = ?1",
+                    params![primary_id.to_string()],
+                    |row| {
+                        let local_root: String = row.get(1)?;
+                        Ok(AppState {
+                            device_id: state.device_id,
+                            channel_id: Some(ChannelId::new(row.get::<_, i64>(0)?)),
+                            sync_root: (!local_root.is_empty()).then(|| PathBuf::from(local_root)),
+                            checkpoint_msg_id: row.get::<_, Option<i64>>(2)?.map(MessageId::new),
+                            last_loro_vv: row.get(3)?,
+                            last_snapshot_edit_date: row.get(4)?,
+                            paused: row.get(5)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(storage_err)?;
+            if let Some(mut overlay) = live {
+                if overlay.sync_root.is_none() {
+                    overlay.sync_root = state.sync_root;
+                }
+                state = overlay;
+            }
+        }
+        Ok(Some(state))
     }
 
     fn save_app_state(&self, state: &AppState) -> Result<(), TgTrunkError> {
@@ -196,8 +234,8 @@ impl LocalStore for SqliteLocalStore {
                 .map_err(storage_err)?;
             }
 
-            if let Some(root) = sync_root {
-                if let Some(primary_id) = resolve_primary_binding_id(&conn)? {
+            if let Some(primary_id) = resolve_primary_binding_id(&conn)? {
+                if let Some(root) = sync_root {
                     conn.execute(
                         "UPDATE sync_bindings
                          SET channel_id = ?2, local_root = ?3, paused = ?4
@@ -207,14 +245,22 @@ impl LocalStore for SqliteLocalStore {
                     .map_err(storage_err)?;
                 } else {
                     conn.execute(
-                        "INSERT INTO sync_bindings (
-                            binding_id, channel_id, local_root, remote_prefix, remote_prefix_norm,
-                            sync_mode, delete_policy, paused, created_at
-                         ) VALUES (?1, ?2, ?3, NULL, '', 'mirror', 'mirror', ?4, 0)",
-                        params![DEFAULT_BINDING_ID, channel_id.get(), root, state.paused],
+                        "UPDATE sync_bindings
+                         SET channel_id = ?2, paused = ?3
+                         WHERE binding_id = ?1",
+                        params![primary_id.to_string(), channel_id.get(), state.paused],
                     )
                     .map_err(storage_err)?;
                 }
+            } else if let Some(root) = sync_root {
+                conn.execute(
+                    "INSERT INTO sync_bindings (
+                        binding_id, channel_id, local_root, remote_prefix, remote_prefix_norm,
+                        sync_mode, delete_policy, paused, created_at
+                     ) VALUES (?1, ?2, ?3, NULL, '', 'mirror', 'mirror', ?4, 0)",
+                    params![DEFAULT_BINDING_ID, channel_id.get(), root, state.paused],
+                )
+                .map_err(storage_err)?;
             }
 
             if channel_id.get() != DEFAULT_CHANNEL_ID {
@@ -1111,6 +1157,170 @@ mod tests {
         assert_eq!(
             store.load_pending_meta().expect("load carried meta"),
             Some(b"early-delta".to_vec())
+        );
+    }
+
+    struct TempDb(PathBuf);
+
+    impl TempDb {
+        fn new() -> Self {
+            Self(
+                std::env::temp_dir()
+                    .join(format!("tgtrunk-store-test-{}.db", uuid::Uuid::new_v4())),
+            )
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut file = self.0.as_os_str().to_os_string();
+                file.push(suffix);
+                let _ = std::fs::remove_file(PathBuf::from(file));
+            }
+        }
+    }
+
+    #[test]
+    fn load_app_state_reflects_workspace_channel_and_binding_mutations() {
+        use crate::SqliteWorkspaceStore;
+        use tgtrunk_model::{ChannelRecord, WorkspaceStore};
+
+        let db = TempDb::new();
+        let store = SqliteLocalStore::open(&db.0).expect("open local store");
+        let ws = SqliteWorkspaceStore::open(&db.0).expect("open workspace store");
+
+        let dev = DeviceId::new();
+        store
+            .save_app_state(&AppState {
+                device_id: dev,
+                channel_id: Some(ChannelId::new(-1001)),
+                sync_root: Some(PathBuf::from("D:/Alpha")),
+                checkpoint_msg_id: Some(MessageId::new(10)),
+                last_loro_vv: Some(vec![1]),
+                last_snapshot_edit_date: 100,
+                paused: false,
+            })
+            .expect("save initial app state");
+
+        ws.upsert_channel(&ChannelRecord {
+            channel_id: ChannelId::new(-1001),
+            title: "Alpha".to_owned(),
+            checkpoint_msg_id: Some(MessageId::new(42)),
+            last_loro_vv: Some(vec![9, 8]),
+            last_snapshot_edit_date: 999,
+            last_seen_at: Some(1_700_000_000),
+        })
+        .expect("update channel");
+
+        let mut binding = ws.list_bindings().expect("list bindings").remove(0);
+        binding.paused = true;
+        binding.local_root = PathBuf::from("D:/AlphaMoved");
+        ws.update_binding(&binding).expect("update binding");
+
+        let loaded = store
+            .load_app_state()
+            .expect("load app state")
+            .expect("app state exists");
+        assert_eq!(loaded.device_id, dev);
+        assert_eq!(loaded.channel_id, Some(ChannelId::new(-1001)));
+        assert_eq!(loaded.sync_root, Some(PathBuf::from("D:/AlphaMoved")));
+        assert_eq!(loaded.checkpoint_msg_id, Some(MessageId::new(42)));
+        assert_eq!(loaded.last_loro_vv, Some(vec![9, 8]));
+        assert_eq!(loaded.last_snapshot_edit_date, 999);
+        assert!(loaded.paused);
+
+        ws.upsert_channel(&ChannelRecord {
+            channel_id: ChannelId::new(-1002),
+            title: "Beta".to_owned(),
+            checkpoint_msg_id: Some(MessageId::new(77)),
+            last_loro_vv: Some(vec![3, 4]),
+            last_snapshot_edit_date: 1234,
+            last_seen_at: Some(1_700_000_001),
+        })
+        .expect("insert second channel");
+        binding.channel_id = ChannelId::new(-1002);
+        ws.update_binding(&binding).expect("rebind channel");
+
+        let rebound = store
+            .load_app_state()
+            .expect("load rebound app state")
+            .expect("app state exists");
+        assert_eq!(rebound.channel_id, Some(ChannelId::new(-1002)));
+        assert_eq!(rebound.checkpoint_msg_id, Some(MessageId::new(77)));
+        assert_eq!(rebound.last_loro_vv, Some(vec![3, 4]));
+        assert_eq!(rebound.last_snapshot_edit_date, 1234);
+    }
+
+    #[test]
+    fn save_app_state_without_sync_root_migrates_default_binding_off_default_channel() {
+        use crate::SqliteWorkspaceStore;
+        use tgtrunk_model::WorkspaceStore;
+
+        let db = TempDb::new();
+        let store = SqliteLocalStore::open(&db.0).expect("open local store");
+        let ws = SqliteWorkspaceStore::open(&db.0).expect("open workspace store");
+
+        let rel = RelPath::parse("notes/todo.txt").expect("valid rel path");
+        store
+            .enqueue_job(QueueJobKind::Upload, None, &rel, None)
+            .expect("enqueue job");
+        store
+            .save_pending_meta(b"queued-delta")
+            .expect("save pending meta on default channel");
+
+        let dev = DeviceId::new();
+        store
+            .save_app_state(&AppState {
+                device_id: dev,
+                channel_id: Some(ChannelId::new(-1001)),
+                sync_root: None,
+                checkpoint_msg_id: None,
+                last_loro_vv: None,
+                last_snapshot_edit_date: 0,
+                paused: true,
+            })
+            .expect("save app state without sync root");
+
+        assert_eq!(
+            ws.get_channel(ChannelId::new(DEFAULT_CHANNEL_ID))
+                .expect("get default channel"),
+            None
+        );
+        let bindings = ws.list_bindings().expect("list bindings");
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].channel_id, ChannelId::new(-1001));
+        assert!(bindings[0].paused);
+        assert_eq!(
+            ws.load_channel_pending_meta(ChannelId::new(-1001))
+                .expect("load channel pending meta"),
+            Some(b"queued-delta".to_vec())
+        );
+
+        assert_eq!(
+            store.load_pending_meta().expect("load pending meta"),
+            Some(b"queued-delta".to_vec())
+        );
+        let loaded = store
+            .load_app_state()
+            .expect("load app state")
+            .expect("app state exists");
+        assert_eq!(loaded.channel_id, Some(ChannelId::new(-1001)));
+        assert_eq!(loaded.sync_root, None);
+        assert!(loaded.paused);
+
+        store
+            .save_pending_meta(b"next-delta")
+            .expect("save next pending meta");
+        assert_eq!(
+            ws.load_channel_pending_meta(ChannelId::new(-1001))
+                .expect("load updated channel pending meta"),
+            Some(b"next-delta".to_vec())
+        );
+        assert_eq!(
+            ws.get_channel(ChannelId::new(DEFAULT_CHANNEL_ID))
+                .expect("default channel still absent"),
+            None
         );
     }
 }

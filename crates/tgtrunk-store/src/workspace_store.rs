@@ -72,11 +72,21 @@ fn normalize_path(path: &Path) -> NormalizedPath {
         (PathRoot::Relative, unified.as_str())
     };
 
-    let segments = rest
-        .split('/')
-        .filter(|segment| !segment.is_empty() && *segment != ".")
-        .map(normalize_segment_case)
-        .collect();
+    let mut segments = Vec::new();
+    for segment in rest.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => match segments.last().map(String::as_str) {
+                Some("..") => segments.push("..".to_owned()),
+                Some(_) => {
+                    segments.pop();
+                }
+                None if root == PathRoot::Relative => segments.push("..".to_owned()),
+                None => {}
+            },
+            _ => segments.push(normalize_segment_case(segment)),
+        }
+    }
     NormalizedPath { root, segments }
 }
 
@@ -1221,5 +1231,79 @@ mod tests {
                 .expect("b1 exists")
                 .paused
         );
+    }
+
+    #[test]
+    fn paths_overlap_resolves_parent_dir_segments() {
+        // Drive-rooted false positive and false negative.
+        assert!(!paths_overlap(
+            Path::new(r"D:\Photos\..\Videos"),
+            Path::new(r"D:\Photos")
+        ));
+        assert!(paths_overlap(
+            Path::new(r"D:\Videos\..\Photos"),
+            Path::new(r"D:\Photos")
+        ));
+        assert!(paths_overlap(
+            Path::new(r"D:\..\..\Photos"),
+            Path::new(r"D:\Photos")
+        ));
+        assert!(paths_overlap(
+            Path::new(r"D:\Videos\..\Photos\2026"),
+            Path::new(r"D:\Photos")
+        ));
+
+        // POSIX-rooted and UNC-rooted resolution and clamping at root.
+        assert!(!paths_overlap(
+            Path::new("/photos/../videos"),
+            Path::new("/photos")
+        ));
+        assert!(paths_overlap(
+            Path::new("/videos/../photos"),
+            Path::new("/photos")
+        ));
+        assert!(paths_overlap(
+            Path::new("/../../photos"),
+            Path::new("/photos")
+        ));
+        assert!(!paths_overlap(
+            Path::new(r"\\server\share\dir\..\other"),
+            Path::new(r"\\server\share\dir")
+        ));
+        assert!(paths_overlap(
+            Path::new(r"\\server\share\dir\..\other"),
+            Path::new(r"\\server\share\other")
+        ));
+
+        // Relative paths retain leading ".." segments and collapse inner pairs.
+        assert!(paths_overlap(Path::new("a/../b"), Path::new("b")));
+        assert!(!paths_overlap(Path::new("../a"), Path::new("../b")));
+        assert!(!paths_overlap(Path::new("../../a"), Path::new("../a")));
+        assert!(paths_overlap(Path::new("../a/../b"), Path::new("../b")));
+        assert!(!paths_overlap(Path::new("a/.."), Path::new("a")));
+
+        let ws = SqliteWorkspaceStore::open_in_memory().expect("open workspace store");
+        ws.upsert_channel(&sample_channel(-1001, "Photos"))
+            .expect("upsert ch");
+        ws.create_binding(&sample_binding(-1001, r"D:\Photos", None))
+            .expect("create base binding");
+        assert!(
+            ws.create_binding(&sample_binding(-1001, r"D:\Videos\..\Photos", None))
+                .is_err()
+        );
+        ws.create_binding(&sample_binding(-1001, r"D:\Photos\..\Videos", None))
+            .expect("non-overlapping parent-dir path must succeed");
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(paths_overlap(
+                Path::new(r"\\?\D:\Videos\..\photos"),
+                Path::new(r"d:\PHOTOS")
+            ));
+            assert!(!paths_overlap(
+                Path::new(r"\\?\D:\Photos\..\Videos"),
+                Path::new(r"d:\photos")
+            ));
+        }
     }
 }
