@@ -54,6 +54,7 @@ struct FakeState {
     edit_media_count: usize,
     deleted_msg_ids: Vec<(ChannelId, MessageId)>,
     fail_next_upload_bytes_count: usize,
+    fail_next_downloads_by_file_id: HashMap<String, usize>,
     get_pinned_calls: usize,
     list_messages_calls: usize,
     is_premium: bool,
@@ -85,6 +86,7 @@ impl FakeTransport {
                 edit_media_count: 0,
                 deleted_msg_ids: Vec::new(),
                 fail_next_upload_bytes_count: 0,
+                fail_next_downloads_by_file_id: HashMap::new(),
                 get_pinned_calls: 0,
                 list_messages_calls: 0,
                 is_premium: false,
@@ -124,6 +126,12 @@ impl FakeTransport {
 
     pub fn fail_next_upload_bytes(&self, count: usize) {
         self.lock_state().fail_next_upload_bytes_count = count;
+    }
+
+    pub fn fail_next_download_for(&self, remote_file_id: &str, count: usize) {
+        self.lock_state()
+            .fail_next_downloads_by_file_id
+            .insert(remote_file_id.to_owned(), count);
     }
 
     pub fn deleted_msg_ids(&self) -> Vec<(ChannelId, MessageId)> {
@@ -351,7 +359,15 @@ impl Transport for FakeTransport {
         _file_id: Option<i32>,
     ) -> Result<PathBuf, TgTrunkError> {
         let (bytes, staged_path) = {
-            let state = self.lock_state();
+            let mut state = self.lock_state();
+            if let Some(remaining) = state.fail_next_downloads_by_file_id.get_mut(remote_file_id)
+                && *remaining > 0
+            {
+                *remaining -= 1;
+                return Err(TgTrunkError::Transport(format!(
+                    "injected download failure for {remote_file_id}"
+                )));
+            }
             let bytes =
                 state.files.get(remote_file_id).cloned().ok_or_else(|| {
                     TgTrunkError::NotFound(format!("remote file {remote_file_id}"))

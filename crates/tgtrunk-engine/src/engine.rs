@@ -1488,7 +1488,16 @@ where
                     .and_then(|()| file_size_and_mtime(&self.fs.absolute_path(&rel_path))),
             };
             let (remote_size, remote_mtime) = match remote_fetch {
-                Ok(meta) => meta,
+                Ok(meta) => {
+                    if let Some(job_id) = commits.pending_jobs.ids.remove(&(
+                        QueueJobKind::Download,
+                        rel_path.clone(),
+                        remote_msg_id,
+                    )) {
+                        self.local_store.complete_job(job_id)?;
+                    }
+                    meta
+                }
                 Err(err) => {
                     // Roll back rename so local bytes stay at the original path on fetch failure.
                     let _ = self.fs.rename_file(&conflict_path, &rel_path);
@@ -1896,14 +1905,12 @@ where
                     .transport
                     .upload_bytes(channel_id, &snapshot_bytes, SNAPSHOT_FILE_NAME, &caption)
                     .await?;
-                self.record_self_msg_id(uploaded.msg_id)?;
                 self.transport
                     .pin_message(channel_id, uploaded.msg_id)
                     .await?;
                 uploaded
             }
         };
-        self.record_self_msg_id(snap_msg.msg_id)?;
 
         *pinned_msg_id = Some(snap_msg.msg_id);
         *last_snapshot_edit_date = snap_msg.edit_date;

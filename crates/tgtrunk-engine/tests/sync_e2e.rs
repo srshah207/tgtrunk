@@ -1336,6 +1336,103 @@ async fn conflict_keep_both_appends_unique_suffix_when_conflict_path_exists() {
 }
 
 #[tokio::test]
+async fn conflict_transient_fetch_failure_clears_download_job_on_retry() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-conflict-retry")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+    let dev_b = DeviceFixture::new(
+        2,
+        transport.clone(),
+        clock,
+        channel.id,
+        EngineConfig::default(),
+    );
+
+    dev_a.write_file("report.txt", b"remote winner");
+    dev_a.engine.sync_once().await.expect("A initial sync");
+    let remote_file_id = transport
+        .messages_in_channel(channel.id)
+        .into_iter()
+        .find(|m| m.file_name.as_deref() == Some("report.txt"))
+        .and_then(|m| m.remote_file_id)
+        .expect("report.txt remote_file_id");
+
+    dev_b.write_file("report.txt", b"local conflict");
+    transport.fail_next_download_for(&remote_file_id, 1);
+
+    let first_summary = dev_b
+        .engine
+        .sync_once()
+        .await
+        .expect("B failing conflict sync");
+    assert_eq!(first_summary.conflicts, 0);
+    assert!(
+        first_summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("conflict fetch failed for 'report.txt'")),
+        "expected conflict fetch failure warning, got: {:?}",
+        first_summary.warnings
+    );
+    assert_eq!(dev_b.read_file("report.txt"), b"local conflict");
+    assert_eq!(
+        dev_b
+            .engine
+            .status()
+            .expect("status after failure")
+            .pending_jobs,
+        1
+    );
+
+    let mut events_rx = dev_b.engine.subscribe();
+    let retry_summary = dev_b
+        .engine
+        .sync_once()
+        .await
+        .expect("B retry conflict sync");
+    let events = collect_events(&mut events_rx);
+
+    assert_eq!(retry_summary.conflicts, 1);
+    assert!(
+        !retry_summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("conflict fetch failed")),
+        "unexpected conflict fetch failure warning on retry: {:?}",
+        retry_summary.warnings
+    );
+    assert_eq!(dev_b.read_file("report.txt"), b"remote winner");
+    let conflict_path = events
+        .into_iter()
+        .find_map(|event| match event {
+            SyncEvent::Conflict { conflict_path, .. } => Some(conflict_path),
+            _ => None,
+        })
+        .expect("expected Conflict event on retry");
+    assert_eq!(dev_b.read_file(conflict_path.as_str()), b"local conflict");
+    assert_eq!(
+        dev_b
+            .engine
+            .status()
+            .expect("status after retry")
+            .pending_jobs,
+        0
+    );
+    assert!(transport.staging_is_empty());
+}
+
+#[tokio::test]
 async fn watch_filters_unrelated_channel_updates_and_shuts_down_on_cancel() {
     let clock = FakeClock::new(1_766_780_000);
     let transport = FakeTransport::new(clock.clone());

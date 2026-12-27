@@ -2676,8 +2676,6 @@ name = "tgtrunk-engine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "hex",
- "sha2",
  "tempfile",
  "tgtrunk-fs",
  "tgtrunk-meta",
