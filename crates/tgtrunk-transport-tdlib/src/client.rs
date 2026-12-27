@@ -1,0 +1,1197 @@
+//! `tdlib-rs` client lifecycle, message mapping, and safe staging-cache cleanup.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use async_trait::async_trait;
+use tdlib_rs::enums::{
+    AuthorizationState, Chat as ChatEnum, ChatList, ChatType, Chats as ChatsEnum, File as FileEnum,
+    InputFile, InputMessageContent, Message as MessageEnum, MessageContent,
+    Messages as MessagesEnum, Update, User as UserEnum,
+};
+use tdlib_rs::functions;
+use tdlib_rs::types::{
+    Error as TdError, FormattedText, InputFileLocal, InputMessageDocument, Message,
+};
+use tempfile::TempDir;
+use tgtrunk_model::{
+    ChannelId, ChannelSummary, MessageId, RemoteMessage, RemoteUpdate, TgTrunkError, Transport,
+};
+use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::RecvError;
+
+const BROADCAST_CAPACITY: usize = 256;
+const HISTORY_PAGE_LIMIT: i32 = 100;
+const MAX_CHAT_LOAD_BATCHES: usize = 50;
+const MAX_CHATS_LIMIT: i32 = 200;
+const TDLIB_DOWNLOAD_PRIORITY_MAX: i32 = 32;
+const TDLIB_NOT_FOUND_CODE: i32 = 404;
+
+/// Configuration needed to start a TDLib client session without embedding secrets in code.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TdlibConfig {
+    pub api_id: i32,
+    pub api_hash: String,
+    pub db_dir: PathBuf,
+    pub files_dir: PathBuf,
+    pub db_encryption_key_hex: String,
+}
+
+impl fmt::Debug for TdlibConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never print `api_hash` or `db_encryption_key_hex` in logs or debug output.
+        f.debug_struct("TdlibConfig")
+            .field("api_id", &self.api_id)
+            .field("db_dir", &self.db_dir)
+            .field("files_dir", &self.files_dir)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+enum SendOutcome {
+    Succeeded {
+        old_message_id: i64,
+        message: Box<Message>,
+    },
+    Failed {
+        old_message_id: i64,
+        error: TdError,
+    },
+}
+
+/// TDLib-backed [`Transport`] adapter; run at most one instance per process because `tdlib_rs::receive` is global.
+pub struct TdlibTransport {
+    client_id: i32,
+    files_dir: PathBuf,
+    run_flag: Arc<AtomicBool>,
+    updates_tx: broadcast::Sender<RemoteUpdate>,
+    auth_tx: broadcast::Sender<AuthorizationState>,
+    send_events_tx: broadcast::Sender<SendOutcome>,
+    current_auth: Arc<Mutex<Option<AuthorizationState>>>,
+    staged_file_ids: Mutex<HashMap<PathBuf, i32>>,
+}
+
+impl Drop for TdlibTransport {
+    fn drop(&mut self) {
+        // Signal loop exit without blocking drop on `td_receive`'s 2s poll timeout.
+        self.run_flag.store(false, Ordering::Release);
+    }
+}
+
+impl TdlibTransport {
+    /// Starts TDLib, spawns its dedicated receive thread, and applies `WaitTdlibParameters`.
+    pub async fn start(cfg: TdlibConfig) -> Result<Self, TgTrunkError> {
+        #[cfg(target_os = "windows")]
+        {
+            Self::start_desktop(cfg, "Windows").await
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            Self::start_desktop(cfg, "macOS").await
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            Self::start_desktop(cfg, "Linux").await
+        }
+
+        #[cfg(any(
+            target_os = "android",
+            target_os = "ios",
+            not(any(
+                target_os = "windows",
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "android",
+                target_os = "ios"
+            ))
+        ))]
+        {
+            // M4+: Android NDK / iOS Xcode prebuilt libtdjson.
+            let _ = cfg;
+            Err(TgTrunkError::UnsupportedOs {
+                os: std::env::consts::OS,
+                feature: "TDLib native transport",
+            })
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    async fn start_desktop(cfg: TdlibConfig, device_model: &str) -> Result<Self, TgTrunkError> {
+        fs::create_dir_all(&cfg.db_dir).map_err(|err| {
+            TgTrunkError::Filesystem(format!(
+                "failed to create TDLib db_dir '{}': {err}",
+                cfg.db_dir.display()
+            ))
+        })?;
+        fs::create_dir_all(&cfg.files_dir).map_err(|err| {
+            TgTrunkError::Filesystem(format!(
+                "failed to create TDLib files_dir '{}': {err}",
+                cfg.files_dir.display()
+            ))
+        })?;
+
+        let client_id = tdlib_rs::create_client();
+        let run_flag = Arc::new(AtomicBool::new(true));
+        let (updates_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (auth_tx, _) = broadcast::channel(32);
+        let (send_events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let current_auth = Arc::new(Mutex::new(None));
+
+        spawn_receive_thread(
+            client_id,
+            Arc::clone(&run_flag),
+            updates_tx.clone(),
+            auth_tx.clone(),
+            send_events_tx.clone(),
+            Arc::clone(&current_auth),
+        )?;
+
+        let transport = Self {
+            client_id,
+            files_dir: cfg.files_dir.clone(),
+            run_flag,
+            updates_tx,
+            auth_tx,
+            send_events_tx,
+            current_auth,
+            staged_file_ids: Mutex::new(HashMap::new()),
+        };
+
+        // TDLib requires at least one request before emitting updates for a new client.
+        functions::set_log_verbosity_level(1, client_id)
+            .await
+            .map_err(|err| map_tdlib_error("set_log_verbosity_level", err))?;
+
+        let state = functions::get_authorization_state(client_id)
+            .await
+            .map_err(|err| map_tdlib_error("get_authorization_state", err))?;
+        update_cached_auth(&transport.current_auth, state.clone());
+
+        if matches!(state, AuthorizationState::WaitTdlibParameters) {
+            functions::set_tdlib_parameters(
+                false,
+                cfg.db_dir.to_string_lossy().into_owned(),
+                cfg.files_dir.to_string_lossy().into_owned(),
+                cfg.db_encryption_key_hex,
+                true,
+                true,
+                true,
+                false,
+                cfg.api_id,
+                cfg.api_hash,
+                "en".to_owned(),
+                device_model.to_owned(),
+                String::new(),
+                env!("CARGO_PKG_VERSION").to_owned(),
+                client_id,
+            )
+            .await
+            .map_err(|err| map_tdlib_error("set_tdlib_parameters", err))?;
+        }
+
+        Ok(transport)
+    }
+
+    pub fn files_dir(&self) -> &Path {
+        &self.files_dir
+    }
+
+    pub fn authorization_state(&self) -> Option<AuthorizationState> {
+        self.current_auth
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    pub fn subscribe_auth_states(&self) -> broadcast::Receiver<AuthorizationState> {
+        self.auth_tx.subscribe()
+    }
+
+    pub async fn submit_phone(&self, phone_number: &str) -> Result<(), TgTrunkError> {
+        functions::set_authentication_phone_number(phone_number.to_owned(), None, self.client_id)
+            .await
+            .map_err(|err| map_tdlib_error("set_authentication_phone_number", err))
+    }
+
+    pub async fn submit_code(&self, code: &str) -> Result<(), TgTrunkError> {
+        functions::check_authentication_code(code.to_owned(), self.client_id)
+            .await
+            .map_err(|err| map_tdlib_error("check_authentication_code", err))
+    }
+
+    pub async fn submit_password(&self, password: &str) -> Result<(), TgTrunkError> {
+        functions::check_authentication_password(password.to_owned(), self.client_id)
+            .await
+            .map_err(|err| map_tdlib_error("check_authentication_password", err))
+    }
+
+    pub async fn close(&self) -> Result<(), TgTrunkError> {
+        functions::close(self.client_id)
+            .await
+            .map_err(|err| map_tdlib_error("close", err))
+    }
+
+    async fn send_document_and_wait(
+        &self,
+        channel_id: ChannelId,
+        path: &Path,
+        caption: &str,
+    ) -> Result<RemoteMessage, TgTrunkError> {
+        // Subscribe before sending so fast local confirmations cannot race past the waiter.
+        let mut send_rx = self.send_events_tx.subscribe();
+        let content = document_input_content(path, caption);
+        let MessageEnum::Message(sent) =
+            functions::send_message(channel_id.get(), None, None, None, content, self.client_id)
+                .await
+                .map_err(|err| map_tdlib_error("send_message", err))?;
+
+        if sent.sending_state.is_none() {
+            return Ok(map_message(&sent));
+        }
+
+        // Wait for TDLib to replace the temporary local message id with the real server id.
+        loop {
+            match send_rx.recv().await {
+                Ok(SendOutcome::Succeeded {
+                    old_message_id,
+                    message,
+                }) if old_message_id == sent.id => {
+                    return Ok(map_message(&message));
+                }
+                Ok(SendOutcome::Failed {
+                    old_message_id,
+                    error,
+                }) if old_message_id == sent.id => {
+                    return Err(map_tdlib_error("send_message", error));
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(_)) => {
+                    return Err(TgTrunkError::Transport(
+                        "send confirmation lagged; upload outcome unknown".to_owned(),
+                    ));
+                }
+                Err(RecvError::Closed) => {
+                    return Err(TgTrunkError::Transport(
+                        "TDLib receive loop closed before upload completed".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn spawn_receive_thread(
+    client_id: i32,
+    run_flag: Arc<AtomicBool>,
+    updates_tx: broadcast::Sender<RemoteUpdate>,
+    auth_tx: broadcast::Sender<AuthorizationState>,
+    send_events_tx: broadcast::Sender<SendOutcome>,
+    current_auth: Arc<Mutex<Option<AuthorizationState>>>,
+) -> Result<(), TgTrunkError> {
+    thread::Builder::new()
+        .name("tgtrunk-tdlib-recv".to_owned())
+        .spawn(move || {
+            while run_flag.load(Ordering::Acquire) {
+                let Some((update, recv_client_id)) = tdlib_rs::receive() else {
+                    continue;
+                };
+                if recv_client_id != client_id {
+                    continue;
+                }
+
+                if let Some(mapped) = map_update(&update) {
+                    let _ = updates_tx.send(mapped);
+                }
+
+                match update {
+                    Update::AuthorizationState(auth_update) => {
+                        let is_closed =
+                            matches!(auth_update.authorization_state, AuthorizationState::Closed);
+                        update_cached_auth(&current_auth, auth_update.authorization_state.clone());
+                        let _ = auth_tx.send(auth_update.authorization_state);
+                        if is_closed {
+                            run_flag.store(false, Ordering::Release);
+                            break;
+                        }
+                    }
+                    Update::MessageSendSucceeded(ok) => {
+                        let _ = send_events_tx.send(SendOutcome::Succeeded {
+                            old_message_id: ok.old_message_id,
+                            message: Box::new(ok.message),
+                        });
+                    }
+                    Update::MessageSendFailed(failed) => {
+                        let _ = send_events_tx.send(SendOutcome::Failed {
+                            old_message_id: failed.old_message_id,
+                            error: failed.error,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            tracing::debug!(client_id, "TDLib receive thread exited");
+        })
+        .map(|_| ())
+        .map_err(|err| {
+            TgTrunkError::Transport(format!("failed to spawn TDLib receive thread: {err}"))
+        })
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn update_cached_auth(slot: &Arc<Mutex<Option<AuthorizationState>>>, state: AuthorizationState) {
+    match slot.lock() {
+        Ok(mut guard) => *guard = Some(state),
+        Err(_) => tracing::warn!("TDLib auth state lock poisoned"),
+    }
+}
+
+#[async_trait]
+impl Transport for TdlibTransport {
+    async fn auth_login(&self) -> Result<(), TgTrunkError> {
+        let state = functions::get_authorization_state(self.client_id)
+            .await
+            .map_err(|err| map_tdlib_error("get_authorization_state", err))?;
+        match state {
+            AuthorizationState::Ready => Ok(()),
+            AuthorizationState::WaitTdlibParameters => Err(TgTrunkError::InvalidState(
+                "TDLib parameters have not been submitted".to_owned(),
+            )),
+            AuthorizationState::WaitPhoneNumber => Err(TgTrunkError::InvalidState(
+                "Telegram authentication requires phone number via submit_phone".to_owned(),
+            )),
+            AuthorizationState::WaitCode(_) => Err(TgTrunkError::InvalidState(
+                "Telegram authentication requires login code via submit_code".to_owned(),
+            )),
+            AuthorizationState::WaitPassword(_) => Err(TgTrunkError::InvalidState(
+                "Telegram authentication requires 2FA password via submit_password".to_owned(),
+            )),
+            other => Err(TgTrunkError::InvalidState(format!(
+                "Telegram authorization not ready: {other:?}"
+            ))),
+        }
+    }
+
+    async fn list_channels(&self) -> Result<Vec<ChannelSummary>, TgTrunkError> {
+        for _ in 0..MAX_CHAT_LOAD_BATCHES {
+            match functions::load_chats(Some(ChatList::Main), HISTORY_PAGE_LIMIT, self.client_id)
+                .await
+            {
+                Ok(()) => {}
+                Err(err) if err.code == TDLIB_NOT_FOUND_CODE => break,
+                Err(err) => return Err(map_tdlib_error("load_chats", err)),
+            }
+        }
+
+        let ChatsEnum::Chats(chats) =
+            functions::get_chats(Some(ChatList::Main), MAX_CHATS_LIMIT, self.client_id)
+                .await
+                .map_err(|err| map_tdlib_error("get_chats", err))?;
+
+        let mut channels = Vec::new();
+        for chat_id in chats.chat_ids {
+            let ChatEnum::Chat(chat) = functions::get_chat(chat_id, self.client_id)
+                .await
+                .map_err(|err| map_tdlib_error("get_chat", err))?;
+            if matches!(chat.r#type, ChatType::Supergroup(ref sg) if sg.is_channel) {
+                channels.push(ChannelSummary {
+                    id: ChannelId::new(chat.id),
+                    title: chat.title,
+                });
+            }
+        }
+        Ok(channels)
+    }
+
+    async fn create_private_channel(&self, title: &str) -> Result<ChannelSummary, TgTrunkError> {
+        let ChatEnum::Chat(chat) = functions::create_new_supergroup_chat(
+            title.to_owned(),
+            false,
+            true,
+            String::new(),
+            None,
+            0,
+            false,
+            self.client_id,
+        )
+        .await
+        .map_err(|err| map_tdlib_error("create_new_supergroup_chat", err))?;
+
+        Ok(ChannelSummary {
+            id: ChannelId::new(chat.id),
+            title: chat.title,
+        })
+    }
+
+    async fn get_pinned_message(
+        &self,
+        channel_id: ChannelId,
+    ) -> Result<Option<RemoteMessage>, TgTrunkError> {
+        match functions::get_chat_pinned_message(channel_id.get(), self.client_id).await {
+            Ok(MessageEnum::Message(msg)) => Ok(Some(map_message(&msg))),
+            Err(err) if err.code == TDLIB_NOT_FOUND_CODE => Ok(None),
+            Err(err) => Err(map_tdlib_error("get_chat_pinned_message", err)),
+        }
+    }
+
+    async fn list_messages_after(
+        &self,
+        channel_id: ChannelId,
+        after_msg_id: MessageId,
+    ) -> Result<Vec<RemoteMessage>, TgTrunkError> {
+        let mut collected = BTreeMap::new();
+        let mut from_message_id = 0_i64;
+
+        loop {
+            let MessagesEnum::Messages(page) = functions::get_chat_history(
+                channel_id.get(),
+                from_message_id,
+                0,
+                HISTORY_PAGE_LIMIT,
+                false,
+                self.client_id,
+            )
+            .await
+            .map_err(|err| map_tdlib_error("get_chat_history", err))?;
+
+            let mut oldest_id: Option<i64> = None;
+            let mut reached_anchor = false;
+            for msg in page.messages.into_iter().flatten() {
+                oldest_id = Some(oldest_id.map_or(msg.id, |prev| prev.min(msg.id)));
+                if msg.id <= after_msg_id.get() {
+                    reached_anchor = true;
+                    continue;
+                }
+                let mapped = map_message(&msg);
+                collected.insert(mapped.msg_id, mapped);
+            }
+
+            let Some(next_from_id) = oldest_id else {
+                break;
+            };
+            if reached_anchor || (from_message_id != 0 && next_from_id >= from_message_id) {
+                break;
+            }
+            from_message_id = next_from_id;
+        }
+
+        Ok(collected.into_values().collect())
+    }
+
+    async fn upload_document(
+        &self,
+        channel_id: ChannelId,
+        path: &Path,
+        _file_name: &str,
+        caption: &str,
+    ) -> Result<RemoteMessage, TgTrunkError> {
+        // Pass user file directly via `InputFile::Local` so bytes are never copied or edited in place.
+        self.send_document_and_wait(channel_id, path, caption).await
+    }
+
+    async fn upload_bytes(
+        &self,
+        channel_id: ChannelId,
+        bytes: &[u8],
+        file_name: &str,
+        caption: &str,
+    ) -> Result<RemoteMessage, TgTrunkError> {
+        let (_temp_dir, temp_path) = stage_temp_bytes_in_dir(&self.files_dir, bytes, file_name)?;
+        self.send_document_and_wait(channel_id, &temp_path, caption)
+            .await
+    }
+
+    async fn edit_message_media_bytes(
+        &self,
+        channel_id: ChannelId,
+        msg_id: MessageId,
+        bytes: &[u8],
+        file_name: &str,
+        caption: &str,
+    ) -> Result<RemoteMessage, TgTrunkError> {
+        let (_temp_dir, temp_path) = stage_temp_bytes_in_dir(&self.files_dir, bytes, file_name)?;
+        let content = document_input_content(&temp_path, caption);
+        // TDLib waits for server completion before returning, so dropping `_temp_dir` afterward is safe.
+        let MessageEnum::Message(edited) =
+            functions::edit_message_media(channel_id.get(), msg_id.get(), content, self.client_id)
+                .await
+                .map_err(|err| map_tdlib_error("edit_message_media", err))?;
+        Ok(map_message(&edited))
+    }
+
+    async fn download_to_staging(
+        &self,
+        remote_file_id: &str,
+        file_id: Option<i32>,
+    ) -> Result<PathBuf, TgTrunkError> {
+        let resolved_file_id = match file_id {
+            Some(id) => id,
+            None => {
+                let FileEnum::File(file) =
+                    functions::get_remote_file(remote_file_id.to_owned(), None, self.client_id)
+                        .await
+                        .map_err(|err| map_tdlib_error("get_remote_file", err))?;
+                file.id
+            }
+        };
+
+        let FileEnum::File(file) = functions::download_file(
+            resolved_file_id,
+            TDLIB_DOWNLOAD_PRIORITY_MAX,
+            0,
+            0,
+            true,
+            self.client_id,
+        )
+        .await
+        .map_err(|err| map_tdlib_error("download_file", err))?;
+
+        if file.local.path.is_empty() || !file.local.is_downloading_completed {
+            return Err(TgTrunkError::Transport(
+                "TDLib download did not complete with a local path".to_owned(),
+            ));
+        }
+
+        let staged_path = PathBuf::from(&file.local.path);
+        match validate_staging_path(&staged_path, &self.files_dir) {
+            Ok(canon_path) => match self.staged_file_ids.lock() {
+                Ok(mut guard) => {
+                    guard.insert(canon_path, file.id);
+                }
+                Err(_) => tracing::warn!("TDLib staged file id map lock poisoned"),
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "TDLib returned download path outside files_dir");
+            }
+        }
+        Ok(staged_path)
+    }
+
+    async fn remove_staged_file(&self, staged_path: &Path) -> Result<(), TgTrunkError> {
+        let canon_staged = validate_staging_path(staged_path, &self.files_dir)?;
+        let file_id = self
+            .staged_file_ids
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(&canon_staged));
+
+        let tdlib_res = if let Some(id) = file_id {
+            functions::delete_file(id, self.client_id)
+                .await
+                .map_err(|err| map_tdlib_error("delete_file", err))
+        } else {
+            Ok(())
+        };
+
+        // Always attempt local unlink even if TDLib `delete_file` failed so large caches shrink.
+        let disk_res = remove_file_ignore_missing(&canon_staged);
+        if let Err(err) = tdlib_res {
+            if let Err(disk_err) = disk_res {
+                tracing::warn!(
+                    path = %canon_staged.display(),
+                    error = %disk_err,
+                    "fallback staged file unlink failed"
+                );
+            }
+            return Err(err);
+        }
+        disk_res
+    }
+
+    async fn delete_messages(
+        &self,
+        channel_id: ChannelId,
+        msg_ids: &[MessageId],
+    ) -> Result<(), TgTrunkError> {
+        if msg_ids.is_empty() {
+            return Ok(());
+        }
+        let raw_ids = msg_ids.iter().map(|id| id.get()).collect();
+        functions::delete_messages(channel_id.get(), raw_ids, true, self.client_id)
+            .await
+            .map_err(|err| map_tdlib_error("delete_messages", err))
+    }
+
+    async fn pin_message(
+        &self,
+        channel_id: ChannelId,
+        msg_id: MessageId,
+    ) -> Result<(), TgTrunkError> {
+        functions::pin_chat_message(channel_id.get(), msg_id.get(), true, false, self.client_id)
+            .await
+            .map_err(|err| map_tdlib_error("pin_chat_message", err))
+    }
+
+    async fn is_premium(&self) -> Result<bool, TgTrunkError> {
+        let UserEnum::User(me) = functions::get_me(self.client_id)
+            .await
+            .map_err(|err| map_tdlib_error("get_me", err))?;
+        Ok(me.is_premium)
+    }
+
+    fn subscribe_updates(&self) -> broadcast::Receiver<RemoteUpdate> {
+        self.updates_tx.subscribe()
+    }
+}
+
+/// Canonicalizes both paths and refuses `files_dir` itself or any path outside it.
+pub fn validate_staging_path(
+    staged_path: &Path,
+    files_dir: &Path,
+) -> Result<PathBuf, TgTrunkError> {
+    let unsafe_err = || TgTrunkError::UnsafeStagingPath {
+        path: staged_path.display().to_string(),
+    };
+    let canon_files = fs::canonicalize(files_dir).map_err(|_| unsafe_err())?;
+    let canon_staged = fs::canonicalize(staged_path).map_err(|_| unsafe_err())?;
+    // `Path::starts_with` compares path components, preventing `/files2` vs `/files` prefix bugs.
+    if canon_staged == canon_files || !canon_staged.starts_with(&canon_files) {
+        return Err(unsafe_err());
+    }
+    Ok(canon_staged)
+}
+
+/// Validates `staged_path` lies strictly inside `files_dir`, then removes it from disk.
+pub fn remove_validated_staged_file(
+    staged_path: &Path,
+    files_dir: &Path,
+) -> Result<PathBuf, TgTrunkError> {
+    let canon_staged = validate_staging_path(staged_path, files_dir)?;
+    remove_file_ignore_missing(&canon_staged)?;
+    Ok(canon_staged)
+}
+
+/// Maps a TDLib [`Message`] into a domain [`RemoteMessage`], preserving pinned/edit metadata.
+pub fn map_message(msg: &Message) -> RemoteMessage {
+    let (caption, file_name, file_size, remote_file_id) = map_document_fields(&msg.content);
+    RemoteMessage {
+        msg_id: MessageId::new(msg.id),
+        caption,
+        file_name,
+        file_size,
+        remote_file_id,
+        edit_date: i64::from(msg.edit_date),
+        is_pinned: msg.is_pinned,
+    }
+}
+
+/// Maps relevant TDLib live updates into [`RemoteUpdate`], ignoring local cache evictions.
+pub fn map_update(update: &Update) -> Option<RemoteUpdate> {
+    match update {
+        Update::NewMessage(new_msg) => {
+            Some(RemoteUpdate::NewMessage(map_message(&new_msg.message)))
+        }
+        // TDLib emits `updateMessageContent` for edited payloads; `updateMessageEdited` has no content.
+        Update::MessageContent(edited) => {
+            let (caption, file_name, file_size, remote_file_id) =
+                map_document_fields(&edited.new_content);
+            Some(RemoteUpdate::MessageEdited(RemoteMessage {
+                msg_id: MessageId::new(edited.message_id),
+                caption,
+                file_name,
+                file_size,
+                remote_file_id,
+                edit_date: 0,
+                is_pinned: false,
+            }))
+        }
+        Update::DeleteMessages(deleted) if !deleted.from_cache => {
+            Some(RemoteUpdate::MessagesDeleted {
+                msg_ids: deleted
+                    .message_ids
+                    .iter()
+                    .copied()
+                    .map(MessageId::new)
+                    .collect(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn map_document_fields(
+    content: &MessageContent,
+) -> (Option<String>, Option<String>, u64, Option<String>) {
+    match content {
+        MessageContent::MessageDocument(doc) => (
+            non_empty(doc.caption.text.as_str()),
+            non_empty(doc.document.file_name.as_str()),
+            u64::try_from(doc.document.document.size).unwrap_or(0),
+            non_empty(doc.document.document.remote.id.as_str()),
+        ),
+        _ => (None, None, 0, None),
+    }
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn document_input_content(path: &Path, caption: &str) -> InputMessageContent {
+    let caption = non_empty(caption).map(|text| FormattedText {
+        text,
+        entities: Vec::new(),
+    });
+    InputMessageContent::InputMessageDocument(InputMessageDocument {
+        document: InputFile::Local(InputFileLocal {
+            path: path.to_string_lossy().into_owned(),
+        }),
+        thumbnail: None,
+        // Disable Telegram content-type sniffing so synced files always remain raw documents.
+        disable_content_type_detection: true,
+        caption,
+    })
+}
+
+fn remove_file_ignore_missing(path: &Path) -> Result<(), TgTrunkError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(TgTrunkError::Filesystem(format!(
+            "failed to remove staged file '{}': {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn map_tdlib_error(context: &str, err: TdError) -> TgTrunkError {
+    // Per TDLib docs, error code 406 messages must not be processed or displayed.
+    if err.code == 406 {
+        return TgTrunkError::Transport(format!("{context}: TDLib error 406"));
+    }
+    TgTrunkError::Transport(format!(
+        "{context}: TDLib error {}: {}",
+        err.code, err.message
+    ))
+}
+
+fn stage_temp_bytes_in_dir(
+    files_dir: &Path,
+    bytes: &[u8],
+    file_name: &str,
+) -> Result<(TempDir, PathBuf), TgTrunkError> {
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains(['/', '\\', '\0'])
+    {
+        return Err(TgTrunkError::InvalidPath {
+            path: file_name.to_owned(),
+            reason: "expected a single file name segment".to_owned(),
+        });
+    }
+
+    let temp_dir = tempfile::Builder::new()
+        .prefix("tgtrunk-tmp-")
+        .tempdir_in(files_dir)
+        .map_err(|err| {
+            TgTrunkError::Filesystem(format!(
+                "failed to create temp staging dir in '{}': {err}",
+                files_dir.display()
+            ))
+        })?;
+    let temp_path = temp_dir.path().join(file_name);
+    // `fs::write` closes the handle before returning so TDLib can open it on Windows.
+    fs::write(&temp_path, bytes).map_err(|err| {
+        TgTrunkError::Filesystem(format!(
+            "failed to write temp staged file '{}': {err}",
+            temp_path.display()
+        ))
+    })?;
+    Ok((temp_dir, temp_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tdlib_rs::types::{
+        Document, File, FormattedText, LocalFile, MessageDocument, MessageSenderUser, MessageText,
+        RemoteFile, UpdateDeleteMessages, UpdateMessageContent, UpdateNewMessage,
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn tdlib_transport_is_send_and_sync() {
+        assert_send_sync::<TdlibTransport>();
+    }
+
+    fn sample_message(
+        id: i64,
+        edit_date: i32,
+        is_pinned: bool,
+        content: MessageContent,
+    ) -> Message {
+        Message {
+            id,
+            sender_id: tdlib_rs::enums::MessageSender::User(MessageSenderUser { user_id: 1 }),
+            chat_id: -100123456,
+            sending_state: None,
+            scheduling_state: None,
+            is_outgoing: true,
+            is_pinned,
+            is_from_offline: false,
+            can_be_saved: true,
+            has_timestamped_media: false,
+            is_channel_post: true,
+            is_paid_star_suggested_post: false,
+            is_paid_ton_suggested_post: false,
+            contains_unread_mention: false,
+            date: 1_700_000_000,
+            edit_date,
+            forward_info: None,
+            import_info: None,
+            interaction_info: None,
+            unread_reactions: Vec::new(),
+            fact_check: None,
+            suggested_post_info: None,
+            reply_to: None,
+            topic_id: None,
+            self_destruct_type: None,
+            self_destruct_in: 0.0,
+            auto_delete_in: 0.0,
+            via_bot_user_id: 0,
+            sender_business_bot_user_id: 0,
+            sender_boost_count: 0,
+            paid_message_star_count: 0,
+            author_signature: String::new(),
+            media_album_id: 0,
+            effect_id: 0,
+            restriction_info: None,
+            summary_language_code: String::new(),
+            content,
+            reply_markup: None,
+        }
+    }
+
+    fn sample_document_content(
+        file_name: &str,
+        size: i64,
+        remote_id: &str,
+        caption: &str,
+    ) -> MessageContent {
+        MessageContent::MessageDocument(MessageDocument {
+            document: Document {
+                file_name: file_name.to_owned(),
+                mime_type: "application/octet-stream".to_owned(),
+                minithumbnail: None,
+                thumbnail: None,
+                document: File {
+                    id: 77,
+                    size,
+                    expected_size: size,
+                    local: LocalFile::default(),
+                    remote: RemoteFile {
+                        id: remote_id.to_owned(),
+                        unique_id: "uniq-1".to_owned(),
+                        is_uploading_active: false,
+                        is_uploading_completed: true,
+                        uploaded_size: size,
+                    },
+                },
+            },
+            caption: FormattedText {
+                text: caption.to_owned(),
+                entities: Vec::new(),
+            },
+        })
+    }
+
+    #[test]
+    fn remove_staged_file_refuses_path_outside_files_dir() {
+        let root = TempDir::new().expect("temp root");
+        let files_dir = root.path().join("files");
+        let sibling_prefix = root.path().join("files2");
+        let other_dir = root.path().join("other");
+        fs::create_dir_all(files_dir.join("documents")).expect("create files_dir");
+        fs::create_dir_all(&sibling_prefix).expect("create sibling_prefix");
+        fs::create_dir_all(&other_dir).expect("create other_dir");
+
+        let outside = other_dir.join("keep.bin");
+        fs::write(&outside, b"outside").expect("write outside");
+
+        let prefix_collision = sibling_prefix.join("keep.bin");
+        fs::write(&prefix_collision, b"prefix").expect("write prefix collision");
+
+        let traversal = files_dir.join("..").join("other").join("keep.bin");
+        let missing = files_dir.join("documents").join("missing.bin");
+
+        for unsafe_path in [
+            outside.as_path(),
+            prefix_collision.as_path(),
+            traversal.as_path(),
+            files_dir.as_path(),
+            missing.as_path(),
+        ] {
+            let err = validate_staging_path(unsafe_path, &files_dir)
+                .expect_err("path outside files_dir must be rejected");
+            assert!(
+                matches!(err, TgTrunkError::UnsafeStagingPath { .. }),
+                "expected UnsafeStagingPath for {unsafe_path:?}, got {err:?}"
+            );
+            assert!(
+                matches!(
+                    remove_validated_staged_file(unsafe_path, &files_dir),
+                    Err(TgTrunkError::UnsafeStagingPath { .. })
+                ),
+                "remove_validated_staged_file must refuse {unsafe_path:?}"
+            );
+        }
+
+        assert!(outside.exists());
+        assert!(prefix_collision.exists());
+        assert!(files_dir.is_dir());
+
+        let symlink_in_files = files_dir.join("escape-link.bin");
+        #[cfg(target_os = "windows")]
+        let symlink_created = match std::os::windows::fs::symlink_file(&outside, &symlink_in_files)
+        {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("skipping Windows symlink assertion (privilege required): {err}");
+                false
+            }
+        };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let symlink_created = {
+            std::os::unix::fs::symlink(&outside, &symlink_in_files).expect("create symlink");
+            true
+        };
+        #[cfg(any(
+            target_os = "android",
+            target_os = "ios",
+            not(any(
+                target_os = "windows",
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "android",
+                target_os = "ios"
+            ))
+        ))]
+        let symlink_created = false;
+
+        if symlink_created {
+            assert!(matches!(
+                remove_validated_staged_file(&symlink_in_files, &files_dir),
+                Err(TgTrunkError::UnsafeStagingPath { .. })
+            ));
+            assert!(outside.exists());
+        }
+
+        let inside = files_dir.join("documents").join("staged.bin");
+        fs::write(&inside, b"payload").expect("write inside");
+        let removed =
+            remove_validated_staged_file(&inside, &files_dir).expect("inside file must be removed");
+        assert!(removed.ends_with("staged.bin"));
+        assert!(!inside.exists());
+    }
+
+    #[test]
+    fn message_mapper_extracts_document_caption_and_pinned_flag() {
+        let msg = sample_message(
+            42,
+            1_700_000_123,
+            true,
+            sample_document_content("snapshot.loro", 2048, "BQACAgEAAxkBAA", "tgtrunk:1"),
+        );
+
+        let mapped = map_message(&msg);
+        assert_eq!(
+            mapped,
+            RemoteMessage {
+                msg_id: MessageId::new(42),
+                caption: Some("tgtrunk:1".to_owned()),
+                file_name: Some("snapshot.loro".to_owned()),
+                file_size: 2048,
+                remote_file_id: Some("BQACAgEAAxkBAA".to_owned()),
+                edit_date: 1_700_000_123,
+                is_pinned: true,
+            }
+        );
+    }
+
+    #[test]
+    fn message_mapper_handles_non_document_and_missing_file_fields() {
+        let text_msg = sample_message(
+            9,
+            500,
+            false,
+            MessageContent::MessageText(MessageText {
+                text: FormattedText {
+                    text: "hello".to_owned(),
+                    entities: Vec::new(),
+                },
+                link_preview: None,
+                link_preview_options: None,
+            }),
+        );
+        assert_eq!(
+            map_message(&text_msg),
+            RemoteMessage {
+                msg_id: MessageId::new(9),
+                caption: None,
+                file_name: None,
+                file_size: 0,
+                remote_file_id: None,
+                edit_date: 500,
+                is_pinned: false,
+            }
+        );
+
+        let empty_doc = sample_message(10, 0, true, sample_document_content("", -5, "", ""));
+        assert_eq!(
+            map_message(&empty_doc),
+            RemoteMessage {
+                msg_id: MessageId::new(10),
+                caption: None,
+                file_name: None,
+                file_size: 0,
+                remote_file_id: None,
+                edit_date: 0,
+                is_pinned: true,
+            }
+        );
+    }
+
+    #[test]
+    fn update_mapper_handles_new_content_and_non_cache_deletes() {
+        let new_msg = Update::NewMessage(UpdateNewMessage {
+            message: sample_message(
+                100,
+                0,
+                false,
+                sample_document_content("a.txt", 12, "remote-a", "cap"),
+            ),
+        });
+        assert!(matches!(
+            map_update(&new_msg),
+            Some(RemoteUpdate::NewMessage(msg)) if msg.msg_id == MessageId::new(100) && msg.file_size == 12
+        ));
+
+        let edited = Update::MessageContent(UpdateMessageContent {
+            chat_id: -100123456,
+            message_id: 101,
+            new_content: sample_document_content("b.txt", 34, "remote-b", "cap-b"),
+        });
+        assert!(matches!(
+            map_update(&edited),
+            Some(RemoteUpdate::MessageEdited(msg))
+                if msg.msg_id == MessageId::new(101)
+                    && msg.file_name.as_deref() == Some("b.txt")
+                    && msg.remote_file_id.as_deref() == Some("remote-b")
+        ));
+
+        let cache_evict = Update::DeleteMessages(UpdateDeleteMessages {
+            chat_id: -100123456,
+            message_ids: vec![1, 2],
+            is_permanent: false,
+            from_cache: true,
+        });
+        assert_eq!(map_update(&cache_evict), None);
+
+        let remote_delete = Update::DeleteMessages(UpdateDeleteMessages {
+            chat_id: -100123456,
+            message_ids: vec![3, 4],
+            is_permanent: true,
+            from_cache: false,
+        });
+        assert_eq!(
+            map_update(&remote_delete),
+            Some(RemoteUpdate::MessagesDeleted {
+                msg_ids: vec![MessageId::new(3), MessageId::new(4)],
+            })
+        );
+    }
+
+    #[test]
+    fn stage_temp_bytes_in_dir_writes_under_files_dir_and_cleans_up_on_drop() {
+        let dir = TempDir::new().expect("temp dir");
+        let files_dir = dir.path().join("files");
+        fs::create_dir_all(&files_dir).expect("create files_dir");
+
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../escape.loro",
+            "sub/file.loro",
+            r"a\b.loro",
+        ] {
+            assert!(
+                matches!(
+                    stage_temp_bytes_in_dir(&files_dir, b"abc", invalid),
+                    Err(TgTrunkError::InvalidPath { .. })
+                ),
+                "expected InvalidPath for {invalid:?}"
+            );
+        }
+
+        let (temp_guard, path) =
+            stage_temp_bytes_in_dir(&files_dir, b"snapshot-bytes", "snapshot.loro")
+                .expect("stage temp bytes");
+        assert!(path.starts_with(&files_dir));
+        assert_eq!(
+            path.file_name().and_then(|s| s.to_str()),
+            Some("snapshot.loro")
+        );
+        assert_eq!(fs::read(&path).expect("read staged"), b"snapshot-bytes");
+
+        drop(temp_guard);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn tdlib_config_debug_redacts_secrets() {
+        let cfg = TdlibConfig {
+            api_id: 12345,
+            api_hash: "super-secret-api-hash".to_owned(),
+            db_dir: PathBuf::from("/tmp/db"),
+            files_dir: PathBuf::from("/tmp/files"),
+            db_encryption_key_hex: "deadbeef".repeat(8),
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(rendered.contains("12345"));
+        assert!(!rendered.contains("super-secret-api-hash"));
+        assert!(!rendered.contains(&"deadbeef".repeat(8)));
+    }
+
+    #[test]
+    fn tdlib_error_mapping_hides_406_message() {
+        let err_406 = map_tdlib_error(
+            "get_me",
+            TdError {
+                code: 406,
+                message: "must-not-expose".to_owned(),
+            },
+        );
+        assert_eq!(
+            err_406,
+            TgTrunkError::Transport("get_me: TDLib error 406".to_owned())
+        );
+
+        let err_500 = map_tdlib_error(
+            "get_me",
+            TdError {
+                code: 500,
+                message: "internal".to_owned(),
+            },
+        );
+        assert_eq!(
+            err_500,
+            TgTrunkError::Transport("get_me: TDLib error 500: internal".to_owned())
+        );
+    }
+}

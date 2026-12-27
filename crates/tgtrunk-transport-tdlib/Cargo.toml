@@ -1,0 +1,17 @@
+[package]
+name = "tgtrunk-transport-tdlib"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+tdlib-rs.workspace = true
+tempfile.workspace = true
+tgtrunk-model = { path = "../tgtrunk-model" }
+tokio = { workspace = true, features = ["rt", "sync"] }
+tracing.workspace = true

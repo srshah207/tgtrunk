@@ -7,6 +7,7 @@ members = [
   "crates/tgtrunk-fs",
   "crates/tgtrunk-secrets",
   "crates/tgtrunk-sync",
+  "crates/tgtrunk-transport-tdlib",
 ]
 
 [workspace.package]
@@ -42,6 +43,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 rusqlite_migration = "2.9"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
+tdlib-rs = { version = "1.4", features = ["download-tdlib"] }
 tempfile = "3.27"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["sync"] }
