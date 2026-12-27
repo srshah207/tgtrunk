@@ -489,6 +489,8 @@ where
         let Some(mut prepared) = self.prepare_remote_state(&mut active, &mut summary).await? else {
             return Ok(summary);
         };
+        let remote = self.meta.to_tree_snapshot()?;
+        self.revalidate_os_skipped(&remote)?;
 
         let is_premium = self.transport.is_premium().await?;
         let size_limit = if is_premium {
@@ -500,7 +502,6 @@ where
         let mut local = self
             .build_local_state(&synced, size_limit, &mut summary)
             .await?;
-        let remote = self.meta.to_tree_snapshot()?;
 
         if self.config.sync_mode == SyncMode::Mirror
             && self.config.delete_policy == DeletePolicy::KeepRemote

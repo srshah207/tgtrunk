@@ -2459,3 +2459,106 @@ async fn write_zero_byte_skips_os_invalid_path_and_confirm_clears_os_skipped_on_
     assert_eq!(after.downloaded, 1);
     assert!(sync_dir.path().join("safe.txt").exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_once_clears_os_skipped_and_downloads_after_remote_rename() {
+    use tgtrunk_model::MetadataStore;
+
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-sync-once-rename")
+        .await
+        .expect("create channel");
+
+    // Hash payload via LocalFs so we avoid adding test-only hashing deps.
+    let seed_dir = TempDir::new().expect("seed dir");
+    let payload = b"renamed remote content";
+    fs::write(seed_dir.path().join("payload.bin"), payload).expect("write payload");
+    let seed_fs = LocalFs::new(seed_dir.path().to_path_buf(), Arc::new(EchoGuard::new()));
+    let sha256 = seed_fs
+        .sha256_file(&RelPath::parse("payload.bin").expect("payload rel"))
+        .expect("hash payload");
+
+    let seed_meta = LoroMetadataStore::new(1).expect("seed meta");
+    let seed_device = DeviceId::new();
+    let uploaded = transport
+        .upload_bytes(channel.id, payload, "CON.txt", "seed")
+        .await
+        .expect("upload payload");
+    let con_rel = RelPath::parse("CON.txt").expect("con rel");
+    let node_id = NodeId::new();
+    seed_meta
+        .upsert_file(&FileEntry {
+            node_id,
+            rel_path: con_rel.clone(),
+            name: "CON.txt".to_owned(),
+            size: payload.len() as u64,
+            mtime: clock.now_unix(),
+            sha256,
+            msg_id: Some(uploaded.msg_id),
+            remote_file_id: uploaded.remote_file_id,
+            device_id: seed_device,
+        })
+        .expect("upsert CON.txt");
+    seed_remote_snapshot(&transport, channel.id, &seed_meta, seed_device, &clock);
+
+    let db_dir = TempDir::new().expect("db dir");
+    let db_path = db_dir.path().join("local.db");
+    let sync_dir = TempDir::new().expect("sync dir");
+    let store_b = SqliteLocalStore::open(&db_path).expect("open store B");
+    store_b
+        .save_app_state(&AppState {
+            device_id: DeviceId::new(),
+            channel_id: Some(channel.id),
+            sync_root: Some(sync_dir.path().to_path_buf()),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            paused: false,
+        })
+        .expect("seed app_state");
+    let engine_b = TgTrunkEngine::new(
+        transport.clone(),
+        LoroMetadataStore::new(2).expect("meta B"),
+        store_b,
+        RejectPathFs {
+            inner: LocalFs::new(sync_dir.path().to_path_buf(), Arc::new(EchoGuard::new())),
+            rejected_rel: con_rel,
+        },
+        clock.clone(),
+        EngineConfig::default(),
+    );
+
+    let skipped = engine_b.sync_once().await.expect("initial skip pass");
+    assert_eq!(skipped.skipped, 1);
+    assert_eq!(skipped.downloaded, 0);
+    let inspect = SqliteLocalStore::open(&db_path).expect("reopen local.db");
+    assert!(
+        inspect
+            .list_os_skipped()
+            .expect("list_os_skipped")
+            .contains(&node_id)
+    );
+
+    // Rename remotely from CON.txt -> safe.txt; normal sync_once must clear and download it.
+    seed_meta
+        .move_node(&node_id, None, "safe.txt")
+        .expect("rename node");
+    clock.advance(5);
+    seed_remote_snapshot(&transport, channel.id, &seed_meta, seed_device, &clock);
+
+    let after = engine_b.sync_once().await.expect("sync after rename");
+    assert_eq!(after.downloaded, 1);
+    assert_eq!(
+        fs::read(sync_dir.path().join("safe.txt")).expect("read safe.txt"),
+        payload
+    );
+    assert!(
+        !inspect
+            .list_os_skipped()
+            .expect("list_os_skipped after rename")
+            .contains(&node_id),
+        "normal sync_once must clear renamed valid node from os_skipped_nodes"
+    );
+}
