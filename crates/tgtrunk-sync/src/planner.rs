@@ -146,7 +146,7 @@ pub fn plan_sync(
     };
     let mut plan = SyncPlan::default();
 
-    let suppressed_prefixes = plan_dirs(local, remote, &mut plan);
+    let suppressed_prefixes = plan_dirs(local, remote, opts.mode, &mut plan);
 
     let local_files: BTreeMap<&RelPath, &LocalFileInput> = local
         .files
@@ -186,7 +186,8 @@ pub fn plan_sync(
                 plan_local_write(rel_path, loc, None, size_limit, &mut plan);
             }
             (None, Some(rem), None) => {
-                if !is_suppressed(rem.node_id, local) {
+                // On-demand leaves remote-only files cloud-only until explicitly fetched.
+                if opts.mode != SyncMode::OnDemand && !is_suppressed(rem.node_id, local) {
                     plan_remote_fetch(rel_path, rem, &mut plan);
                 }
             }
@@ -285,6 +286,7 @@ fn split_file_name(file_name: &str) -> (&str, Option<&str>) {
 fn plan_dirs<'a>(
     local: &LocalState,
     remote: &'a TreeSnapshot,
+    mode: SyncMode,
     plan: &mut SyncPlan,
 ) -> Vec<&'a RelPath> {
     let local_dirs: BTreeSet<&RelPath> = local.dirs.iter().collect();
@@ -302,13 +304,15 @@ fn plan_dirs<'a>(
         .map(|dir| &dir.rel_path)
         .collect();
 
-    for (dir, entry) in &remote_dirs {
-        if !local_dirs.contains(dir)
-            && !is_suppressed(entry.node_id, local)
-            && !is_under_suppressed_prefix(dir, &suppressed_prefixes)
-        {
-            plan.actions
-                .push(SyncAction::CreateLocalDir((*dir).clone()));
+    if mode != SyncMode::OnDemand {
+        for (dir, entry) in &remote_dirs {
+            if !local_dirs.contains(dir)
+                && !is_suppressed(entry.node_id, local)
+                && !is_under_suppressed_prefix(dir, &suppressed_prefixes)
+            {
+                plan.actions
+                    .push(SyncAction::CreateLocalDir((*dir).clone()));
+            }
         }
     }
     for dir in &local_dirs {
@@ -781,6 +785,116 @@ mod tests {
         let plan = plan_sync(&LocalState::default(), &remote, &[entry], &opts);
         assert!(plan.actions.is_empty());
         assert!(plan.blocked_deletes.is_empty());
+    }
+
+    #[test]
+    fn on_demand_leaves_remote_only_files_and_dirs_cloud() {
+        let remote_file_node = test_node(41);
+        let remote_zero_node = test_node(42);
+        let edited_node = test_node(43);
+        let deleted_node = test_node(44);
+
+        let remote_file = file_entry(
+            remote_file_node,
+            "remote_only/doc.pdf",
+            256,
+            120,
+            test_sha('a'),
+            Some(MessageId::new(41)),
+        );
+        let remote_zero = file_entry(
+            remote_zero_node,
+            "remote_only/.gitkeep",
+            0,
+            121,
+            test_sha('e'),
+            None,
+        );
+        let synced_edited = file_entry(
+            edited_node,
+            "local_edited.txt",
+            10,
+            100,
+            test_sha('1'),
+            Some(MessageId::new(43)),
+        );
+        let synced_deleted = file_entry(
+            deleted_node,
+            "deleted_locally.txt",
+            15,
+            100,
+            test_sha('2'),
+            Some(MessageId::new(44)),
+        );
+
+        let local = LocalState {
+            dirs: vec![rel("local_only")],
+            files: vec![
+                local_file("local_edited.txt", 20, 200, Some(test_sha('9'))),
+                local_file("local_new.txt", 30, 201, Some(test_sha('8'))),
+            ],
+            ..LocalState::default()
+        };
+        let remote = TreeSnapshot {
+            dirs: vec![DirEntry {
+                node_id: test_node(40),
+                rel_path: rel("remote_only"),
+                name: "remote_only".to_owned(),
+            }],
+            files: vec![
+                remote_file,
+                remote_zero,
+                synced_edited.clone(),
+                synced_deleted.clone(),
+            ],
+        };
+        let synced = vec![synced_edited, synced_deleted];
+
+        let on_demand_opts = PlanOptions {
+            mode: SyncMode::OnDemand,
+            delete_policy: DeletePolicy::Mirror,
+            ..default_opts()
+        };
+        let on_demand = plan_sync(&local, &remote, &synced, &on_demand_opts);
+        assert_eq!(
+            on_demand.actions,
+            vec![
+                SyncAction::CreateRemoteDir(rel("local_only")),
+                SyncAction::UploadEdit {
+                    node_id: edited_node,
+                    rel_path: rel("local_edited.txt"),
+                    old_msg_id: Some(MessageId::new(43)),
+                    size: 20,
+                    mtime: 200,
+                    sha256: test_sha('9'),
+                },
+                SyncAction::UploadNew {
+                    rel_path: rel("local_new.txt"),
+                    size: 30,
+                    mtime: 201,
+                    sha256: test_sha('8'),
+                },
+            ]
+        );
+        assert!(on_demand.blocked_deletes.is_empty());
+
+        let mirror = plan_sync(&local, &remote, &synced, &default_opts());
+        assert!(
+            mirror
+                .actions
+                .contains(&SyncAction::CreateLocalDir(rel("remote_only")))
+        );
+        assert!(mirror.actions.contains(&SyncAction::Download {
+            node_id: remote_file_node,
+            rel_path: rel("remote_only/doc.pdf"),
+            msg_id: MessageId::new(41),
+            remote_file_id: Some("rf_41".to_owned()),
+            sha256: test_sha('a'),
+        }));
+        assert!(mirror.actions.contains(&SyncAction::WriteZeroByteLocal {
+            node_id: remote_zero_node,
+            rel_path: rel("remote_only/.gitkeep"),
+        }));
     }
 
     #[test]

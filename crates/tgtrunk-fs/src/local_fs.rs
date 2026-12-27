@@ -11,6 +11,7 @@ use walkdir::WalkDir;
 
 use crate::echo_guard::EchoGuard;
 use crate::hash::{copy_and_hash_file, sha256_path};
+use crate::naming::validate_segment_for_current_os;
 
 const EMPTY_FILE_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -292,6 +293,13 @@ impl FileSystem for LocalFs {
         }
     }
 
+    fn validate_rel_path(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        for segment in rel_path.segments() {
+            validate_segment_for_current_os(segment)?;
+        }
+        Ok(())
+    }
+
     fn absolute_path(&self, rel_path: &RelPath) -> PathBuf {
         let mut out = self.root.clone();
         for segment in rel_path.segments() {
@@ -429,4 +437,57 @@ fn watch_desktop(
     });
 
     Ok(rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_rel_path_checks_every_segment_for_current_os() {
+        let fs_adapter = LocalFs::new(PathBuf::from("root"), Arc::new(EchoGuard::new()));
+
+        #[cfg(target_os = "windows")]
+        {
+            for bad in ["dir/CON.txt", "bad:name/a.txt", "trail /a.txt"] {
+                let rel = RelPath::parse(bad).expect("valid RelPath");
+                assert!(
+                    fs_adapter.validate_rel_path(&rel).is_err(),
+                    "expected {bad:?} to be rejected on Windows"
+                );
+            }
+            let ok = RelPath::parse("ok/file.zip").expect("valid RelPath");
+            assert!(fs_adapter.validate_rel_path(&ok).is_ok());
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            for ok in ["a:b/file.txt", "ok/file.zip"] {
+                let rel = RelPath::parse(ok).expect("valid RelPath");
+                assert!(
+                    fs_adapter.validate_rel_path(&rel).is_ok(),
+                    "expected {ok:?} to be accepted on Unix"
+                );
+            }
+        }
+
+        #[cfg(any(
+            target_os = "android",
+            target_os = "ios",
+            not(any(
+                target_os = "windows",
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "android",
+                target_os = "ios"
+            ))
+        ))]
+        {
+            let ok = RelPath::parse("ok/file.zip").expect("valid RelPath");
+            assert!(matches!(
+                fs_adapter.validate_rel_path(&ok),
+                Err(TgTrunkError::UnsupportedOs { .. })
+            ));
+        }
+    }
 }
