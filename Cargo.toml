@@ -32,6 +32,7 @@ opt-level = 2
 
 [workspace.dependencies]
 async-trait = "0.1"
+base64 = "0.23"
 getrandom = "0.4"
 hex = "0.4"
 jiff = { version = "1.1", default-features = false, features = ["std"] }
