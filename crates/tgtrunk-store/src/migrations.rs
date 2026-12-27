@@ -7,6 +7,8 @@ pub fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
         M::up(include_str!("../migrations/0001_init.up.sql"))
             .down(include_str!("../migrations/0001_init.down.sql")),
+        M::up(include_str!("../migrations/0002_pending_meta.up.sql"))
+            .down(include_str!("../migrations/0002_pending_meta.down.sql")),
     ])
 }
 
@@ -26,16 +28,16 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("query user_version");
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
 
         let table_count: i64 = conn
             .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('synced_files', 'transfer_queue', 'app_state', 'os_skipped_nodes', 'local_dismissed_nodes')",
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('synced_files', 'transfer_queue', 'app_state', 'os_skipped_nodes', 'local_dismissed_nodes', 'pending_meta')",
                 [],
                 |row| row.get(0),
             )
             .expect("query tables");
-        assert_eq!(table_count, 5);
+        assert_eq!(table_count, 6);
 
         m.to_version(&mut conn, 0).expect("migrate down to 0");
         let version_after_down: i64 = conn
@@ -57,6 +59,6 @@ mod tests {
         let version_after_reup: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("query user_version after re-up");
-        assert_eq!(version_after_reup, 1);
+        assert_eq!(version_after_reup, 2);
     }
 }

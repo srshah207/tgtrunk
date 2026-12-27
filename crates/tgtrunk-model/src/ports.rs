@@ -117,6 +117,11 @@ pub trait LocalStore: Send + Sync {
     fn load_app_state(&self) -> Result<Option<AppState>, TgTrunkError>;
     fn save_app_state(&self, state: &AppState) -> Result<(), TgTrunkError>;
 
+    /// Crash-durable serialized CRDT state waiting to be uploaded to Telegram.
+    fn save_pending_meta(&self, bytes: &[u8]) -> Result<(), TgTrunkError>;
+    fn load_pending_meta(&self) -> Result<Option<Vec<u8>>, TgTrunkError>;
+    fn clear_pending_meta(&self) -> Result<(), TgTrunkError>;
+
     /// Tracks nodes skipped on this OS (e.g. Windows reserved names) so sync never treats them as deleted.
     fn mark_os_skipped(
         &self,

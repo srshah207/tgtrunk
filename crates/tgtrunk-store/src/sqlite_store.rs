@@ -280,6 +280,36 @@ impl LocalStore for SqliteLocalStore {
         Ok(())
     }
 
+    fn save_pending_meta(&self, bytes: &[u8]) -> Result<(), TgTrunkError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO pending_meta (singleton_id, delta_bytes)
+             VALUES (1, ?1)
+             ON CONFLICT(singleton_id) DO UPDATE SET delta_bytes = excluded.delta_bytes",
+            params![bytes],
+        )
+        .map_err(storage_err)?;
+        Ok(())
+    }
+
+    fn load_pending_meta(&self) -> Result<Option<Vec<u8>>, TgTrunkError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT delta_bytes FROM pending_meta WHERE singleton_id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_err)
+    }
+
+    fn clear_pending_meta(&self) -> Result<(), TgTrunkError> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM pending_meta WHERE singleton_id = 1", [])
+            .map_err(storage_err)?;
+        Ok(())
+    }
+
     fn mark_os_skipped(
         &self,
         node_id: &NodeId,
@@ -645,5 +675,30 @@ mod tests {
                 .expect("list after clear")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn pending_meta_saves_loads_and_clears() {
+        let store = SqliteLocalStore::open_in_memory().expect("open in-memory store");
+        assert_eq!(store.load_pending_meta().expect("initial load"), None);
+
+        store
+            .save_pending_meta(b"first-snapshot")
+            .expect("save pending meta");
+        assert_eq!(
+            store.load_pending_meta().expect("load first"),
+            Some(b"first-snapshot".to_vec())
+        );
+
+        store
+            .save_pending_meta(b"updated-snapshot")
+            .expect("overwrite pending meta");
+        assert_eq!(
+            store.load_pending_meta().expect("load updated"),
+            Some(b"updated-snapshot".to_vec())
+        );
+
+        store.clear_pending_meta().expect("clear pending meta");
+        assert_eq!(store.load_pending_meta().expect("load after clear"), None);
     }
 }

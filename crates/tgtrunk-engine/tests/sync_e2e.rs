@@ -13,7 +13,7 @@ use tgtrunk_engine::{EngineConfig, TgTrunkEngine};
 use tgtrunk_fs::{EchoGuard, LocalFs};
 use tgtrunk_meta::LoroMetadataStore;
 use tgtrunk_model::{
-    AppState, ChannelId, DeletePolicy, DeviceId, FileSystem, LocalStore, MessageId, RelPath,
+    AppState, ChannelId, Clock, DeletePolicy, DeviceId, FileSystem, LocalStore, MessageId, RelPath,
     RemoteMessage, RemoteUpdate, ScanResult, Sha256Hex, SyncEvent, SyncMode, TgTrunkError,
     Transport,
 };
@@ -901,6 +901,437 @@ async fn cold_restart_pure_pull_does_not_reupload_peer_delta() {
         transport.edit_media_count(),
         edit_media_before,
         "cold-restart pure pull must not edit snapshot.loro"
+    );
+}
+
+#[tokio::test]
+async fn cold_restart_after_failed_delta_upload_retries_new_file() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-cold-new")
+        .await
+        .expect("create channel");
+
+    let dev_a_dir = TempDir::new().expect("create device A dir");
+    let dev_a_db_dir = TempDir::new().expect("create device A db dir");
+    let db_path = dev_a_db_dir.path().join("local.db");
+    let dev_a_id = DeviceId::new();
+    let dev_b = DeviceFixture::new(
+        2,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+
+    {
+        let meta = LoroMetadataStore::new(1).expect("meta A1");
+        let store = SqliteLocalStore::open(&db_path).expect("open A1 local.db");
+        store
+            .save_app_state(&AppState {
+                device_id: dev_a_id,
+                channel_id: Some(channel.id),
+                sync_root: Some(dev_a_dir.path().to_path_buf()),
+                checkpoint_msg_id: None,
+                last_loro_vv: None,
+                last_snapshot_edit_date: 0,
+                paused: false,
+            })
+            .expect("seed A1 app_state");
+        let fs_adapter = LocalFs::new(dev_a_dir.path().to_path_buf(), Arc::new(EchoGuard::new()));
+        let engine_a1 = TgTrunkEngine::new(
+            transport.clone(),
+            meta,
+            store,
+            fs_adapter,
+            clock.clone(),
+            EngineConfig::default(),
+        );
+
+        fs::write(dev_a_dir.path().join("seed.txt"), b"seed").expect("write seed");
+        engine_a1.sync_once().await.expect("A1 initial snapshot");
+
+        fs::write(dev_a_dir.path().join("added.txt"), b"brand new file").expect("write added");
+        transport.fail_next_upload_bytes(1);
+        assert!(engine_a1.sync_once().await.is_err());
+    }
+
+    let uploads_before_restart = transport.upload_document_calls().len();
+    let meta = LoroMetadataStore::new(1).expect("meta A2");
+    let store = SqliteLocalStore::open(&db_path).expect("reopen A2 local.db");
+    let fs_adapter = LocalFs::new(dev_a_dir.path().to_path_buf(), Arc::new(EchoGuard::new()));
+    let engine_a2 = TgTrunkEngine::new(
+        transport.clone(),
+        meta,
+        store,
+        fs_adapter,
+        clock,
+        EngineConfig::default(),
+    );
+
+    engine_a2
+        .sync_once()
+        .await
+        .expect("A2 retries stranded new-file delta");
+    assert_eq!(
+        transport.upload_document_calls().len(),
+        uploads_before_restart,
+        "cold restart must not re-upload already uploaded new file"
+    );
+
+    dev_b.engine.sync_once().await.expect("B pulls added.txt");
+    assert_eq!(dev_b.read_file("added.txt"), b"brand new file");
+}
+
+#[tokio::test]
+async fn cold_restart_after_failed_delta_upload_preserves_edit_and_retries_superseded_delete() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-cold-edit")
+        .await
+        .expect("create channel");
+
+    let dev_a_dir = TempDir::new().expect("create device A dir");
+    let dev_a_db_dir = TempDir::new().expect("create device A db dir");
+    let db_path = dev_a_db_dir.path().join("local.db");
+    let dev_a_id = DeviceId::new();
+    let dev_b = DeviceFixture::new(
+        2,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+
+    let first_msg_id;
+    {
+        let meta = LoroMetadataStore::new(1).expect("meta A1");
+        let store = SqliteLocalStore::open(&db_path).expect("open A1 local.db");
+        store
+            .save_app_state(&AppState {
+                device_id: dev_a_id,
+                channel_id: Some(channel.id),
+                sync_root: Some(dev_a_dir.path().to_path_buf()),
+                checkpoint_msg_id: None,
+                last_loro_vv: None,
+                last_snapshot_edit_date: 0,
+                paused: false,
+            })
+            .expect("seed A1 app_state");
+        let fs_adapter = LocalFs::new(dev_a_dir.path().to_path_buf(), Arc::new(EchoGuard::new()));
+        let engine_a1 = TgTrunkEngine::new(
+            transport.clone(),
+            meta,
+            store,
+            fs_adapter,
+            clock.clone(),
+            EngineConfig::default(),
+        );
+
+        fs::write(dev_a_dir.path().join("doc.txt"), b"v1").expect("write v1");
+        engine_a1.sync_once().await.expect("A1 initial sync");
+        first_msg_id = transport
+            .messages_in_channel(channel.id)
+            .into_iter()
+            .find(|m| m.file_name.as_deref() == Some("doc.txt"))
+            .expect("first doc.txt")
+            .msg_id;
+
+        fs::write(dev_a_dir.path().join("doc.txt"), b"version two bytes").expect("write v2");
+        transport.fail_next_upload_bytes(1);
+        assert!(engine_a1.sync_once().await.is_err());
+        assert!(
+            !transport
+                .deleted_msg_ids()
+                .contains(&(channel.id, first_msg_id)),
+            "old msg_id must stay alive before retried delta commits"
+        );
+    }
+
+    let meta = LoroMetadataStore::new(1).expect("meta A2");
+    let store = SqliteLocalStore::open(&db_path).expect("reopen A2 local.db");
+    let fs_adapter = LocalFs::new(dev_a_dir.path().to_path_buf(), Arc::new(EchoGuard::new()));
+    let engine_a2 = TgTrunkEngine::new(
+        transport.clone(),
+        meta,
+        store,
+        fs_adapter,
+        clock,
+        EngineConfig::default(),
+    );
+
+    engine_a2
+        .sync_once()
+        .await
+        .expect("A2 retries edit delta and superseded delete");
+    assert_eq!(
+        fs::read(dev_a_dir.path().join("doc.txt")).expect("read doc.txt"),
+        b"version two bytes"
+    );
+    assert!(
+        transport
+            .deleted_msg_ids()
+            .contains(&(channel.id, first_msg_id))
+    );
+    assert_eq!(engine_a2.status().expect("status").pending_jobs, 0);
+
+    dev_b.engine.sync_once().await.expect("B pulls v2");
+    assert_eq!(dev_b.read_file("doc.txt"), b"version two bytes");
+}
+
+#[tokio::test]
+async fn cold_restart_after_failed_delta_upload_retries_remote_delete() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-cold-delete")
+        .await
+        .expect("create channel");
+
+    let dev_a_dir = TempDir::new().expect("create device A dir");
+    let dev_a_db_dir = TempDir::new().expect("create device A db dir");
+    let db_path = dev_a_db_dir.path().join("local.db");
+    let dev_a_id = DeviceId::new();
+    let dev_b = DeviceFixture::new(
+        2,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+
+    let doomed_msg_id;
+    {
+        let meta = LoroMetadataStore::new(1).expect("meta A1");
+        let store = SqliteLocalStore::open(&db_path).expect("open A1 local.db");
+        store
+            .save_app_state(&AppState {
+                device_id: dev_a_id,
+                channel_id: Some(channel.id),
+                sync_root: Some(dev_a_dir.path().to_path_buf()),
+                checkpoint_msg_id: None,
+                last_loro_vv: None,
+                last_snapshot_edit_date: 0,
+                paused: false,
+            })
+            .expect("seed A1 app_state");
+        let fs_adapter = LocalFs::new(dev_a_dir.path().to_path_buf(), Arc::new(EchoGuard::new()));
+        let engine_a1 = TgTrunkEngine::new(
+            transport.clone(),
+            meta,
+            store,
+            fs_adapter,
+            clock.clone(),
+            EngineConfig::default(),
+        );
+
+        fs::write(dev_a_dir.path().join("keep.txt"), b"keep").expect("write keep");
+        fs::write(dev_a_dir.path().join("remove.txt"), b"remove").expect("write remove");
+        engine_a1.sync_once().await.expect("A1 initial sync");
+        dev_b.engine.sync_once().await.expect("B initial pull");
+        doomed_msg_id = transport
+            .messages_in_channel(channel.id)
+            .into_iter()
+            .find(|m| m.file_name.as_deref() == Some("remove.txt"))
+            .expect("uploaded remove.txt")
+            .msg_id;
+
+        fs::remove_file(dev_a_dir.path().join("remove.txt")).expect("delete remove.txt");
+        transport.fail_next_upload_bytes(1);
+        assert!(engine_a1.sync_once().await.is_err());
+        assert!(
+            !transport
+                .deleted_msg_ids()
+                .contains(&(channel.id, doomed_msg_id)),
+            "remote message must remain until delete delta commits"
+        );
+    }
+
+    let meta = LoroMetadataStore::new(1).expect("meta A2");
+    let store = SqliteLocalStore::open(&db_path).expect("reopen A2 local.db");
+    let fs_adapter = LocalFs::new(dev_a_dir.path().to_path_buf(), Arc::new(EchoGuard::new()));
+    let engine_a2 = TgTrunkEngine::new(
+        transport.clone(),
+        meta,
+        store,
+        fs_adapter,
+        clock,
+        EngineConfig::default(),
+    );
+
+    engine_a2
+        .sync_once()
+        .await
+        .expect("A2 retries remote delete delta");
+    assert!(!dev_a_dir.path().join("remove.txt").exists());
+    assert!(
+        transport
+            .deleted_msg_ids()
+            .contains(&(channel.id, doomed_msg_id))
+    );
+    assert_eq!(engine_a2.status().expect("status").pending_jobs, 0);
+
+    dev_b.engine.sync_once().await.expect("B applies delete");
+    assert!(!dev_b.path("remove.txt").exists());
+}
+
+#[tokio::test]
+async fn ignores_user_file_named_delta_loro_without_delta_header() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-delta-name")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+    let dev_b = DeviceFixture::new(2, transport, clock, channel.id, EngineConfig::default());
+
+    dev_a.write_file("delta-notes.loro", b"ordinary user bytes, not CRDT");
+    dev_a.engine.sync_once().await.expect("A uploads user file");
+
+    let summary_b = dev_b
+        .engine
+        .sync_once()
+        .await
+        .expect("B ignores user file as delta and downloads normally");
+    assert_eq!(summary_b.downloaded, 1);
+    assert_eq!(
+        dev_b.read_file("delta-notes.loro"),
+        b"ordinary user bytes, not CRDT"
+    );
+}
+
+#[tokio::test]
+async fn confirm_blocked_deletes_skips_file_edited_by_peer_before_confirm() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-confirm-race")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+    let dev_b = DeviceFixture::new(2, transport, clock, channel.id, EngineConfig::default());
+
+    for i in 1..=5 {
+        dev_a.write_file(&format!("file-{i}.txt"), format!("content-{i}").as_bytes());
+    }
+    dev_a.engine.sync_once().await.expect("A initial upload");
+    dev_b.engine.sync_once().await.expect("B initial pull");
+
+    for i in 1..=3 {
+        fs::remove_file(dev_a.path(&format!("file-{i}.txt"))).expect("delete on A");
+    }
+    let paused = dev_a.engine.sync_once().await.expect("A guard pauses");
+    assert_eq!(paused.blocked_deletes, 3);
+
+    // Peer edits file-1 before A confirms deletes; edit must win.
+    dev_b.write_file("file-1.txt", b"peer edit wins");
+    dev_b.engine.sync_once().await.expect("B uploads edit");
+
+    let confirmed = dev_a
+        .engine
+        .confirm_blocked_deletes()
+        .await
+        .expect("confirm remaining deletes");
+    assert_eq!(confirmed.deleted_remote, 2);
+
+    dev_a.engine.sync_once().await.expect("A pulls peer edit");
+    assert_eq!(dev_a.read_file("file-1.txt"), b"peer edit wins");
+    assert!(!dev_a.path("file-2.txt").exists());
+    assert!(!dev_a.path("file-3.txt").exists());
+}
+
+#[tokio::test]
+async fn conflict_keep_both_appends_unique_suffix_when_conflict_path_exists() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-conflict-suffix")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+    let dev_b_dir = TempDir::new().expect("create B dir");
+    let dev_b_id = DeviceId::new();
+    let meta_b = LoroMetadataStore::new(2).expect("meta B");
+    let store_b = SqliteLocalStore::open_in_memory().expect("store B");
+    store_b
+        .save_app_state(&AppState {
+            device_id: dev_b_id,
+            channel_id: Some(channel.id),
+            sync_root: Some(dev_b_dir.path().to_path_buf()),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            paused: false,
+        })
+        .expect("seed B app_state");
+    let fs_b = LocalFs::new(dev_b_dir.path().to_path_buf(), Arc::new(EchoGuard::new()));
+    let engine_b = TgTrunkEngine::new(
+        transport,
+        meta_b,
+        store_b,
+        fs_b,
+        clock.clone(),
+        EngineConfig::default(),
+    );
+
+    dev_a.write_file("report.txt", b"remote winner");
+    dev_a.engine.sync_once().await.expect("A initial sync");
+
+    let rel = RelPath::parse("report.txt").expect("rel path");
+    let first_conflict = tgtrunk_sync::conflict_path(&rel, &dev_b_id, clock.now_unix());
+    fs::write(
+        dev_b_dir.path().join(first_conflict.as_str()),
+        b"pre-existing conflict file",
+    )
+    .expect("seed existing conflict file");
+    fs::write(dev_b_dir.path().join("report.txt"), b"new local conflict")
+        .expect("write local conflict");
+
+    let mut events_rx = engine_b.subscribe();
+    let summary = engine_b.sync_once().await.expect("B conflict sync");
+    let events = collect_events(&mut events_rx);
+
+    assert_eq!(summary.conflicts, 1);
+    let chosen = events
+        .into_iter()
+        .find_map(|event| match event {
+            SyncEvent::Conflict { conflict_path, .. } => Some(conflict_path),
+            _ => None,
+        })
+        .expect("expected Conflict event");
+    assert_ne!(chosen, first_conflict);
+    assert!(chosen.as_str().ends_with(" (2).txt"));
+    assert_eq!(
+        fs::read(dev_b_dir.path().join(first_conflict.as_str())).expect("read existing"),
+        b"pre-existing conflict file"
+    );
+    assert_eq!(
+        fs::read(dev_b_dir.path().join(chosen.as_str())).expect("read suffixed"),
+        b"new local conflict"
     );
 }
 
