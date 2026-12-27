@@ -174,7 +174,9 @@ pub fn plan_sync(
         .collect();
 
     for rel_path in all_paths {
-        let under_suppressed = is_under_suppressed_prefix(rel_path, &suppressed_prefixes);
+        if is_under_suppressed_prefix(rel_path, &suppressed_prefixes) {
+            continue;
+        }
         match (
             local_files.get(rel_path).copied(),
             remote_files.get(rel_path).copied(),
@@ -184,17 +186,17 @@ pub fn plan_sync(
                 plan_local_write(rel_path, loc, None, size_limit, &mut plan);
             }
             (None, Some(rem), None) => {
-                if !is_suppressed(rem.node_id, local) && !under_suppressed {
+                if !is_suppressed(rem.node_id, local) {
                     plan_remote_fetch(rel_path, rem, &mut plan);
                 }
             }
             (Some(loc), Some(rem), None) => {
-                if !local.os_skipped_nodes.contains(&rem.node_id) && !under_suppressed {
+                if !local.os_skipped_nodes.contains(&rem.node_id) {
                     plan_conflict(rel_path, loc, rem, opts, size_limit, &mut plan);
                 }
             }
             (Some(loc), Some(rem), Some(syn)) => {
-                if local.os_skipped_nodes.contains(&rem.node_id) || under_suppressed {
+                if local.os_skipped_nodes.contains(&rem.node_id) {
                     continue;
                 }
                 let local_changed = is_local_changed(loc, syn);
@@ -227,10 +229,7 @@ pub fn plan_sync(
                 }
             }
             (None, Some(rem), Some(syn)) => {
-                if is_suppressed(rem.node_id, local)
-                    || is_suppressed(syn.node_id, local)
-                    || under_suppressed
-                {
+                if is_suppressed(rem.node_id, local) || is_suppressed(syn.node_id, local) {
                     continue;
                 }
                 if opts.mode == SyncMode::OnDemand {
@@ -296,9 +295,9 @@ fn plan_dirs<'a>(
         |dir| &dir.rel_path,
         &mut plan.warnings,
     );
-    let suppressed_prefixes: Vec<&RelPath> = remote
-        .dirs
-        .iter()
+    let suppressed_prefixes: Vec<&RelPath> = remote_dirs
+        .values()
+        .copied()
         .filter(|dir| is_suppressed(dir.node_id, local))
         .map(|dir| &dir.rel_path)
         .collect();
@@ -1448,6 +1447,14 @@ mod tests {
             test_sha('1'),
             Some(MessageId::new(10)),
         );
+        let synced_remote_deleted = file_entry(
+            test_node(627),
+            "CON/remote_deleted.txt",
+            10,
+            100,
+            test_sha('3'),
+            Some(MessageId::new(13)),
+        );
         let control_file = file_entry(
             test_node(626),
             "CONTROL/ok.txt",
@@ -1459,6 +1466,10 @@ mod tests {
 
         let mut local = LocalState {
             dirs: vec![rel("CON/local_sub")],
+            files: vec![
+                local_file("CON/new_local.txt", 12, 200, Some(test_sha('c'))),
+                local_file("CON/remote_deleted.txt", 10, 100, None),
+            ],
             ..LocalState::default()
         };
         local.os_skipped_nodes.insert(skipped_root);
@@ -1499,7 +1510,7 @@ mod tests {
         let plan = plan_sync(
             &local,
             &remote,
-            std::slice::from_ref(&synced_child),
+            &[synced_child, synced_remote_deleted],
             &default_opts(),
         );
         assert_eq!(
