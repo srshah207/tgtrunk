@@ -93,13 +93,20 @@ impl fmt::Debug for TdlibConfig {
 }
 
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SendKey {
+    chat_id: i64,
+    message_id: i64,
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[derive(Default)]
 struct PendingSendsState {
     closed: bool,
     closed_reason: Option<String>,
-    waiters: HashMap<i64, oneshot::Sender<Result<RemoteMessage, TgTrunkError>>>,
-    early_outcomes: VecDeque<(i64, Result<RemoteMessage, TgTrunkError>)>,
-    early_deletes: VecDeque<i64>,
+    waiters: HashMap<SendKey, oneshot::Sender<Result<RemoteMessage, TgTrunkError>>>,
+    early_outcomes: VecDeque<(SendKey, Result<RemoteMessage, TgTrunkError>)>,
+    early_deletes: VecDeque<SendKey>,
 }
 
 /// Correlates TDLib temporary local message IDs with their async send outcome without lagging.
@@ -111,73 +118,68 @@ struct PendingSends {
 
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 impl PendingSends {
+    fn ensure_open(&self) -> Result<(), TgTrunkError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| TgTrunkError::Transport("TDLib pending sends lock poisoned".to_owned()))?;
+        if state.closed {
+            return Err(closed_error(&state));
+        }
+        Ok(())
+    }
+
     fn register(
         &self,
-        temp_message_id: i64,
+        key: SendKey,
     ) -> Result<oneshot::Receiver<Result<RemoteMessage, TgTrunkError>>, TgTrunkError> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| TgTrunkError::Transport("TDLib pending sends lock poisoned".to_owned()))?;
         if state.closed {
-            let reason = state
-                .closed_reason
-                .as_deref()
-                .unwrap_or(RECEIVE_LOOP_CLOSED_MSG);
-            return Err(TgTrunkError::Transport(reason.to_owned()));
+            return Err(closed_error(&state));
         }
 
-        let early_pos = state
-            .early_outcomes
-            .iter()
-            .position(|(id, _)| *id == temp_message_id);
+        let early_pos = state.early_outcomes.iter().position(|(k, _)| *k == key);
         if let Some((_, outcome)) = early_pos.and_then(|pos| state.early_outcomes.remove(pos)) {
-            state.early_deletes.retain(|&id| id != temp_message_id);
+            state.early_deletes.retain(|&k| k != key);
             let (tx, rx) = oneshot::channel();
             let _ = tx.send(outcome);
             return Ok(rx);
         }
 
-        if let Some(pos) = state
-            .early_deletes
-            .iter()
-            .position(|&id| id == temp_message_id)
-        {
+        if let Some(pos) = state.early_deletes.iter().position(|&k| k == key) {
             state.early_deletes.remove(pos);
             let (tx, rx) = oneshot::channel();
-            let _ = tx.send(Err(deleted_send_error(temp_message_id)));
+            let _ = tx.send(Err(deleted_send_error(key)));
             return Ok(rx);
         }
 
         let (tx, rx) = oneshot::channel();
-        state.waiters.insert(temp_message_id, tx);
+        state.waiters.insert(key, tx);
         Ok(rx)
     }
 
-    fn resolve(&self, old_message_id: i64, outcome: Result<RemoteMessage, TgTrunkError>) {
+    fn resolve(&self, key: SendKey, outcome: Result<RemoteMessage, TgTrunkError>) {
         let Ok(mut state) = self.state.lock() else {
             tracing::warn!("TDLib pending sends lock poisoned");
             return;
         };
-        if let Some(waiter) = state.waiters.remove(&old_message_id) {
+        if let Some(waiter) = state.waiters.remove(&key) {
             let _ = waiter.send(outcome);
             return;
         }
-        if state.closed
-            || state
-                .early_outcomes
-                .iter()
-                .any(|(id, _)| *id == old_message_id)
-        {
+        if state.closed || state.early_outcomes.iter().any(|(k, _)| *k == key) {
             return;
         }
         if state.early_outcomes.len() >= MAX_EARLY_SEND_OUTCOMES {
             state.early_outcomes.pop_front();
         }
-        state.early_outcomes.push_back((old_message_id, outcome));
+        state.early_outcomes.push_back((key, outcome));
     }
 
-    fn resolve_deleted(&self, message_ids: &[i64]) {
+    fn resolve_deleted(&self, chat_id: i64, message_ids: &[i64]) {
         if message_ids.is_empty() {
             return;
         }
@@ -185,14 +187,18 @@ impl PendingSends {
             tracing::warn!("TDLib pending sends lock poisoned");
             return;
         };
-        for &msg_id in message_ids {
-            if let Some(waiter) = state.waiters.remove(&msg_id) {
-                let _ = waiter.send(Err(deleted_send_error(msg_id)));
+        for &message_id in message_ids {
+            let key = SendKey {
+                chat_id,
+                message_id,
+            };
+            if let Some(waiter) = state.waiters.remove(&key) {
+                let _ = waiter.send(Err(deleted_send_error(key)));
                 continue;
             }
             if state.closed
-                || state.early_outcomes.iter().any(|(id, _)| *id == msg_id)
-                || state.early_deletes.contains(&msg_id)
+                || state.early_outcomes.iter().any(|(k, _)| *k == key)
+                || state.early_deletes.contains(&key)
             {
                 continue;
             }
@@ -200,7 +206,7 @@ impl PendingSends {
             if state.early_deletes.len() >= MAX_EARLY_SEND_OUTCOMES {
                 state.early_deletes.pop_front();
             }
-            state.early_deletes.push_back(msg_id);
+            state.early_deletes.push_back(key);
         }
     }
 
@@ -223,9 +229,19 @@ impl PendingSends {
 }
 
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
-fn deleted_send_error(msg_id: i64) -> TgTrunkError {
+fn closed_error(state: &PendingSendsState) -> TgTrunkError {
+    let reason = state
+        .closed_reason
+        .as_deref()
+        .unwrap_or(RECEIVE_LOOP_CLOSED_MSG);
+    TgTrunkError::Transport(reason.to_owned())
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn deleted_send_error(key: SendKey) -> TgTrunkError {
     TgTrunkError::Transport(format!(
-        "pending upload message {msg_id} was deleted before send completed"
+        "pending upload message {} in chat {} was deleted before send completed",
+        key.message_id, key.chat_id
     ))
 }
 
@@ -411,6 +427,7 @@ impl TdlibTransport {
         path: &Path,
         caption: &str,
     ) -> Result<RemoteMessage, TgTrunkError> {
+        self.pending_sends.ensure_open()?;
         let content = document_input_content(path, caption);
         let MessageEnum::Message(sent) =
             functions::send_message(channel_id.get(), None, None, None, content, self.client_id)
@@ -422,7 +439,11 @@ impl TdlibTransport {
         }
 
         // Wait for TDLib to replace the temp id; `PendingSends` buffers early updates across this gap.
-        let rx = self.pending_sends.register(sent.id)?;
+        let key = SendKey {
+            chat_id: channel_id.get(),
+            message_id: sent.id,
+        };
+        let rx = self.pending_sends.register(key)?;
         rx.await
             .unwrap_or_else(|_| Err(TgTrunkError::Transport(RECEIVE_LOOP_CLOSED_MSG.to_owned())))
     }
@@ -475,18 +496,25 @@ fn spawn_receive_thread(
                         }
                     }
                     Update::MessageSendSucceeded(ok) => {
-                        close_pending
-                            .0
-                            .resolve(ok.old_message_id, Ok(map_message(&ok.message)));
+                        let key = SendKey {
+                            chat_id: ok.message.chat_id,
+                            message_id: ok.old_message_id,
+                        };
+                        close_pending.0.resolve(key, Ok(map_message(&ok.message)));
                     }
                     Update::MessageSendFailed(failed) => {
-                        close_pending.0.resolve(
-                            failed.old_message_id,
-                            Err(map_tdlib_error("send_message", failed.error)),
-                        );
+                        let key = SendKey {
+                            chat_id: failed.message.chat_id,
+                            message_id: failed.old_message_id,
+                        };
+                        close_pending
+                            .0
+                            .resolve(key, Err(map_tdlib_error("send_message", failed.error)));
                     }
                     Update::DeleteMessages(deleted) if !deleted.from_cache => {
-                        close_pending.0.resolve_deleted(&deleted.message_ids);
+                        close_pending
+                            .0
+                            .resolve_deleted(deleted.chat_id, &deleted.message_ids);
                     }
                     _ => {}
                 }
@@ -1159,38 +1187,54 @@ mod tests {
         }
     }
 
+    const TEST_CHAT_A: i64 = -100_001;
+    const TEST_CHAT_B: i64 = -100_002;
+
+    fn send_key(chat_id: i64, message_id: i64) -> SendKey {
+        SendKey {
+            chat_id,
+            message_id,
+        }
+    }
+
     #[test]
     fn pending_sends_succeed_then_wait() {
         let pending = PendingSends::default();
         let expected = sample_remote_message(900);
-        pending.resolve(42, Ok(expected.clone()));
+        let key = send_key(TEST_CHAT_A, 42);
+        pending.resolve(key, Ok(expected.clone()));
 
-        let mut rx = pending.register(42).expect("register after early outcome");
+        let mut rx = pending.register(key).expect("register after early outcome");
         assert_eq!(rx.try_recv().expect("immediate outcome"), Ok(expected));
     }
 
     #[test]
     fn pending_sends_wait_then_succeed() {
         let pending = PendingSends::default();
-        let mut rx = pending.register(42).expect("register waiter");
+        let key = send_key(TEST_CHAT_A, 42);
+        let mut rx = pending.register(key).expect("register waiter");
         assert!(rx.try_recv().is_err());
 
         let expected = sample_remote_message(901);
-        pending.resolve(42, Ok(expected.clone()));
+        pending.resolve(key, Ok(expected.clone()));
         assert_eq!(rx.try_recv().expect("resolved outcome"), Ok(expected));
     }
 
     #[test]
     fn pending_sends_fail_resolves_err() {
         let pending = PendingSends::default();
-        let mut rx = pending.register(7).expect("register waiter");
+        let key = send_key(TEST_CHAT_A, 7);
+        let mut rx = pending.register(key).expect("register waiter");
         let err = TgTrunkError::Transport("send_message: TDLib error 400: bad".to_owned());
-        pending.resolve(7, Err(err.clone()));
+        pending.resolve(key, Err(err.clone()));
         assert_eq!(rx.try_recv().expect("failed outcome"), Err(err));
 
+        let early_key = send_key(TEST_CHAT_A, 8);
         let early_err = TgTrunkError::Transport("send_message: TDLib error 500: oops".to_owned());
-        pending.resolve(8, Err(early_err.clone()));
-        let mut early_rx = pending.register(8).expect("register after early failure");
+        pending.resolve(early_key, Err(early_err.clone()));
+        let mut early_rx = pending
+            .register(early_key)
+            .expect("register after early failure");
         assert_eq!(
             early_rx.try_recv().expect("early failed outcome"),
             Err(early_err)
@@ -1200,10 +1244,14 @@ mod tests {
     #[test]
     fn pending_sends_permanent_delete_resolves_err() {
         let pending = PendingSends::default();
-        let mut waiter_rx = pending.register(10).expect("register waiter");
-        let mut untouched_rx = pending.register(11).expect("register untouched waiter");
+        let mut waiter_rx = pending
+            .register(send_key(TEST_CHAT_A, 10))
+            .expect("register waiter");
+        let mut untouched_rx = pending
+            .register(send_key(TEST_CHAT_A, 11))
+            .expect("register untouched waiter");
 
-        pending.resolve_deleted(&[99, 10, 12]);
+        pending.resolve_deleted(TEST_CHAT_A, &[99, 10, 12]);
         assert!(matches!(
             waiter_rx.try_recv().expect("deleted waiter resolved"),
             Err(TgTrunkError::Transport(msg)) if msg.contains("10") && msg.contains("deleted")
@@ -1213,7 +1261,9 @@ mod tests {
             "unrelated delete must not resolve other waiter"
         );
 
-        let mut early_deleted_rx = pending.register(12).expect("register after early delete");
+        let mut early_deleted_rx = pending
+            .register(send_key(TEST_CHAT_A, 12))
+            .expect("register after early delete");
         assert!(matches!(
             early_deleted_rx.try_recv().expect("early deleted outcome"),
             Err(TgTrunkError::Transport(msg)) if msg.contains("12") && msg.contains("deleted")
@@ -1224,12 +1274,13 @@ mod tests {
     fn pending_sends_unrelated_deletes_do_not_evict_early_success() {
         let pending = PendingSends::default();
         let expected = sample_remote_message(777);
-        pending.resolve(55, Ok(expected.clone()));
+        let key = send_key(TEST_CHAT_A, 55);
+        pending.resolve(key, Ok(expected.clone()));
 
         let unrelated: Vec<i64> = (1_000..1_400).collect();
-        pending.resolve_deleted(&unrelated);
+        pending.resolve_deleted(TEST_CHAT_A, &unrelated);
 
-        let mut rx = pending.register(55).expect("register after deletes");
+        let mut rx = pending.register(key).expect("register after deletes");
         assert_eq!(
             rx.try_recv().expect("early success preserved"),
             Ok(expected)
@@ -1237,10 +1288,53 @@ mod tests {
     }
 
     #[test]
+    fn pending_sends_scopes_ids_by_chat_id() {
+        let pending = PendingSends::default();
+        let key_a = send_key(TEST_CHAT_A, 42);
+        let key_b = send_key(TEST_CHAT_B, 42);
+
+        let mut waiter_a = pending.register(key_a).expect("register waiter in chat A");
+        pending.resolve_deleted(TEST_CHAT_B, &[42]);
+        pending.resolve(key_b, Ok(sample_remote_message(500)));
+        assert!(
+            waiter_a.try_recv().is_err(),
+            "chat B delete/completion must not resolve chat A waiter"
+        );
+
+        let expected_a = sample_remote_message(501);
+        pending.resolve(key_a, Ok(expected_a.clone()));
+        assert_eq!(
+            waiter_a.try_recv().expect("chat A resolved"),
+            Ok(expected_a)
+        );
+
+        let early_a = send_key(TEST_CHAT_A, 77);
+        let early_b = send_key(TEST_CHAT_B, 77);
+        let early_msg_a = sample_remote_message(701);
+        pending.resolve(early_a, Ok(early_msg_a.clone()));
+
+        let mut rx_b = pending.register(early_b).expect("register chat B waiter");
+        assert!(
+            rx_b.try_recv().is_err(),
+            "chat A early outcome must not resolve chat B waiter"
+        );
+        let mut rx_a = pending.register(early_a).expect("register chat A waiter");
+        assert_eq!(
+            rx_a.try_recv().expect("chat A early outcome preserved"),
+            Ok(early_msg_a)
+        );
+    }
+
+    #[test]
     fn pending_sends_close_wakes_all_waiters_and_rejects_new() {
         let pending = PendingSends::default();
-        let mut rx1 = pending.register(1).expect("register waiter 1");
-        let mut rx2 = pending.register(2).expect("register waiter 2");
+        pending.ensure_open().expect("open before close");
+        let mut rx1 = pending
+            .register(send_key(TEST_CHAT_A, 1))
+            .expect("register waiter 1");
+        let mut rx2 = pending
+            .register(send_key(TEST_CHAT_B, 2))
+            .expect("register waiter 2");
 
         pending.close("receive loop exited");
 
@@ -1251,8 +1345,12 @@ mod tests {
             );
         }
 
+        assert_eq!(
+            pending.ensure_open(),
+            Err(TgTrunkError::Transport("receive loop exited".to_owned()))
+        );
         let err = pending
-            .register(3)
+            .register(send_key(TEST_CHAT_A, 3))
             .expect_err("register after close must fail");
         assert_eq!(
             err,
