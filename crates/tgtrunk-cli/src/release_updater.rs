@@ -1,0 +1,617 @@
+//! Verified GitHub release-bundle updater with SHA-256 checks and backup rollback.
+
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use self_update::http::header::ACCEPT;
+use sha2::{Digest, Sha256};
+
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
+const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+const BACKUP_DIR_NAME: &str = ".tgtrunk-update-backup";
+const STAGED_DIR_NAME: &str = ".tgtrunk-update-staged";
+
+/// Metadata for a newer platform release bundle published on GitHub Releases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Consumed by the Settings updater flow in Task 11.
+pub struct AvailableRelease {
+    pub version: String,
+    pub tag: String,
+    pub asset_name: String,
+    pub download_url: String,
+    pub checksums_url: String,
+    pub release_notes: String,
+}
+
+/// Returns the platform executable filename expected inside release bundles.
+pub fn executable_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "tgtrunk.exe"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "tgtrunk"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "tgtrunk"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        "tgtrunk"
+    }
+}
+
+/// Returns TDLib shared libraries that must sit beside the executable in a valid bundle.
+pub fn required_tdlib_libs() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        &["tdjson.dll"]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &["libtdjson.dylib"]
+    }
+    #[cfg(target_os = "linux")]
+    {
+        &["libtdjson.so"]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        &[]
+    }
+}
+
+/// Returns the default backup directory path beside an installed executable.
+pub fn backup_dir_for(install_dir: &Path) -> PathBuf {
+    install_dir.join(BACKUP_DIR_NAME)
+}
+
+/// Parses a `sha256sum` manifest and returns the lowercase hex digest matching `asset_name`.
+pub fn parse_sha256_manifest(manifest: &str, asset_name: &str) -> Option<String> {
+    for raw_line in manifest.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let digest = parts.next()?;
+        let rest = parts.next()?.trim_start();
+        let file_name = rest.strip_prefix('*').unwrap_or(rest).trim();
+        if digest.len() == 64
+            && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && file_name.eq_ignore_ascii_case(asset_name)
+        {
+            return Some(digest.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Queries GitHub Releases for a newer bundle targeting this OS/arch.
+#[allow(dead_code)] // Consumed by the Settings updater flow in Task 11.
+pub fn check_latest_release(
+    repo_owner: &str,
+    repo_name: &str,
+    current_version: &str,
+) -> Result<Option<AvailableRelease>> {
+    let releases = self_update::backends::github::ReleaseList::configure()
+        .repo_owner(repo_owner)
+        .repo_name(repo_name)
+        .build()
+        .context("failed to configure GitHub release query")?
+        .fetch()
+        .context("failed to fetch GitHub releases")?;
+    let current = current_version.strip_prefix('v').unwrap_or(current_version);
+    let target = self_update::get_target();
+
+    let Some(release) = releases.into_vec().into_iter().find(|candidate| {
+        self_update::version::bump_is_greater(current, candidate.version()).unwrap_or(false)
+    }) else {
+        return Ok(None);
+    };
+
+    let Some(asset) = release
+        .assets()
+        .iter()
+        .find(|a| a.name().contains(target) && a.name().ends_with(".zip"))
+        .cloned()
+        .or_else(|| release.asset_for(target, Some(".zip")))
+    else {
+        return Ok(None);
+    };
+    let checksums_asset = release
+        .assets()
+        .iter()
+        .find(|a| a.name().eq_ignore_ascii_case(CHECKSUMS_ASSET_NAME))
+        .context("latest release is missing SHA256SUMS.txt; refusing unverified update")?;
+
+    let version = release.version().to_owned();
+    let tag = if version.starts_with('v') {
+        version.clone()
+    } else {
+        format!("v{version}")
+    };
+    Ok(Some(AvailableRelease {
+        version,
+        tag,
+        asset_name: asset.name().to_owned(),
+        download_url: asset.download_url().to_owned(),
+        checksums_url: checksums_asset.download_url().to_owned(),
+        release_notes: release.body().unwrap_or_default().to_owned(),
+    }))
+}
+
+/// Streams `path` in bounded chunks and verifies its SHA-256 digest matches `expected_hex`.
+pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<()> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("invalid expected SHA-256 checksum '{expected_hex}'");
+    }
+
+    let mut file = File::open(path).with_context(|| {
+        format!(
+            "failed to open '{}' for checksum verification",
+            path.display()
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; HASH_CHUNK_BYTES];
+    loop {
+        let read = file.read(&mut buf).with_context(|| {
+            format!(
+                "failed to read '{}' for checksum verification",
+                path.display()
+            )
+        })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    let actual = hex::encode(hasher.finalize());
+    if actual != expected {
+        bail!(
+            "SHA-256 checksum mismatch for '{}': expected {expected}, got {actual}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Downloads a release zip and its checksum manifest, verifies SHA-256, and stages the bundle.
+#[allow(dead_code)] // Consumed by the Settings updater flow in Task 11.
+pub fn download_and_verify_bundle(
+    release: &AvailableRelease,
+    install_dir: &Path,
+) -> Result<PathBuf> {
+    fs::create_dir_all(install_dir).with_context(|| {
+        format!(
+            "failed to prepare install directory '{}'",
+            install_dir.display()
+        )
+    })?;
+    // Keep downloads on the same filesystem as install_dir for atomic renames.
+    let download_dir = tempfile::Builder::new()
+        .prefix(".tgtrunk-download-")
+        .tempdir_in(install_dir)
+        .context("failed to create temporary download directory")?;
+
+    let mut checksums_buf = Vec::new();
+    self_update::Download::from_url(&release.checksums_url)
+        .request_header(ACCEPT, "application/octet-stream")
+        .download_to(&mut checksums_buf)
+        .context("failed to download SHA256SUMS.txt")?;
+    let manifest = String::from_utf8(checksums_buf).context("SHA256SUMS.txt is not valid UTF-8")?;
+    let expected_hex =
+        parse_sha256_manifest(&manifest, &release.asset_name).with_context(|| {
+            format!(
+                "asset '{}' not found in {CHECKSUMS_ASSET_NAME}",
+                release.asset_name
+            )
+        })?;
+
+    let asset_file_name = Path::new(&release.asset_name)
+        .file_name()
+        .context("release asset name must not be empty or a directory")?;
+    let zip_path = download_dir.path().join(asset_file_name);
+    let mut zip_file = File::create(&zip_path)
+        .with_context(|| format!("failed to create '{}'", zip_path.display()))?;
+    self_update::Download::from_url(&release.download_url)
+        .request_header(ACCEPT, "application/octet-stream")
+        .download_to(&mut zip_file)
+        .with_context(|| format!("failed to download release asset '{}'", release.asset_name))?;
+    drop(zip_file);
+
+    let staged_dir = install_dir.join(STAGED_DIR_NAME);
+    verify_and_extract_bundle(&zip_path, &expected_hex, &staged_dir)?;
+    Ok(staged_dir)
+}
+
+/// Verifies a bundle zip's checksum, extracts it into `staged_dir`, validates contents, and swaps.
+#[allow(dead_code)] // Consumed by tests and updater orchestration.
+pub fn verify_and_swap_bundle(
+    zip_path: &Path,
+    expected_sha256: &str,
+    install_dir: &Path,
+    staged_dir: &Path,
+    backup_dir: &Path,
+) -> Result<()> {
+    verify_and_extract_bundle(zip_path, expected_sha256, staged_dir)?;
+    swap_install_dir_with_backup(install_dir, staged_dir, backup_dir)
+}
+
+/// Atomically swaps a validated staged bundle into `install_dir`, backing up replaced files.
+pub fn swap_install_dir_with_backup(
+    install_dir: &Path,
+    staged_dir: &Path,
+    backup_dir: &Path,
+) -> Result<()> {
+    let bundle_files = validate_and_list_bundle(staged_dir)?;
+    fs::create_dir_all(install_dir).with_context(|| {
+        format!(
+            "failed to prepare install directory '{}'",
+            install_dir.display()
+        )
+    })?;
+    if backup_dir.exists() {
+        fs::remove_dir_all(backup_dir)
+            .with_context(|| format!("failed to clear old backup '{}'", backup_dir.display()))?;
+    }
+    fs::create_dir_all(backup_dir).with_context(|| {
+        format!(
+            "failed to create backup directory '{}'",
+            backup_dir.display()
+        )
+    })?;
+
+    if let Err(err) =
+        replace_files_with_rollback(install_dir, staged_dir, backup_dir, &bundle_files)
+    {
+        let _ = fs::remove_dir_all(backup_dir);
+        return Err(err);
+    }
+    let _ = fs::remove_dir_all(staged_dir);
+    Ok(())
+}
+
+/// Deletes the update backup directory once the updated binary starts cleanly.
+#[allow(dead_code)] // Consumed by the Settings updater flow in Task 11.
+pub fn cleanup_backup_if_healthy(backup_dir: &Path) -> Result<()> {
+    if !backup_dir.exists() {
+        return Ok(());
+    }
+    fs::remove_dir_all(backup_dir)
+        .with_context(|| format!("failed to remove update backup '{}'", backup_dir.display()))
+}
+
+/// Restores the previous executable and TDLib libraries from `backup_dir` into `install_dir`.
+pub fn rollback_from_backup(install_dir: &Path, backup_dir: &Path) -> Result<()> {
+    if !backup_dir.is_dir() {
+        bail!("no update backup found at '{}'", backup_dir.display());
+    }
+    let backup_files = validate_and_list_bundle(backup_dir)?;
+    // Move active files aside so Windows NTFS allows replacing a running executable.
+    let discard_dir = tempfile::Builder::new()
+        .prefix(".tgtrunk-rollback-")
+        .tempdir_in(install_dir)
+        .context("failed to create temporary rollback directory")?;
+
+    replace_files_with_rollback(install_dir, backup_dir, discard_dir.path(), &backup_files)?;
+    let _ = fs::remove_dir_all(backup_dir);
+    Ok(())
+}
+
+fn verify_and_extract_bundle(
+    zip_path: &Path,
+    expected_sha256: &str,
+    staged_dir: &Path,
+) -> Result<()> {
+    verify_file_sha256(zip_path, expected_sha256)?;
+    if staged_dir.exists() {
+        fs::remove_dir_all(staged_dir)
+            .with_context(|| format!("failed to clear staging dir '{}'", staged_dir.display()))?;
+    }
+    fs::create_dir_all(staged_dir)
+        .with_context(|| format!("failed to create staging dir '{}'", staged_dir.display()))?;
+
+    let extract_result = self_update::Extract::from_source(zip_path)
+        .archive(self_update::ArchiveKind::Zip)
+        .extract_into(staged_dir)
+        .context("failed to extract release bundle zip")
+        .and_then(|()| validate_and_list_bundle(staged_dir).map(|_| ()));
+    if let Err(err) = extract_result {
+        let _ = fs::remove_dir_all(staged_dir);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn validate_and_list_bundle(dir: &Path) -> Result<Vec<OsString>> {
+    let exe_name = executable_name();
+    if !dir.join(exe_name).is_file() {
+        bail!(
+            "bundle at '{}' is missing executable '{exe_name}'",
+            dir.display()
+        );
+    }
+    for lib in required_tdlib_libs() {
+        if !dir.join(lib).is_file() {
+            bail!(
+                "bundle at '{}' is missing required TDLib library '{lib}'",
+                dir.display()
+            );
+        }
+    }
+
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)
+        .with_context(|| format!("failed to list bundle directory '{}'", dir.display()))?
+    {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            files.push(entry.file_name());
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn replace_files_with_rollback(
+    dest_dir: &Path,
+    src_dir: &Path,
+    prev_dir: &Path,
+    file_names: &[OsString],
+) -> Result<()> {
+    let mut backed_up = Vec::with_capacity(file_names.len());
+    let mut installed = Vec::with_capacity(file_names.len());
+
+    for name in file_names {
+        let dest_path = dest_dir.join(name);
+        let src_path = src_dir.join(name);
+        let prev_path = prev_dir.join(name);
+
+        if dest_path.exists() {
+            if let Err(err) = fs::rename(&dest_path, &prev_path) {
+                rollback_moves(dest_dir, src_dir, prev_dir, &installed, &backed_up);
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to back up '{}' to '{}'",
+                        dest_path.display(),
+                        prev_path.display()
+                    )
+                });
+            }
+            backed_up.push(name.clone());
+        }
+
+        if let Err(err) = fs::rename(&src_path, &dest_path) {
+            rollback_moves(dest_dir, src_dir, prev_dir, &installed, &backed_up);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to move '{}' to '{}'",
+                    src_path.display(),
+                    dest_path.display()
+                )
+            });
+        }
+        installed.push(name.clone());
+    }
+    Ok(())
+}
+
+fn rollback_moves(
+    dest_dir: &Path,
+    src_dir: &Path,
+    prev_dir: &Path,
+    installed: &[OsString],
+    backed_up: &[OsString],
+) {
+    for name in installed.iter().rev() {
+        let _ = fs::rename(dest_dir.join(name), src_dir.join(name));
+    }
+    for name in backed_up.iter().rev() {
+        let _ = fs::rename(prev_dir.join(name), dest_dir.join(name));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File};
+    use std::io::Write;
+
+    use sha2::{Digest, Sha256};
+    use zip::write::SimpleFileOptions;
+
+    use super::*;
+
+    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = File::create(path).expect("create zip");
+        let mut writer = zip::ZipWriter::new(file);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in entries {
+            writer.start_file(*name, opts).expect("start zip entry");
+            writer.write_all(bytes).expect("write zip entry");
+        }
+        writer.finish().expect("finish zip");
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    fn seed_install(install_dir: &Path, exe_bytes: &[u8], lib_bytes: &[u8]) {
+        fs::write(install_dir.join(executable_name()), exe_bytes).expect("write exe");
+        for lib in required_tdlib_libs() {
+            fs::write(install_dir.join(lib), lib_bytes).expect("write tdlib lib");
+        }
+    }
+
+    #[test]
+    fn parse_sha256_manifest_matches_asset_case_insensitively() {
+        let hash = "ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789";
+        let manifest = format!(
+            "# release checksums\n\
+             0000000000000000000000000000000000000000000000000000000000000000  other.zip\n\
+             {hash}  tgtrunk-0.2.0-x86_64-pc-windows-msvc.zip\n"
+        );
+        assert_eq!(
+            parse_sha256_manifest(&manifest, "TGTRUNK-0.2.0-X86_64-PC-WINDOWS-MSVC.ZIP"),
+            Some(hash.to_ascii_lowercase())
+        );
+
+        let binary_mode = format!("{hash} *tgtrunk-0.2.0-linux.zip\n");
+        assert_eq!(
+            parse_sha256_manifest(&binary_mode, "tgtrunk-0.2.0-linux.zip"),
+            Some(hash.to_ascii_lowercase())
+        );
+
+        assert_eq!(parse_sha256_manifest(&manifest, "missing.zip"), None);
+        assert_eq!(
+            parse_sha256_manifest("not-a-hash  tgtrunk.zip\n", "tgtrunk.zip"),
+            None
+        );
+    }
+
+    #[test]
+    fn verify_and_swap_bundle_rejects_bad_checksum_without_touching_install() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let install_dir = root.path().join("install");
+        let staged_dir = root.path().join("staged");
+        let backup_dir = root.path().join("backup");
+        fs::create_dir_all(&install_dir).expect("create install dir");
+
+        seed_install(&install_dir, b"old-exe", b"old-tdlib");
+        let zip_path = root.path().join("bundle.zip");
+        let mut entries: Vec<(&str, &[u8])> = vec![(executable_name(), b"new-exe")];
+        for lib in required_tdlib_libs() {
+            entries.push((lib, b"new-tdlib"));
+        }
+        write_zip(&zip_path, &entries);
+
+        let wrong_hash = "0".repeat(64);
+        let err = verify_and_swap_bundle(
+            &zip_path,
+            &wrong_hash,
+            &install_dir,
+            &staged_dir,
+            &backup_dir,
+        )
+        .expect_err("bad checksum must fail");
+        assert!(err.to_string().to_ascii_lowercase().contains("checksum"));
+
+        assert_eq!(
+            fs::read(install_dir.join(executable_name())).expect("read exe"),
+            b"old-exe"
+        );
+        for lib in required_tdlib_libs() {
+            assert_eq!(
+                fs::read(install_dir.join(lib)).expect("read tdlib lib"),
+                b"old-tdlib"
+            );
+        }
+        assert!(
+            !backup_dir.exists(),
+            "backup must not be created on rejection"
+        );
+    }
+
+    #[test]
+    fn verify_and_swap_bundle_rejects_missing_tdlib_lib_and_swaps_valid_bundle_with_backup_and_rollback()
+     {
+        let root = tempfile::tempdir().expect("tempdir");
+        let install_dir = root.path().join("install");
+        let staged_dir = root.path().join("staged");
+        let backup_dir = root.path().join("backup");
+        fs::create_dir_all(&install_dir).expect("create install dir");
+        seed_install(&install_dir, b"old-exe", b"old-tdlib");
+
+        // Incomplete bundle missing required TDLib shared library must fail without touching install.
+        if !required_tdlib_libs().is_empty() {
+            let incomplete_zip = root.path().join("incomplete.zip");
+            write_zip(&incomplete_zip, &[(executable_name(), b"new-exe")]);
+            let incomplete_hash = sha256_hex(&fs::read(&incomplete_zip).expect("read zip"));
+            let err = verify_and_swap_bundle(
+                &incomplete_zip,
+                &incomplete_hash,
+                &install_dir,
+                &staged_dir,
+                &backup_dir,
+            )
+            .expect_err("missing tdlib library must fail");
+            assert!(err.to_string().contains(required_tdlib_libs()[0]));
+            assert_eq!(
+                fs::read(install_dir.join(executable_name())).expect("read exe"),
+                b"old-exe"
+            );
+            for lib in required_tdlib_libs() {
+                assert_eq!(
+                    fs::read(install_dir.join(lib)).expect("read lib"),
+                    b"old-tdlib"
+                );
+            }
+            assert!(!backup_dir.exists());
+        }
+
+        // Valid bundle swaps atomically and retains backup for rollback.
+        let valid_zip = root.path().join("valid.zip");
+        let mut entries: Vec<(&str, &[u8])> = vec![(executable_name(), b"new-exe")];
+        for lib in required_tdlib_libs() {
+            entries.push((lib, b"new-tdlib"));
+        }
+        write_zip(&valid_zip, &entries);
+        let valid_hash = sha256_hex(&fs::read(&valid_zip).expect("read zip"));
+
+        verify_and_swap_bundle(
+            &valid_zip,
+            &valid_hash,
+            &install_dir,
+            &staged_dir,
+            &backup_dir,
+        )
+        .expect("valid bundle swap must succeed");
+
+        assert_eq!(
+            fs::read(install_dir.join(executable_name())).expect("read new exe"),
+            b"new-exe"
+        );
+        for lib in required_tdlib_libs() {
+            assert_eq!(
+                fs::read(install_dir.join(lib)).expect("read new lib"),
+                b"new-tdlib"
+            );
+        }
+        assert!(backup_dir.is_dir(), "backup dir must exist after swap");
+
+        // Rollback restores original executable and TDLib libraries.
+        rollback_from_backup(&install_dir, &backup_dir).expect("rollback must succeed");
+        assert_eq!(
+            fs::read(install_dir.join(executable_name())).expect("read restored exe"),
+            b"old-exe"
+        );
+        for lib in required_tdlib_libs() {
+            assert_eq!(
+                fs::read(install_dir.join(lib)).expect("read restored lib"),
+                b"old-tdlib"
+            );
+        }
+
+        // Re-swap and verify cleanup_backup_if_healthy deletes backup dir.
+        verify_and_swap_bundle(
+            &valid_zip,
+            &valid_hash,
+            &install_dir,
+            &staged_dir,
+            &backup_dir,
+        )
+        .expect("second valid swap must succeed");
+        assert!(backup_dir.exists());
+        cleanup_backup_if_healthy(&backup_dir).expect("cleanup must succeed");
+        assert!(!backup_dir.exists());
+    }
+}

@@ -1,5 +1,6 @@
 //! Thin M1 CLI consumer over `tgtrunk-engine`.
 
+mod release_updater;
 mod tui;
 
 use std::collections::HashMap;
@@ -7,30 +8,29 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
 use indicatif::{HumanBytes, MultiProgress, ProgressBar, ProgressStyle};
 use tgtrunk_engine::SyncSummary;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-use tgtrunk_engine::{EngineConfig, TgTrunkEngine};
+use tgtrunk_engine::{EngineConfig, MultiBindingCoordinator, TgTrunkEngine};
 use tgtrunk_fs::{EchoGuard, LocalFs};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tgtrunk_meta::LoroMetadataStore;
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 use tgtrunk_model::TgTrunkError;
 use tgtrunk_model::{
-    AppState as StoredAppState, DeviceId, FileSystem, LocalStore, SyncEvent, SyncSide,
-    strip_verbatim_prefix,
+    AppState as StoredAppState, BindingEvent, BindingId, BindingStatus, ChannelId, ChannelRecord,
+    DeletePolicy, DeviceId, FileSystem, LocalStore, SyncBinding, SyncEvent, SyncMode, SyncSide,
+    WorkspaceStore, strip_verbatim_prefix,
 };
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-use tgtrunk_model::{ChannelId, Clock, SnapshotCaptionV1, Transport};
+use tgtrunk_model::{Clock, MetadataStore, SnapshotCaptionV1, TgTrunkError, Transport};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tgtrunk_secrets::{KEY_API_HASH, KEY_API_ID, KeyringSecretStore, get_or_create_tdlib_db_key};
-use tgtrunk_store::SqliteLocalStore;
+use tgtrunk_store::{SqliteLocalStore, SqliteWorkspaceStore};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tgtrunk_transport_tdlib::{TdlibConfig, TdlibTransport};
 use tokio::sync::broadcast;
@@ -49,6 +49,20 @@ const TELEGRAM_APPS_URL: &str = "https://my.telegram.org/apps";
 const MAX_AUTH_ATTEMPTS: usize = 3;
 // Telegram free-account upload cap; matches `tgtrunk_sync::MAX_FILE_BYTES_FREE`.
 const FREE_UPLOAD_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const UNTITLED_CHANNEL_TITLE: &str = "Untitled channel";
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+type FsFactory = Box<dyn Fn(&Path) -> Arc<dyn FileSystem> + Send + Sync>;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+type MetaFactory = Box<dyn Fn() -> Result<Arc<dyn MetadataStore>, TgTrunkError> + Send + Sync>;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+type CliCoordinator = MultiBindingCoordinator<
+    TdlibTransport,
+    SqliteWorkspaceStore,
+    SystemClock,
+    FsFactory,
+    MetaFactory,
+>;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -57,6 +71,10 @@ const FREE_UPLOAD_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
     about = "Two-way folder sync over a private Telegram channel"
 )]
 struct Cli {
+    /// Restore the previous executable and TDLib bundle from the update backup
+    #[arg(long)]
+    rollback: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -76,17 +94,32 @@ enum Command {
         #[arg(long, allow_hyphen_values = true)]
         select: Option<i64>,
     },
-    /// Configure the local folder to sync with the selected channel
+    /// Bind a local folder to a Telegram channel
     Init {
         /// Path to an existing local directory
         folder: PathBuf,
+        /// Target Telegram channel ID (defaults to the sole or most recently seen channel)
+        #[arg(long, allow_hyphen_values = true)]
+        channel: Option<i64>,
     },
-    /// Run a single two-way sync pass
-    Sync,
+    /// Run a single two-way sync pass across active bindings (or one binding)
+    Sync {
+        /// Sync only this binding UUID
+        #[arg(long)]
+        binding: Option<BindingId>,
+    },
     /// Continuously watch local and remote changes until Ctrl+C
     Watch,
-    /// Show configured channel, folder, checkpoint, and pending jobs
+    /// Show configured bindings, channels, checkpoints, and pending jobs
     Status,
+}
+
+fn now_unix() -> i64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    i64::try_from(secs).unwrap_or(i64::MAX)
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -95,11 +128,7 @@ struct SystemClock;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 impl Clock for SystemClock {
     fn now_unix(&self) -> i64 {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        i64::try_from(secs).unwrap_or(i64::MAX)
+        now_unix()
     }
 }
 
@@ -114,6 +143,9 @@ fn main() -> Result<()> {
 
 async fn async_main() -> Result<()> {
     let cli = Cli::parse();
+    if cli.rollback {
+        return run_rollback_command();
+    }
     let command = match cli.command {
         Some(cmd) => cmd,
         None if io::stdin().is_terminal() && io::stdout().is_terminal() => Command::Tui,
@@ -141,11 +173,28 @@ async fn async_main() -> Result<()> {
         Command::Channel { create, select } => {
             run_channel_command(&data_dir, create, select, false).await
         }
-        Command::Init { folder } => run_init_command(&data_dir, &folder, false).map(|_| ()),
-        Command::Sync => run_sync_command(&data_dir).await,
+        Command::Init { folder, channel } => {
+            run_init_command(&data_dir, &folder, channel, false).map(|_| ())
+        }
+        Command::Sync { binding } => run_sync_command(&data_dir, binding).await,
         Command::Watch => run_watch_command(&data_dir).await,
         Command::Status => run_status_command(&data_dir),
     }
+}
+
+fn run_rollback_command() -> Result<()> {
+    let exe_path = std::env::current_exe().context("failed to locate current executable")?;
+    let install_dir = exe_path
+        .parent()
+        .context("current executable has no parent directory")?;
+    let backup_dir = release_updater::backup_dir_for(install_dir);
+    release_updater::rollback_from_backup(install_dir, &backup_dir)?;
+    println!(
+        "Restored previous version into '{}' from '{}'.",
+        display_path(install_dir),
+        display_path(&backup_dir)
+    );
+    Ok(())
 }
 
 fn app_data_dir() -> Result<PathBuf> {
@@ -329,21 +378,8 @@ fn os_keychain_name() -> &'static str {
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-fn open_url_in_browser(url: &str) -> Result<()> {
-    #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", url])
-        .status();
-    #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open").arg(url).status();
-    #[cfg(target_os = "linux")]
-    let status = std::process::Command::new("xdg-open").arg(url).status();
-
-    let status = status.with_context(|| format!("failed to open '{url}' in default browser"))?;
-    if !status.success() {
-        bail!("browser launcher exited with status {status}");
-    }
-    Ok(())
+pub(crate) fn open_external(target: &str) -> Result<()> {
+    open::that_detached(target).with_context(|| format!("failed to open '{target}'"))
 }
 
 fn parse_api_id(raw: &str) -> std::result::Result<i32, &'static str> {
@@ -377,6 +413,46 @@ fn parse_phone_number(raw: &str) -> std::result::Result<String, &'static str> {
     }
 }
 
+pub(crate) fn default_folder_placeholder() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        r"D:\Sync\TgTrunk"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "~/Documents/TgTrunk"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "~/Sync/TgTrunk"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        "./TgTrunk"
+    }
+}
+
+pub(crate) fn expand_home_dir(raw: &str, home: Option<&Path>) -> PathBuf {
+    let Some(home_dir) = home else {
+        return PathBuf::from(raw);
+    };
+    if raw == "~" {
+        return home_dir.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix(r"~\")) {
+        return home_dir.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn expand_folder_path(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    expand_home_dir(raw, home.as_deref())
+}
+
 fn parse_folder_input(raw: &str) -> std::result::Result<PathBuf, &'static str> {
     let trimmed = raw.trim();
     let unquoted = trimmed
@@ -391,7 +467,8 @@ fn parse_folder_input(raw: &str) -> std::result::Result<PathBuf, &'static str> {
     if unquoted.is_empty() {
         return Err("folder path cannot be empty");
     }
-    let path = PathBuf::from(unquoted);
+    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    let path = expand_home_dir(unquoted, home.as_deref());
     if !path.exists() {
         return Err("folder does not exist");
     }
@@ -423,7 +500,7 @@ fn has_stored_credentials(secrets: &KeyringSecretStore) -> Result<bool> {
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn prompt_sync_folder() -> Result<PathBuf> {
     let raw: String = cliclack::input("Local folder to sync")
-        .placeholder(r"D:\Sync\TgTrunk")
+        .placeholder(default_folder_placeholder())
         .validate(|input: &String| parse_folder_input(input).map(|_| ()))
         .interact()?;
     parse_folder_input(&raw).map_err(|msg| anyhow::anyhow!("{msg}"))
@@ -469,7 +546,7 @@ async fn ensure_setup_ready(data_dir: &Path) -> Result<bool> {
             SetupStep::InitFolder => {
                 cliclack::log::step("Step 3/3 · Local Folder")?;
                 let folder = prompt_sync_folder()?;
-                if !run_init_command(data_dir, &folder, true)? {
+                if !run_init_command(data_dir, &folder, None, true)? {
                     cliclack::outro_cancel("Setup cancelled. Run `tgtrunk` again when ready.")?;
                     return Ok(false);
                 }
@@ -560,6 +637,68 @@ async fn build_configured_engine(
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn ensure_nm_setup_ready(data_dir: &Path) -> Result<bool> {
+    if !is_interactive_tty() {
+        return Ok(true);
+    }
+    let db_path = local_db_path(data_dir);
+    let has_bindings = db_path.exists()
+        && SqliteWorkspaceStore::open(&db_path)
+            .with_context(|| format!("failed to open '{}'", db_path.display()))?
+            .list_bindings()
+            .context("failed to list configured bindings")?
+            .iter()
+            .any(|_| true);
+    let secrets = KeyringSecretStore::new(KEYRING_SERVICE);
+    if has_bindings && has_stored_credentials(&secrets)? {
+        return Ok(true);
+    }
+    ensure_setup_ready(data_dir).await
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn build_configured_coordinator(data_dir: &Path) -> Result<Arc<CliCoordinator>> {
+    let db_path = local_db_path(data_dir);
+    let ws = Arc::new(
+        SqliteWorkspaceStore::open(&db_path)
+            .with_context(|| format!("failed to open '{}'", db_path.display()))?,
+    );
+    let device_id = match ws.load_device_id().context("failed to load device ID")? {
+        Some(id) => id,
+        None => {
+            let id = DeviceId::new();
+            ws.save_device_id(id).context("failed to save device ID")?;
+            id
+        }
+    };
+    if ws
+        .list_bindings()
+        .context("failed to list configured bindings")?
+        .is_empty()
+    {
+        bail!("no sync folders configured; run `tgtrunk init <folder> [--channel <id>]` first");
+    }
+
+    let secrets = KeyringSecretStore::new(KEYRING_SERVICE);
+    let transport = Arc::new(start_authorized_transport(&secrets, data_dir).await?);
+    let peer_id = peer_id_from_device(device_id);
+    let fs_factory: FsFactory = Box::new(|root: &Path| {
+        Arc::new(LocalFs::new(root.to_path_buf(), Arc::new(EchoGuard::new())))
+            as Arc<dyn FileSystem>
+    });
+    let meta_factory: MetaFactory =
+        Box::new(move || Ok(Arc::new(LoroMetadataStore::new(peer_id)?) as Arc<dyn MetadataStore>));
+    Ok(Arc::new(MultiBindingCoordinator::new(
+        transport,
+        ws,
+        Arc::new(SystemClock),
+        fs_factory,
+        meta_factory,
+        EngineConfig::default(),
+    )))
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn prompt_and_save_api_credentials(secrets: &KeyringSecretStore) -> Result<()> {
     use tgtrunk_model::SecretStore;
 
@@ -581,7 +720,7 @@ fn prompt_and_save_api_credentials(secrets: &KeyringSecretStore) -> Result<()> {
         .initial_value(false)
         .interact()?;
     if should_open {
-        match open_url_in_browser(TELEGRAM_APPS_URL) {
+        match open_external(TELEGRAM_APPS_URL) {
             Ok(()) => cliclack::log::info(format!("Opened {TELEGRAM_APPS_URL}"))?,
             Err(err) => {
                 cliclack::log::warning(format!("Could not open browser automatically: {err}"))?;
@@ -920,6 +1059,12 @@ async fn run_channel_command(
     store
         .save_app_state(&state)
         .context("failed to save selected channel to local.db")?;
+    drop(store);
+
+    let ws = SqliteWorkspaceStore::open(&local_db_path(data_dir))
+        .with_context(|| format!("failed to open '{}'", local_db_path(data_dir).display()))?;
+    ws.update_channel_title(selected.id, &selected.title, now_unix())
+        .context("failed to save selected channel title to local.db")?;
 
     let _ = transport.close().await;
 
@@ -953,35 +1098,104 @@ async fn run_channel_command(
     Err(unsupported_tdlib_error("TDLib channel setup"))
 }
 
-fn ensure_sync_root_switch_allowed(
-    state: &StoredAppState,
-    new_root: &Path,
-    has_synced_files: bool,
-    db_path: &Path,
-) -> Result<()> {
-    if let Some(existing) = state.sync_root.as_deref()
-        && existing != new_root
-        && (state.checkpoint_msg_id.is_some() || has_synced_files)
-    {
+fn resolve_channel_for_init(
+    store: &SqliteWorkspaceStore,
+    channel_arg: Option<i64>,
+    now: i64,
+) -> Result<ChannelRecord> {
+    if let Some(raw_id) = channel_arg {
+        let channel_id = ChannelId::new(raw_id);
+        if let Some(existing) = store
+            .get_channel(channel_id)
+            .context("failed to look up channel in local.db")?
+        {
+            return Ok(existing);
+        }
+        let record = ChannelRecord {
+            channel_id,
+            title: UNTITLED_CHANNEL_TITLE.to_owned(),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            last_seen_at: Some(now),
+        };
+        store
+            .upsert_channel(&record)
+            .context("failed to save channel record to local.db")?;
+        return Ok(record);
+    }
+
+    let mut channels = store
+        .list_channels()
+        .context("failed to list channels from local.db")?;
+    if channels.is_empty() {
         bail!(
-            "local state is already paired with folder '{}'; cannot switch to '{}' while checkpoint or synced_files remain. Remove '{}' to reset local state before pairing a different folder.",
-            existing.display(),
-            new_root.display(),
-            db_path.display()
+            "no Telegram channel configured; run `tgtrunk channel` first or pass `--channel <id>`"
         );
     }
-    Ok(())
+    if channels.len() == 1 {
+        return Ok(channels.remove(0));
+    }
+    // Tie-break deterministically when multiple channels share last_seen_at.
+    channels.sort_by_key(|ch| (ch.last_seen_at.unwrap_or(0), ch.channel_id.get()));
+    channels
+        .pop()
+        .context("no Telegram channel available in local.db")
 }
 
-fn run_init_command(data_dir: &Path, folder: &Path, in_wizard: bool) -> Result<bool> {
-    if !folder.exists() {
-        bail!("folder '{}' does not exist", folder.display());
+fn bind_folder_in_store(
+    store: &SqliteWorkspaceStore,
+    canonical_root: &Path,
+    channel_arg: Option<i64>,
+    now: i64,
+) -> Result<(SyncBinding, String)> {
+    let channel = resolve_channel_for_init(store, channel_arg, now)?;
+    if store
+        .load_device_id()
+        .context("failed to load device ID")?
+        .is_none()
+    {
+        store
+            .save_device_id(DeviceId::new())
+            .context("failed to save device ID")?;
     }
-    if !folder.is_dir() {
-        bail!("path '{}' is not a directory", folder.display());
+    let default_delete_policy = store
+        .load_ui_preferences()
+        .map(|prefs| prefs.default_delete_policy)
+        .unwrap_or(DeletePolicy::KeepRemote);
+    let binding = SyncBinding {
+        binding_id: BindingId::new(),
+        channel_id: channel.channel_id,
+        local_root: strip_verbatim_prefix(canonical_root.to_path_buf()),
+        remote_prefix: None,
+        sync_mode: SyncMode::Mirror,
+        delete_policy: default_delete_policy,
+        paused: false,
+        created_at: now,
+    };
+    store
+        .create_binding(&binding)
+        .context("failed to save sync binding to local.db")?;
+    Ok((binding, channel.title))
+}
+
+fn run_init_command(
+    data_dir: &Path,
+    folder: &Path,
+    channel_arg: Option<i64>,
+    in_wizard: bool,
+) -> Result<bool> {
+    let expanded = expand_folder_path(folder);
+    if !expanded.exists() {
+        bail!("folder '{}' does not exist", expanded.display());
     }
-    let canonical = fs::canonicalize(folder)
-        .with_context(|| format!("failed to canonicalize '{}'", folder.display()))?;
+    if !expanded.is_dir() {
+        bail!("path '{}' is not a directory", expanded.display());
+    }
+    let canonical = strip_verbatim_prefix(
+        fs::canonicalize(&expanded)
+            .with_context(|| format!("failed to canonicalize '{}'", expanded.display()))?,
+    );
 
     let scan = LocalFs::new(canonical.clone(), Arc::new(EchoGuard::new()))
         .scan()
@@ -1018,7 +1232,7 @@ fn run_init_command(data_dir: &Path, folder: &Path, in_wizard: bool) -> Result<b
     }
 
     if io::stdin().is_terminal() {
-        let confirmed = cliclack::confirm("Save this folder as the TgTrunk sync root?")
+        let confirmed = cliclack::confirm("Save this folder binding in TgTrunk?")
             .initial_value(true)
             .interact()?;
         if !confirmed {
@@ -1030,74 +1244,131 @@ fn run_init_command(data_dir: &Path, folder: &Path, in_wizard: bool) -> Result<b
     }
 
     let db_path = local_db_path(data_dir);
-    let store = SqliteLocalStore::open(&db_path)
+    let ws = SqliteWorkspaceStore::open(&db_path)
         .with_context(|| format!("failed to open '{}'", db_path.display()))?;
-    let mut state = store
-        .load_app_state()
-        .context("failed to read local app state")?
-        .unwrap_or_else(default_app_state);
-    let has_synced_files = !store
-        .list_synced_files()
-        .context("failed to list synced files")?
-        .is_empty();
-    ensure_sync_root_switch_allowed(&state, &canonical, has_synced_files, &db_path)?;
-    state.sync_root = Some(canonical.clone());
-    store
-        .save_app_state(&state)
-        .context("failed to save sync folder to local.db")?;
+    let (binding, channel_title) = bind_folder_in_store(&ws, &canonical, channel_arg, now_unix())?;
+    drop(ws);
 
     if in_wizard {
-        cliclack::log::success(format!("Saved folder: {}", display_path(&canonical)))?;
-    } else {
-        println!("Saved sync folder: {}", display_path(&canonical));
-        if state.channel_id.is_none() {
-            println!("Next: run `tgtrunk` or `tgtrunk channel`");
-        } else {
-            println!("Next: run `tgtrunk` or `tgtrunk sync`");
+        // Keep legacy app_state populated so `tgtrunk tui` boots cleanly until Tasks 8-11.
+        let store = SqliteLocalStore::open(&db_path)
+            .with_context(|| format!("failed to open '{}'", db_path.display()))?;
+        let mut state = store
+            .load_app_state()
+            .context("failed to read local app state")?
+            .unwrap_or_else(default_app_state);
+        if state.sync_root.is_none() {
+            state.channel_id = Some(binding.channel_id);
+            state.sync_root = Some(binding.local_root.clone());
+            store
+                .save_app_state(&state)
+                .context("failed to update legacy app state")?;
         }
+    }
+
+    if in_wizard {
+        cliclack::log::success(format!(
+            "Saved binding: {} -> {channel_title}",
+            display_path(&binding.local_root)
+        ))?;
+    } else {
+        println!(
+            "Saved binding {}: {} -> {channel_title}",
+            binding.binding_id,
+            display_path(&binding.local_root)
+        );
+        println!("Next: run `tgtrunk` or `tgtrunk sync`");
     }
     Ok(true)
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-async fn run_sync_command(data_dir: &Path) -> Result<()> {
-    if !ensure_setup_ready(data_dir).await? {
+async fn run_sync_command(data_dir: &Path, target_binding: Option<BindingId>) -> Result<()> {
+    if !ensure_nm_setup_ready(data_dir).await? {
         return Ok(());
     }
-    let engine = build_configured_engine(data_dir).await?;
-    if engine
-        .status()
-        .context("failed to read engine status")?
-        .paused
-    {
-        println!("Sync is paused; open `tgtrunk tui` and press [p] to resume.");
-        return Ok(());
+    let coordinator = build_configured_coordinator(data_dir).await?;
+    if let Err(err) = coordinator.refresh_channel_titles().await {
+        tracing::warn!(error = %err, "failed to refresh channel titles before sync");
     }
-    let rx = engine.subscribe();
+    let labels: HashMap<BindingId, (String, String)> = coordinator
+        .list_statuses()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| {
+            (
+                s.binding.binding_id,
+                (s.channel_title, display_path(&s.binding.local_root)),
+            )
+        })
+        .collect();
+
+    let rx = coordinator.subscribe();
     let stop_progress = CancellationToken::new();
     let progress_task = spawn_progress_reporter(rx, stop_progress.clone(), "Syncing...");
 
-    let summary_result = engine.sync_once().await;
-    stop_progress.cancel();
-    let _ = progress_task.await;
-
-    let summary = summary_result.context("sync failed")?;
-    print_sync_summary(&summary);
-    Ok(())
+    match target_binding {
+        Some(binding_id) => {
+            let summary_result = coordinator.sync_binding(binding_id).await;
+            stop_progress.cancel();
+            let _ = progress_task.await;
+            let summary =
+                summary_result.with_context(|| format!("sync failed for {binding_id}"))?;
+            if let Some((title, folder)) = labels.get(&binding_id) {
+                println!("[{title} · {folder}]");
+            }
+            print_sync_summary(&summary);
+            Ok(())
+        }
+        None => {
+            let outcomes_result = coordinator.sync_all().await;
+            stop_progress.cancel();
+            let _ = progress_task.await;
+            let outcomes = outcomes_result.context("sync failed")?;
+            if outcomes.is_empty() {
+                println!("All bindings are paused; resume a binding before syncing.");
+                return Ok(());
+            }
+            let mut failures = 0usize;
+            for (binding_id, outcome) in outcomes {
+                let header = labels.get(&binding_id).map_or_else(
+                    || binding_id.to_string(),
+                    |(title, folder)| format!("{title} · {folder}"),
+                );
+                match outcome {
+                    Ok(summary) => {
+                        println!("[{header}]");
+                        print_sync_summary(&summary);
+                    }
+                    Err(err) => {
+                        failures += 1;
+                        eprintln!("[{header}] sync failed: {err}");
+                    }
+                }
+            }
+            if failures > 0 {
+                bail!("{failures} binding(s) failed to sync");
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-async fn run_sync_command(_data_dir: &Path) -> Result<()> {
+async fn run_sync_command(_data_dir: &Path, _target_binding: Option<BindingId>) -> Result<()> {
     Err(unsupported_tdlib_error("TDLib sync"))
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 async fn run_watch_command(data_dir: &Path) -> Result<()> {
-    if !ensure_setup_ready(data_dir).await? {
+    if !ensure_nm_setup_ready(data_dir).await? {
         return Ok(());
     }
-    let engine = build_configured_engine(data_dir).await?;
-    let rx = engine.subscribe();
+    let coordinator = build_configured_coordinator(data_dir).await?;
+    if let Err(err) = coordinator.refresh_channel_titles().await {
+        tracing::warn!(error = %err, "failed to refresh channel titles before watch");
+    }
+    let rx = coordinator.subscribe();
     let cancel = CancellationToken::new();
     let progress_task = spawn_progress_reporter(rx, cancel.clone(), "Watching (Ctrl+C to stop)...");
 
@@ -1108,7 +1379,7 @@ async fn run_watch_command(data_dir: &Path) -> Result<()> {
         }
     });
 
-    let watch_result = engine.watch(cancel.clone()).await;
+    let watch_result = coordinator.watch(cancel.clone()).await;
     cancel.cancel();
     signal_task.abort();
     let _ = progress_task.await;
@@ -1145,49 +1416,106 @@ fn run_status_command(data_dir: &Path) -> Result<()> {
     let db_path = local_db_path(data_dir);
     if !db_path.exists() {
         // Avoid creating an empty local.db just by inspecting status before onboarding.
-        print_status_lines(None, 0);
+        print!("{}", format_status_lines(&[]));
         println!("Next: run `tgtrunk` to complete setup.");
         return Ok(());
     }
-    let store = SqliteLocalStore::open(&db_path)
+    let ws = SqliteWorkspaceStore::open(&db_path)
         .with_context(|| format!("failed to open '{}'", db_path.display()))?;
-    let state = store
-        .load_app_state()
-        .context("failed to read local app state")?;
-    let pending_jobs = store
-        .list_pending_jobs()
-        .context("failed to list pending jobs")?
-        .len();
+    let channels: HashMap<ChannelId, ChannelRecord> = ws
+        .list_channels()
+        .context("failed to list channels")?
+        .into_iter()
+        .map(|record| (record.channel_id, record))
+        .collect();
+    let bindings = ws.list_bindings().context("failed to list bindings")?;
+    let mut statuses = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        let channel = channels.get(&binding.channel_id);
+        let channel_title = channel
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| UNTITLED_CHANNEL_TITLE.to_owned());
+        let checkpoint_msg_id = channel.and_then(|c| c.checkpoint_msg_id);
+        let binding_store = ws.binding_store(binding.binding_id);
+        let pending_jobs = binding_store
+            .list_pending_jobs()
+            .context("failed to list pending jobs")?
+            .len();
+        let synced_count = binding_store
+            .list_synced_files()
+            .context("failed to list synced files")?
+            .len();
+        statuses.push(BindingStatus {
+            binding,
+            channel_title,
+            checkpoint_msg_id,
+            pending_jobs,
+            blocked_deletes: 0,
+            index_unavailable: false,
+            active_transfers: 0,
+            synced_count,
+            sync_in_flight: false,
+        });
+    }
 
-    print_status_lines(state.as_ref(), pending_jobs);
-    if state
-        .as_ref()
-        .is_none_or(|s| s.channel_id.is_none() || s.sync_root.is_none())
-    {
-        println!("Next: run `tgtrunk` to complete setup.");
+    print!("{}", format_status_lines(&statuses));
+    if statuses.is_empty() {
+        println!("Next: run `tgtrunk` or `tgtrunk init <folder> [--channel <id>]`.");
     }
     Ok(())
 }
 
-fn print_status_lines(state: Option<&StoredAppState>, pending_jobs: usize) {
-    let channel_id = state
-        .and_then(|s| s.channel_id)
-        .map_or_else(|| "not configured".to_owned(), |id| id.to_string());
-    let sync_root = state
-        .and_then(|s| s.sync_root.as_ref())
-        .map_or_else(|| "not configured".to_owned(), |path| display_path(path));
-    let checkpoint = state
-        .and_then(|s| s.checkpoint_msg_id)
-        .map_or_else(|| "none".to_owned(), |id| format!("#{id}"));
-    let paused = state.is_some_and(|s| s.paused);
+fn sync_mode_label(mode: SyncMode) -> &'static str {
+    match mode {
+        SyncMode::Mirror => "Mirror",
+        SyncMode::OnDemand => "Browse only",
+    }
+}
 
-    println!("channel_id:        {channel_id}");
-    println!("sync_root:         {sync_root}");
-    println!("checkpoint_msg_id: {checkpoint}");
-    println!("pending_jobs:      {pending_jobs}");
-    println!("blocked_deletes:   0 (live delete-guard count is tracked while running)");
-    println!("paused:            {paused}");
-    println!("index_unavailable: false (checked against Telegram during sync)");
+fn delete_policy_label(policy: DeletePolicy) -> &'static str {
+    match policy {
+        DeletePolicy::Mirror => "Mirror deletes",
+        DeletePolicy::KeepRemote => "Keep remote",
+    }
+}
+
+fn format_status_lines(statuses: &[BindingStatus]) -> String {
+    if statuses.is_empty() {
+        return "No sync bindings configured.\n".to_owned();
+    }
+    let mut out = String::new();
+    for (idx, status) in statuses.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let folder = display_path(&status.binding.local_root);
+        let prefix = status
+            .binding
+            .remote_prefix
+            .as_ref()
+            .map_or_else(String::new, |p| format!(" -> /{p}"));
+        let checkpoint = status
+            .checkpoint_msg_id
+            .map_or_else(|| "none".to_owned(), |id| format!("#{id}"));
+        out.push_str(&format!(
+            "channel:      {}{prefix}\n\
+             folder:       {folder}\n\
+             binding_id:   {}\n\
+             mode:         {} ({})\n\
+             paused:       {}\n\
+             checkpoint:   {checkpoint}\n\
+             synced_files: {}\n\
+             pending_jobs: {}\n",
+            status.channel_title,
+            status.binding.binding_id,
+            sync_mode_label(status.binding.sync_mode),
+            delete_policy_label(status.binding.delete_policy),
+            status.binding.paused,
+            status.synced_count,
+            status.pending_jobs
+        ));
+    }
+    out
 }
 
 fn print_sync_summary(summary: &SyncSummary) {
@@ -1213,7 +1541,7 @@ fn print_sync_summary(summary: &SyncSummary) {
 }
 
 fn spawn_progress_reporter(
-    mut rx: broadcast::Receiver<SyncEvent>,
+    mut rx: broadcast::Receiver<BindingEvent>,
     cancel: CancellationToken,
     initial_message: &'static str,
 ) -> tokio::task::JoinHandle<()> {
@@ -1239,7 +1567,7 @@ fn spawn_progress_reporter(
                 () = cancel.cancelled() => break,
                 event_res = rx.recv() => {
                     match event_res {
-                        Ok(event) => render_progress_event(&multi, &spinner, &bar_style, &mut bars, event),
+                        Ok(binding_event) => render_progress_event(&multi, &spinner, &bar_style, &mut bars, binding_event.event),
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             let _ = multi.println(format!("progress lagged: dropped {skipped} events"));
                         }
@@ -1249,8 +1577,8 @@ fn spawn_progress_reporter(
             }
         }
 
-        while let Ok(event) = rx.try_recv() {
-            render_progress_event(&multi, &spinner, &bar_style, &mut bars, event);
+        while let Ok(binding_event) = rx.try_recv() {
+            render_progress_event(&multi, &spinner, &bar_style, &mut bars, binding_event.event);
         }
         for (_, bar) in bars.drain() {
             bar.finish_and_clear();
@@ -1343,6 +1671,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn expand_home_dir_expands_tilde_variants() {
+        let home = Path::new(if cfg!(target_os = "windows") {
+            r"C:\Users\alice"
+        } else {
+            "/home/alice"
+        });
+        assert_eq!(expand_home_dir("~", Some(home)), home);
+        assert_eq!(expand_home_dir("~/Photos", Some(home)), home.join("Photos"));
+        assert_eq!(
+            expand_home_dir(r"~\Photos", Some(home)),
+            home.join("Photos")
+        );
+        assert_eq!(expand_home_dir("/abs", Some(home)), PathBuf::from("/abs"));
+        assert_eq!(expand_home_dir(r"D:\x", Some(home)), PathBuf::from(r"D:\x"));
+        assert_eq!(
+            expand_home_dir("~other/Photos", Some(home)),
+            PathBuf::from("~other/Photos")
+        );
+        assert_eq!(expand_home_dir("~/Photos", None), PathBuf::from("~/Photos"));
+    }
+
+    #[test]
+    fn default_folder_placeholder_matches_current_os() {
+        #[cfg(target_os = "windows")]
+        let expected = r"D:\Sync\TgTrunk";
+        #[cfg(target_os = "macos")]
+        let expected = "~/Documents/TgTrunk";
+        #[cfg(target_os = "linux")]
+        let expected = "~/Sync/TgTrunk";
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        let expected = "./TgTrunk";
+
+        assert_eq!(default_folder_placeholder(), expected);
+    }
+
+    #[test]
     fn status_command_does_not_create_local_db_when_missing() {
         let temp = tempfile::tempdir().expect("tempdir");
         run_status_command(temp.path()).expect("status on fresh dir must succeed");
@@ -1423,41 +1787,84 @@ mod tests {
     }
 
     #[test]
-    fn sync_root_switch_guard_allows_safe_and_rejects_paired_changes() {
-        let root_a = Path::new("/sync/folder-a");
-        let root_b = Path::new("/sync/folder-b");
-        let db_path = Path::new("/data/local.db");
+    fn bind_folder_adds_multiple_bindings_and_defaults_to_sole_or_latest_channel() {
+        let ws = SqliteWorkspaceStore::open_in_memory().expect("in-memory workspace db");
+        let dir_a = tempfile::tempdir().expect("dir a");
+        let dir_b = tempfile::tempdir().expect("dir b");
+        let dir_c = tempfile::tempdir().expect("dir c");
 
-        // Fresh DB with no existing root is always allowed.
-        let fresh = default_app_state();
-        assert!(ensure_sync_root_switch_allowed(&fresh, root_a, false, db_path).is_ok());
+        // Fails with actionable error when no channel exists and --channel is omitted.
+        assert!(bind_folder_in_store(&ws, dir_a.path(), None, 100).is_err());
 
-        // Same canonical root is allowed even with checkpoint and synced files.
-        let mut paired = default_app_state();
-        paired.sync_root = Some(root_a.to_path_buf());
-        paired.checkpoint_msg_id = Some(MessageId::new(42));
-        assert!(ensure_sync_root_switch_allowed(&paired, root_a, true, db_path).is_ok());
+        // Sole channel is picked automatically when --channel is omitted.
+        let ch_old = ChannelRecord {
+            channel_id: ChannelId::new(-100_100),
+            title: "Archive".to_owned(),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            last_seen_at: Some(10),
+        };
+        ws.upsert_channel(&ch_old).expect("insert old channel");
+        let (first, title_first) =
+            bind_folder_in_store(&ws, dir_a.path(), None, 100).expect("bind first folder");
+        assert_eq!(first.channel_id, ch_old.channel_id);
+        assert_eq!(title_first, "Archive");
 
-        // Switching to a different root is rejected when checkpoint_msg_id is set.
-        let err_checkpoint = ensure_sync_root_switch_allowed(&paired, root_b, false, db_path)
-            .expect_err("checkpoint must block root switch");
-        let msg_cp = err_checkpoint.to_string();
-        assert!(msg_cp.contains(&root_a.display().to_string()));
-        assert!(msg_cp.contains(&root_b.display().to_string()));
-        assert!(msg_cp.contains("local.db"));
+        // Adding a second folder on the same channel succeeds instead of rejecting.
+        let (second, _) =
+            bind_folder_in_store(&ws, dir_b.path(), Some(ch_old.channel_id.get()), 101)
+                .expect("bind second folder on same channel");
+        assert_ne!(first.binding_id, second.binding_id);
 
-        // Switching to a different root is rejected when synced_files is non-empty.
-        let mut synced_only = default_app_state();
-        synced_only.sync_root = Some(root_a.to_path_buf());
-        let err_synced = ensure_sync_root_switch_allowed(&synced_only, root_b, true, db_path)
-            .expect_err("synced_files must block root switch");
-        let msg_sf = err_synced.to_string();
-        assert!(msg_sf.contains(&root_a.display().to_string()));
-        assert!(msg_sf.contains(&root_b.display().to_string()));
-        assert!(msg_sf.contains("local.db"));
+        // When multiple channels exist, omitting --channel picks the most recently seen.
+        let ch_new = ChannelRecord {
+            channel_id: ChannelId::new(-100_200),
+            title: "Work Docs".to_owned(),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            last_seen_at: Some(50),
+        };
+        ws.upsert_channel(&ch_new).expect("insert newer channel");
+        let (third, title_third) =
+            bind_folder_in_store(&ws, dir_c.path(), None, 102).expect("bind third folder");
+        assert_eq!(third.channel_id, ch_new.channel_id);
+        assert_eq!(title_third, "Work Docs");
+        assert_eq!(ws.list_bindings().expect("list bindings").len(), 3);
+    }
 
-        // Switching to a different root is allowed when no checkpoint and no synced files exist.
-        assert!(ensure_sync_root_switch_allowed(&synced_only, root_b, false, db_path).is_ok());
+    #[test]
+    fn status_lines_print_channel_titles_without_numeric_channel_ids() {
+        let binding = SyncBinding {
+            binding_id: BindingId::new(),
+            channel_id: ChannelId::new(-100_987_654_321),
+            local_root: PathBuf::from(r"D:\Photos"),
+            remote_prefix: None,
+            sync_mode: SyncMode::Mirror,
+            delete_policy: DeletePolicy::KeepRemote,
+            paused: false,
+            created_at: 100,
+        };
+        let status = BindingStatus {
+            binding,
+            channel_title: "Family Photos".to_owned(),
+            checkpoint_msg_id: Some(MessageId::new(42)),
+            pending_jobs: 2,
+            blocked_deletes: 0,
+            index_unavailable: false,
+            active_transfers: 0,
+            synced_count: 15,
+            sync_in_flight: false,
+        };
+        let rendered = format_status_lines(&[status]);
+        assert!(rendered.contains("Family Photos"));
+        assert!(
+            !rendered.contains("-100987654321"),
+            "status output must not expose raw numeric channel IDs"
+        );
+        assert!(rendered.contains("pending_jobs: 2"));
+        assert!(rendered.contains("synced_files: 15"));
     }
 
     #[test]
@@ -1468,7 +1875,12 @@ mod tests {
     #[test]
     fn parses_all_subcommands_and_flags() {
         let bare = Cli::try_parse_from(["tgtrunk"]).expect("bare invocation");
+        assert!(!bare.rollback);
         assert_eq!(bare.command, None);
+
+        let rollback = Cli::try_parse_from(["tgtrunk", "--rollback"]).expect("rollback flag");
+        assert!(rollback.rollback);
+        assert_eq!(rollback.command, None);
 
         let tui = Cli::try_parse_from(["tgtrunk", "tui"]).expect("tui");
         assert_eq!(tui.command, Some(Command::Tui));
@@ -1517,6 +1929,18 @@ mod tests {
             init.command,
             Some(Command::Init {
                 folder: PathBuf::from("sync-dir"),
+                channel: None,
+            })
+        );
+
+        let init_channel =
+            Cli::try_parse_from(["tgtrunk", "init", "sync-dir", "--channel", "-100456"])
+                .expect("init with channel");
+        assert_eq!(
+            init_channel.command,
+            Some(Command::Init {
+                folder: PathBuf::from("sync-dir"),
+                channel: Some(-100_456),
             })
         );
 
@@ -1524,8 +1948,17 @@ mod tests {
             Cli::try_parse_from(["tgtrunk", "sync"])
                 .expect("sync")
                 .command,
-            Some(Command::Sync)
+            Some(Command::Sync { binding: None })
         );
+
+        let id = BindingId::new();
+        assert_eq!(
+            Cli::try_parse_from(["tgtrunk", "sync", "--binding", &id.to_string()])
+                .expect("sync with binding")
+                .command,
+            Some(Command::Sync { binding: Some(id) })
+        );
+
         assert_eq!(
             Cli::try_parse_from(["tgtrunk", "watch"])
                 .expect("watch")

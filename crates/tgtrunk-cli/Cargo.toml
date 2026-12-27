@@ -19,8 +19,16 @@ clap.workspace = true
 cliclack.workspace = true
 crossterm.workspace = true
 directories.workspace = true
+hex.workspace = true
 indicatif.workspace = true
+opaline.workspace = true
+open.workspace = true
 ratatui.workspace = true
+ratatui-explorer.workspace = true
+self_update.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+termprofile.workspace = true
 tgtrunk-engine = { path = "../tgtrunk-engine" }
 tgtrunk-fs = { path = "../tgtrunk-fs" }
 tgtrunk-meta = { path = "../tgtrunk-meta" }
@@ -32,6 +40,9 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tui_confirm_dialog.workspace = true
+tui-input.workspace = true
+tui-tree-widget.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+zip.workspace = true

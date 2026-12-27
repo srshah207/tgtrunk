@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-bundle:
+    name: Build Release Bundle (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: tgtrunk.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            exe: tgtrunk
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            exe: tgtrunk
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build tgtrunk-cli release binary
+        run: cargo build --release --locked -p tgtrunk-cli --target ${{ matrix.target }}
+      - name: Stage and zip Windows bundle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $releaseDir = "target/${{ matrix.target }}/release"
+          $stageDir = "dist/stage"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item "$releaseDir/${{ matrix.exe }}" "$stageDir/"
+          $dlls = Get-ChildItem -Path $releaseDir -Filter "*.dll" -File
+          if (-not ($dlls | Where-Object { $_.Name -eq "tdjson.dll" })) {
+            throw "Expected tdjson.dll beside tgtrunk.exe in $releaseDir"
+          }
+          foreach ($dll in $dlls) {
+            Copy-Item $dll.FullName "$stageDir/"
+          }
+          $archive = "dist/tgtrunk-$version-${{ matrix.target }}.zip"
+          Compress-Archive -Path "$stageDir/*" -DestinationPath $archive -Force
+      - name: Stage and zip Unix bundle
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          release_dir="target/${{ matrix.target }}/release"
+          stage_dir="dist/stage"
+          rm -rf dist
+          mkdir -p "$stage_dir"
+          cp "$release_dir/${{ matrix.exe }}" "$stage_dir/"
+          chmod +x "$stage_dir/${{ matrix.exe }}"
+
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            lib_name="libtdjson.dylib"
+            lib_glob="*.dylib"
+          else
+            lib_name="libtdjson.so"
+            lib_glob="*.so*"
+          fi
+
+          # Support both Cargo 1.100 (`tdlib-rs/<hash>`) and classic (`tdlib-rs-<hash>`) layouts.
+          tdlib_lib=$(find "$release_dir/build" \( -path "*/tdlib-rs/*/out/tdlib/lib/$lib_name" -o -path "*/tdlib-rs-*/out/tdlib/lib/$lib_name" \) | head -n 1)
+          if [ -z "$tdlib_lib" ]; then
+            echo "error: could not locate $lib_name under $release_dir/build" >&2
+            exit 1
+          fi
+          tdlib_dir=$(dirname "$tdlib_lib")
+          cp -P "$tdlib_dir"/$lib_glob "$stage_dir/"
+
+          archive="dist/tgtrunk-${version}-${{ matrix.target }}.zip"
+          (cd "$stage_dir" && zip -r -y "../$(basename "$archive")" .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.target }}
+          path: dist/tgtrunk-*.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-bundle
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum tgtrunk-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/tgtrunk-*.zip
+            release-assets/SHA256SUMS.txt
