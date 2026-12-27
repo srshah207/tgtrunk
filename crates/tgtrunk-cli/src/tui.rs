@@ -82,8 +82,8 @@ impl AppState {
     pub fn apply_event(&mut self, event: &SyncEvent) {
         match event {
             SyncEvent::Started => {
+                // Badge switches to [SYNCING]; skip logging bare starts so idle watch polls stay quiet.
                 self.sync_in_flight = true;
-                self.push_event("sync started".to_owned());
             }
             SyncEvent::Progress {
                 rel_path,
@@ -338,7 +338,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .and_then(|s| s.sync_root.as_ref())
         .map_or_else(
             || "not configured".to_owned(),
-            |path| path.display().to_string(),
+            |path| crate::display_path(path),
         );
     let checkpoint = state
         .status
@@ -895,6 +895,42 @@ mod tests {
         state.finish_manual_sync(Ok(SyncSummary::default()));
         assert!(!state.sync_in_flight);
         assert!(state.active_transfers.is_empty());
+    }
+
+    #[test]
+    fn started_sets_in_flight_without_logging_noise() {
+        let mut state = AppState::new();
+        state.apply_event(&SyncEvent::Started);
+        assert!(state.sync_in_flight);
+        assert!(
+            state.events.is_empty(),
+            "idle/background SyncEvent::Started must not spam event log: {:?}",
+            state.events
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn render_dashboard_strips_windows_verbatim_prefix_from_folder() {
+        use ratatui::backend::TestBackend;
+
+        let mut status = sample_status();
+        status.sync_root = Some(std::path::PathBuf::from(r"\\?\D:\Courses\Sync"));
+        let state = AppState::with_status(status);
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| render_dashboard(frame, &state))
+            .expect("render dashboard");
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains(r"D:\Courses\Sync"));
+        assert!(!rendered.contains(r"\\?\D:\Courses\Sync"));
     }
 
     #[test]

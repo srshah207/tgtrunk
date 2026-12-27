@@ -45,7 +45,7 @@ use tgtrunk_model::TgTrunkError;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tgtrunk_model::{ChannelId, ChannelSummary, RemoteUpdate, Transport};
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
-use tgtrunk_model::{MessageId, RemoteMessage, TransferProgress};
+use tgtrunk_model::{MessageId, RemoteMessage, TransferProgress, strip_verbatim_prefix};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tokio::sync::broadcast;
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -544,26 +544,6 @@ fn try_emit_upload(
 fn normalize_progress_path(path: &Path) -> PathBuf {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     strip_verbatim_prefix(abs)
-}
-
-// Windows `fs::canonicalize` adds `\\?\` while TDLib reports plain paths in `Update::File`.
-#[cfg(target_os = "windows")]
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    let Some(raw) = path.to_str() else {
-        return path;
-    };
-    if let Some(unc_tail) = raw.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{unc_tail}"))
-    } else if let Some(plain_tail) = raw.strip_prefix(r"\\?\") {
-        PathBuf::from(plain_tail)
-    } else {
-        path
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    path
 }
 
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]

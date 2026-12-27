@@ -24,6 +24,7 @@ use tgtrunk_meta::LoroMetadataStore;
 use tgtrunk_model::TgTrunkError;
 use tgtrunk_model::{
     AppState as StoredAppState, DeviceId, FileSystem, LocalStore, SyncEvent, SyncSide,
+    strip_verbatim_prefix,
 };
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tgtrunk_model::{ChannelId, Clock, SnapshotCaptionV1, Transport};
@@ -212,6 +213,12 @@ fn init_tracing(is_tui: bool, data_dir: &Path) {
 
 fn local_db_path(data_dir: &Path) -> PathBuf {
     data_dir.join("local.db")
+}
+
+pub(crate) fn display_path(path: &Path) -> String {
+    strip_verbatim_prefix(path.to_path_buf())
+        .display()
+        .to_string()
 }
 
 fn default_app_state() -> StoredAppState {
@@ -995,7 +1002,7 @@ fn run_init_command(data_dir: &Path, folder: &Path, in_wizard: bool) -> Result<b
 
     let mut preview = format!(
         "Folder:   {}\nContents: {file_count} files ({}) · {dir_count} folders\nSymlinks: {} skipped",
-        canonical.display(),
+        display_path(&canonical),
         HumanBytes(total_bytes),
         scan.skipped_symlinks.len()
     );
@@ -1040,9 +1047,9 @@ fn run_init_command(data_dir: &Path, folder: &Path, in_wizard: bool) -> Result<b
         .context("failed to save sync folder to local.db")?;
 
     if in_wizard {
-        cliclack::log::success(format!("Saved folder: {}", canonical.display()))?;
+        cliclack::log::success(format!("Saved folder: {}", display_path(&canonical)))?;
     } else {
-        println!("Saved sync folder: {}", canonical.display());
+        println!("Saved sync folder: {}", display_path(&canonical));
         if state.channel_id.is_none() {
             println!("Next: run `tgtrunk` or `tgtrunk channel`");
         } else {
@@ -1063,7 +1070,7 @@ async fn run_sync_command(data_dir: &Path) -> Result<()> {
         .context("failed to read engine status")?
         .paused
     {
-        println!("Sync is paused; resume before running sync.");
+        println!("Sync is paused; open `tgtrunk tui` and press [p] to resume.");
         return Ok(());
     }
     let rx = engine.subscribe();
@@ -1135,8 +1142,15 @@ async fn run_tui_command(_data_dir: &Path) -> Result<()> {
 }
 
 fn run_status_command(data_dir: &Path) -> Result<()> {
-    let store = SqliteLocalStore::open(&local_db_path(data_dir))
-        .with_context(|| format!("failed to open '{}'", local_db_path(data_dir).display()))?;
+    let db_path = local_db_path(data_dir);
+    if !db_path.exists() {
+        // Avoid creating an empty local.db just by inspecting status before onboarding.
+        print_status_lines(None, 0);
+        println!("Next: run `tgtrunk` to complete setup.");
+        return Ok(());
+    }
+    let store = SqliteLocalStore::open(&db_path)
+        .with_context(|| format!("failed to open '{}'", db_path.display()))?;
     let state = store
         .load_app_state()
         .context("failed to read local app state")?;
@@ -1145,22 +1159,27 @@ fn run_status_command(data_dir: &Path) -> Result<()> {
         .context("failed to list pending jobs")?
         .len();
 
-    let channel_id = state
+    print_status_lines(state.as_ref(), pending_jobs);
+    if state
         .as_ref()
+        .is_none_or(|s| s.channel_id.is_none() || s.sync_root.is_none())
+    {
+        println!("Next: run `tgtrunk` to complete setup.");
+    }
+    Ok(())
+}
+
+fn print_status_lines(state: Option<&StoredAppState>, pending_jobs: usize) {
+    let channel_id = state
         .and_then(|s| s.channel_id)
         .map_or_else(|| "not configured".to_owned(), |id| id.to_string());
     let sync_root = state
-        .as_ref()
         .and_then(|s| s.sync_root.as_ref())
-        .map_or_else(
-            || "not configured".to_owned(),
-            |path| path.display().to_string(),
-        );
+        .map_or_else(|| "not configured".to_owned(), |path| display_path(path));
     let checkpoint = state
-        .as_ref()
         .and_then(|s| s.checkpoint_msg_id)
         .map_or_else(|| "none".to_owned(), |id| format!("#{id}"));
-    let paused = state.as_ref().is_some_and(|s| s.paused);
+    let paused = state.is_some_and(|s| s.paused);
 
     println!("channel_id:        {channel_id}");
     println!("sync_root:         {sync_root}");
@@ -1169,7 +1188,6 @@ fn run_status_command(data_dir: &Path) -> Result<()> {
     println!("blocked_deletes:   0 (live delete-guard count is tracked while running)");
     println!("paused:            {paused}");
     println!("index_unavailable: false (checked against Telegram during sync)");
-    Ok(())
 }
 
 fn print_sync_summary(summary: &SyncSummary) {
@@ -1323,6 +1341,16 @@ mod tests {
     use tgtrunk_model::MessageId;
 
     use super::*;
+
+    #[test]
+    fn status_command_does_not_create_local_db_when_missing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        run_status_command(temp.path()).expect("status on fresh dir must succeed");
+        assert!(
+            !local_db_path(temp.path()).exists(),
+            "status must not create an empty local.db on first run"
+        );
+    }
 
     #[test]
     fn next_setup_step_guides_missing_requirements_in_order() {

@@ -1715,3 +1715,156 @@ async fn emits_progress_events_for_upload_and_download() {
         "download Progress must arrive before Downloaded event"
     );
 }
+
+#[tokio::test]
+async fn idle_sync_skips_redownloading_unchanged_snapshot_and_refetches_on_edit() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-snap-cache")
+        .await
+        .expect("create channel");
+
+    let dev_a_config = EngineConfig {
+        bulk_flush_count: 1,
+        ..EngineConfig::default()
+    };
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        dev_a_config,
+    );
+    let dev_b = DeviceFixture::new(
+        2,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+
+    dev_a.write_file("doc1.txt", b"first");
+    dev_a.engine.sync_once().await.expect("device A first sync");
+    let snap_v1_id = transport
+        .messages_in_channel(channel.id)
+        .into_iter()
+        .find(|m| m.is_pinned)
+        .and_then(|m| m.remote_file_id)
+        .expect("pinned snapshot v1 file id");
+
+    let first_b = dev_b.engine.sync_once().await.expect("device B first sync");
+    assert_eq!(first_b.downloaded, 1);
+    assert_eq!(
+        transport
+            .download_calls()
+            .iter()
+            .filter(|id| id.as_str() == snap_v1_id)
+            .count(),
+        1
+    );
+
+    // Second idle poll must skip re-downloading the identical pinned snapshot.
+    let idle_b = dev_b.engine.sync_once().await.expect("device B idle sync");
+    assert_eq!(idle_b.downloaded, 0);
+    assert_eq!(
+        transport
+            .download_calls()
+            .iter()
+            .filter(|id| id.as_str() == snap_v1_id)
+            .count(),
+        1,
+        "unchanged pinned snapshot must not be re-downloaded on idle polls"
+    );
+
+    // After peer compacts a new snapshot, Device B must detect the change and re-download it.
+    clock.advance(5);
+    dev_a.write_file("doc2.txt", b"second");
+    dev_a
+        .engine
+        .sync_once()
+        .await
+        .expect("device A second sync");
+    let snap_v2_id = transport
+        .messages_in_channel(channel.id)
+        .into_iter()
+        .find(|m| m.is_pinned)
+        .and_then(|m| m.remote_file_id)
+        .expect("pinned snapshot v2 file id");
+    assert_ne!(snap_v1_id, snap_v2_id);
+
+    let third_b = dev_b
+        .engine
+        .sync_once()
+        .await
+        .expect("device B refresh sync");
+    assert_eq!(third_b.downloaded, 1);
+    assert_eq!(dev_b.read_file("doc2.txt"), b"second");
+    assert_eq!(
+        transport
+            .download_calls()
+            .iter()
+            .filter(|id| id.as_str() == snap_v2_id)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn confirm_blocked_deletes_preserves_pending_list_on_transport_error() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-confirm-preserve")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock,
+        channel.id,
+        EngineConfig::default(),
+    );
+    for idx in 0..4 {
+        dev_a.write_file(&format!("f{idx}.txt"), format!("payload-{idx}").as_bytes());
+    }
+    dev_a.engine.sync_once().await.expect("initial upload");
+
+    for idx in 0..3 {
+        fs::remove_file(dev_a.path(&format!("f{idx}.txt"))).expect("remove local file");
+    }
+    let guarded = dev_a.engine.sync_once().await.expect("guarded sync");
+    assert_eq!(guarded.blocked_deletes, 3);
+    assert_eq!(dev_a.engine.status().expect("status").blocked_deletes, 3);
+
+    transport.fail_next_get_pinned(1);
+    assert!(
+        dev_a.engine.confirm_blocked_deletes().await.is_err(),
+        "transport error must propagate from confirm_blocked_deletes"
+    );
+    assert_eq!(
+        dev_a
+            .engine
+            .status()
+            .expect("status after error")
+            .blocked_deletes,
+        3,
+        "transient transport error must not discard pending blocked deletes"
+    );
+
+    let confirmed = dev_a
+        .engine
+        .confirm_blocked_deletes()
+        .await
+        .expect("retry confirm_blocked_deletes");
+    assert_eq!(confirmed.deleted_remote, 3);
+    assert_eq!(
+        dev_a
+            .engine
+            .status()
+            .expect("status after confirm")
+            .blocked_deletes,
+        0
+    );
+}

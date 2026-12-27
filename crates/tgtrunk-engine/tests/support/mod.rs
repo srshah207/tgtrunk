@@ -54,7 +54,9 @@ struct FakeState {
     edit_media_count: usize,
     deleted_msg_ids: Vec<(ChannelId, MessageId)>,
     fail_next_upload_bytes_count: usize,
+    fail_next_get_pinned_count: usize,
     fail_next_downloads_by_file_id: HashMap<String, usize>,
+    download_calls: Vec<String>,
     get_pinned_calls: usize,
     list_messages_calls: usize,
     is_premium: bool,
@@ -86,7 +88,9 @@ impl FakeTransport {
                 edit_media_count: 0,
                 deleted_msg_ids: Vec::new(),
                 fail_next_upload_bytes_count: 0,
+                fail_next_get_pinned_count: 0,
                 fail_next_downloads_by_file_id: HashMap::new(),
+                download_calls: Vec::new(),
                 get_pinned_calls: 0,
                 list_messages_calls: 0,
                 is_premium: false,
@@ -132,6 +136,14 @@ impl FakeTransport {
         self.lock_state()
             .fail_next_downloads_by_file_id
             .insert(remote_file_id.to_owned(), count);
+    }
+
+    pub fn fail_next_get_pinned(&self, count: usize) {
+        self.lock_state().fail_next_get_pinned_count = count;
+    }
+
+    pub fn download_calls(&self) -> Vec<String> {
+        self.lock_state().download_calls.clone()
     }
 
     pub fn deleted_msg_ids(&self) -> Vec<(ChannelId, MessageId)> {
@@ -245,6 +257,12 @@ impl Transport for FakeTransport {
     ) -> Result<Option<RemoteMessage>, TgTrunkError> {
         let mut state = self.lock_state();
         state.get_pinned_calls += 1;
+        if state.fail_next_get_pinned_count > 0 {
+            state.fail_next_get_pinned_count -= 1;
+            return Err(TgTrunkError::Transport(
+                "injected get_pinned_message failure".to_owned(),
+            ));
+        }
         let Some(&msg_id) = state.pinned.get(&channel_id) else {
             return Ok(None);
         };
@@ -372,6 +390,7 @@ impl Transport for FakeTransport {
     ) -> Result<PathBuf, TgTrunkError> {
         let (bytes, staged_path) = {
             let mut state = self.lock_state();
+            state.download_calls.push(remote_file_id.to_owned());
             if let Some(remaining) = state.fail_next_downloads_by_file_id.get_mut(remote_file_id)
                 && *remaining > 0
             {

@@ -91,10 +91,25 @@ pub struct EngineStatus {
     pub index_unavailable: bool,
 }
 
+struct CachedSnapshot {
+    msg_id: MessageId,
+    remote_file_id: String,
+    edit_date: i64,
+}
+
+impl CachedSnapshot {
+    fn matches(&self, msg: &RemoteMessage, remote_file_id: &str) -> bool {
+        self.msg_id == msg.msg_id
+            && self.edit_date == msg.edit_date
+            && self.remote_file_id == remote_file_id
+    }
+}
+
 struct RuntimeState {
     blocked_deletes: Vec<SyncAction>,
     index_unavailable: bool,
     meta_unsent: bool,
+    cached_snapshot: Option<CachedSnapshot>,
     last_full_hash_audit: Instant,
     dirty_uploads_since_checkpoint: usize,
     checkpoint_dirty: bool,
@@ -111,6 +126,7 @@ impl RuntimeState {
             blocked_deletes: Vec::new(),
             index_unavailable: false,
             meta_unsent: false,
+            cached_snapshot: None,
             last_full_hash_audit: Instant::now(),
             dirty_uploads_since_checkpoint: 0,
             checkpoint_dirty: false,
@@ -154,6 +170,22 @@ struct EmitFinishedOnDrop<'a>(&'a broadcast::Sender<SyncEvent>);
 impl Drop for EmitFinishedOnDrop<'_> {
     fn drop(&mut self) {
         let _ = self.0.send(SyncEvent::Finished);
+    }
+}
+
+// Restores taken confirmations on any early return or transient error before deletes execute.
+struct RestoreBlockedOnDrop<'a> {
+    runtime: &'a StdMutex<RuntimeState>,
+    blocked: Option<Vec<SyncAction>>,
+}
+
+impl Drop for RestoreBlockedOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(blocked) = self.blocked.take()
+            && let Ok(mut runtime) = self.runtime.lock()
+        {
+            runtime.blocked_deletes = blocked;
+        }
     }
 }
 
@@ -556,11 +588,13 @@ where
             .iter()
             .filter_map(ConfirmedDelete::from_action)
             .collect();
+        let mut restore_guard = RestoreBlockedOnDrop {
+            runtime: &self.runtime,
+            blocked: Some(blocked),
+        };
 
         let mut summary = SyncSummary::default();
         let Some(mut prepared) = self.prepare_remote_state(&mut active, &mut summary).await? else {
-            // Preserve the pending confirmation list until the remote index recovers.
-            self.lock_runtime()?.blocked_deletes = blocked;
             return Ok(summary);
         };
 
@@ -592,6 +626,8 @@ where
             .collect();
 
         let mut commits = CommitState::load(self.local_store.as_ref())?;
+        // Disarm only once deletes begin so earlier failures never silently lose confirmations.
+        restore_guard.blocked = None;
         self.execute_deletes(matched_deletes, &mut commits, &mut summary)?;
         self.flush_if_needed(&mut active, &mut prepared, &commits, &mut summary)
             .await?;
@@ -692,7 +728,11 @@ where
                 (pinned_msg_id, last_snapshot_edit_date, replayed_high_water)
             }
             ReplayOutcome::IndexUnavailable { reason } => {
-                self.set_index_unavailable(true)?;
+                {
+                    let mut runtime = self.lock_runtime()?;
+                    runtime.index_unavailable = true;
+                    runtime.cached_snapshot = None;
+                }
                 summary.warnings.push(reason.clone());
                 self.emit(SyncEvent::IndexUnavailable { reason });
                 return Ok(None);
@@ -832,6 +872,7 @@ where
         let pinned = self.transport.get_pinned_message(channel_id).await?;
         let (pinned_msg_id, last_snapshot_edit_date, replay_after_msg_id) = match pinned {
             None => {
+                self.lock_runtime()?.cached_snapshot = None;
                 if state.checkpoint_msg_id.is_some() {
                     return Ok(ReplayOutcome::IndexUnavailable {
                         reason: "pinned snapshot.loro is missing from channel; deletes paused"
@@ -861,21 +902,34 @@ where
                             .to_owned(),
                     });
                 };
-                let bytes = match self.read_and_remove_staged(remote_file_id).await {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
+                // Skip re-downloading unchanged snapshots; write_snapshot_checkpoint leaves cache stale for 1x read-back.
+                let cache_hit = self
+                    .lock_runtime()?
+                    .cached_snapshot
+                    .as_ref()
+                    .is_some_and(|cached| cached.matches(&msg, remote_file_id));
+                if !cache_hit {
+                    let bytes = match self.read_and_remove_staged(remote_file_id).await {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            return Ok(ReplayOutcome::IndexUnavailable {
+                                reason: format!(
+                                    "failed to download pinned snapshot.loro ({err}); deletes paused"
+                                ),
+                            });
+                        }
+                    };
+                    if let Err(err) = self.meta.import_bytes(&bytes) {
                         return Ok(ReplayOutcome::IndexUnavailable {
                             reason: format!(
-                                "failed to download pinned snapshot.loro ({err}); deletes paused"
+                                "failed to decode pinned snapshot.loro ({err}); deletes paused"
                             ),
                         });
                     }
-                };
-                if let Err(err) = self.meta.import_bytes(&bytes) {
-                    return Ok(ReplayOutcome::IndexUnavailable {
-                        reason: format!(
-                            "failed to decode pinned snapshot.loro ({err}); deletes paused"
-                        ),
+                    self.lock_runtime()?.cached_snapshot = Some(CachedSnapshot {
+                        msg_id: msg.msg_id,
+                        remote_file_id: remote_file_id.to_owned(),
+                        edit_date: msg.edit_date,
                     });
                 }
                 (
@@ -2021,7 +2075,8 @@ fn spawn_progress_forwarder(
     events: broadcast::Sender<SyncEvent>,
     rel_path: RelPath,
 ) -> (mpsc::Sender<TransferProgress>, tokio::task::JoinHandle<()>) {
-    let (tx, mut rx) = mpsc::channel::<TransferProgress>(4);
+    // 16 slots absorb bursty TDLib ticks so final 100% progress is not dropped on try_send.
+    let (tx, mut rx) = mpsc::channel::<TransferProgress>(16);
     let handle = tokio::spawn(async move {
         while let Some(progress) = rx.recv().await {
             let _ = events.send(SyncEvent::Progress {

@@ -10,6 +10,39 @@ use uuid::Uuid;
 
 use crate::error::TgTrunkError;
 
+/// Strips Windows verbatim (`\\?\`, `\\?\UNC\`) prefixes for path matching and UI display.
+#[cfg(target_os = "windows")]
+pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    if let Some(unc_tail) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc_tail}"))
+    } else if let Some(plain_tail) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(plain_tail)
+    } else {
+        path
+    }
+}
+
+/// Strips Windows verbatim prefixes (no-op on macOS).
+#[cfg(target_os = "macos")]
+pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// Strips Windows verbatim prefixes (no-op on Linux).
+#[cfg(target_os = "linux")]
+pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// Strips Windows verbatim prefixes (no-op on other targets).
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
 /// Stable identifier of a folder or file node inside `LoroTree`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -668,6 +701,32 @@ mod tests {
             }
             .channel_id(),
             channel_id
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn strip_verbatim_prefix_removes_windows_prefixes() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\D:\Courses\file.zip")),
+            PathBuf::from(r"D:\Courses\file.zip")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\doc.pdf")),
+            PathBuf::from(r"\\server\share\doc.pdf")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"D:\plain\path")),
+            PathBuf::from(r"D:\plain\path")
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn strip_verbatim_prefix_preserves_non_windows_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from("/tmp/sync/file.txt")),
+            PathBuf::from("/tmp/sync/file.txt")
         );
     }
 }
