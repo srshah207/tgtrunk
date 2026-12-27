@@ -9,6 +9,7 @@ members = [
   "crates/tgtrunk-sync",
   "crates/tgtrunk-transport-tdlib",
   "crates/tgtrunk-engine",
+  "crates/tgtrunk-cli",
 ]
 
 [workspace.package]
@@ -32,14 +33,21 @@ unimplemented = "warn"
 opt-level = 2
 
 [workspace.dependencies]
+anyhow = "1.0"
 async-trait = "0.1"
 base64 = "0.23"
+clap = { version = "4.6", features = ["derive"] }
+cliclack = "0.5"
+crossterm = "0.29"
+directories = "6.0"
 getrandom = "0.4"
 hex = "0.4"
+indicatif = "0.18"
 jiff = { version = "1.1", default-features = false, features = ["std"] }
 keyring = "4.2"
 loro = "1.21"
 notify-debouncer-full = "0.8"
+ratatui = "0.30"
 relative-path = { version = "1.9", features = ["serde"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 rusqlite_migration = "2.9"
@@ -51,5 +59,6 @@ thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["sync"] }
 tokio-util = { version = "0.7", default-features = false }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "3.1"
