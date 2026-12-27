@@ -63,7 +63,9 @@ pub enum SyncAction {
         sha256: Sha256Hex,
     },
     UploadZeroByteMeta {
+        node_id: Option<NodeId>,
         rel_path: RelPath,
+        old_msg_id: Option<MessageId>,
         mtime: i64,
     },
     UploadEdit {
@@ -103,7 +105,7 @@ pub enum SyncAction {
         node_id: NodeId,
         rel_path: RelPath,
         conflict_path: RelPath,
-        remote_msg_id: MessageId,
+        remote_msg_id: Option<MessageId>,
         remote_file_id: Option<String>,
         remote_sha256: Sha256Hex,
     },
@@ -144,22 +146,25 @@ pub fn plan_sync(
     };
     let mut plan = SyncPlan::default();
 
-    plan_dirs(local, remote, &mut plan);
+    let suppressed_prefixes = plan_dirs(local, remote, &mut plan);
 
     let local_files: BTreeMap<&RelPath, &LocalFileInput> = local
         .files
         .iter()
         .map(|entry| (&entry.rel_path, entry))
         .collect();
-    let remote_files: BTreeMap<&RelPath, &FileEntry> = remote
-        .files
-        .iter()
-        .map(|entry| (&entry.rel_path, entry))
-        .collect();
-    let synced_files: BTreeMap<&RelPath, &FileEntry> = synced
-        .iter()
-        .map(|entry| (&entry.rel_path, entry))
-        .collect();
+    let remote_files = index_by_rel_path(
+        &remote.files,
+        "remote file",
+        |entry| &entry.rel_path,
+        &mut plan.warnings,
+    );
+    let synced_files = index_by_rel_path(
+        synced,
+        "synced file",
+        |entry| &entry.rel_path,
+        &mut plan.warnings,
+    );
 
     let all_paths: BTreeSet<&RelPath> = local_files
         .keys()
@@ -169,6 +174,7 @@ pub fn plan_sync(
         .collect();
 
     for rel_path in all_paths {
+        let under_suppressed = is_under_suppressed_prefix(rel_path, &suppressed_prefixes);
         match (
             local_files.get(rel_path).copied(),
             remote_files.get(rel_path).copied(),
@@ -178,17 +184,17 @@ pub fn plan_sync(
                 plan_local_write(rel_path, loc, None, size_limit, &mut plan);
             }
             (None, Some(rem), None) => {
-                if !is_suppressed(rem.node_id, local) {
+                if !is_suppressed(rem.node_id, local) && !under_suppressed {
                     plan_remote_fetch(rel_path, rem, &mut plan);
                 }
             }
             (Some(loc), Some(rem), None) => {
-                if !local.os_skipped_nodes.contains(&rem.node_id) {
+                if !local.os_skipped_nodes.contains(&rem.node_id) && !under_suppressed {
                     plan_conflict(rel_path, loc, rem, opts, size_limit, &mut plan);
                 }
             }
             (Some(loc), Some(rem), Some(syn)) => {
-                if local.os_skipped_nodes.contains(&rem.node_id) {
+                if local.os_skipped_nodes.contains(&rem.node_id) || under_suppressed {
                     continue;
                 }
                 let local_changed = is_local_changed(loc, syn);
@@ -221,7 +227,10 @@ pub fn plan_sync(
                 }
             }
             (None, Some(rem), Some(syn)) => {
-                if is_suppressed(rem.node_id, local) || is_suppressed(syn.node_id, local) {
+                if is_suppressed(rem.node_id, local)
+                    || is_suppressed(syn.node_id, local)
+                    || under_suppressed
+                {
                     continue;
                 }
                 if opts.mode == SyncMode::OnDemand {
@@ -242,8 +251,28 @@ pub fn plan_sync(
         }
     }
 
-    apply_mass_delete_guard(&mut plan, synced.len());
+    apply_mass_delete_guard(&mut plan, synced_files.len());
     plan
+}
+
+fn index_by_rel_path<'a, T>(
+    entries: &'a [T],
+    kind: &str,
+    rel_path_of: impl Fn(&'a T) -> &'a RelPath,
+    warnings: &mut Vec<String>,
+) -> BTreeMap<&'a RelPath, &'a T> {
+    let mut map = BTreeMap::new();
+    for entry in entries {
+        let path = rel_path_of(entry);
+        if map.contains_key(path) {
+            warnings.push(format!(
+                "duplicate {kind} entry for {path}; keeping first entry"
+            ));
+            continue;
+        }
+        map.insert(path, entry);
+    }
+    map
 }
 
 fn split_file_name(file_name: &str) -> (&str, Option<&str>) {
@@ -254,27 +283,55 @@ fn split_file_name(file_name: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn plan_dirs(local: &LocalState, remote: &TreeSnapshot, plan: &mut SyncPlan) {
+fn plan_dirs<'a>(
+    local: &LocalState,
+    remote: &'a TreeSnapshot,
+    plan: &mut SyncPlan,
+) -> Vec<&'a RelPath> {
     let local_dirs: BTreeSet<&RelPath> = local.dirs.iter().collect();
     // Retain suppressed remote dir paths so matching local paths do not trigger CreateRemoteDir.
-    let remote_dirs: BTreeMap<&RelPath, NodeId> = remote
+    let remote_dirs = index_by_rel_path(
+        &remote.dirs,
+        "remote dir",
+        |dir| &dir.rel_path,
+        &mut plan.warnings,
+    );
+    let suppressed_prefixes: Vec<&RelPath> = remote
         .dirs
         .iter()
-        .map(|dir| (&dir.rel_path, dir.node_id))
+        .filter(|dir| is_suppressed(dir.node_id, local))
+        .map(|dir| &dir.rel_path)
         .collect();
 
-    for (dir, node_id) in &remote_dirs {
-        if !local_dirs.contains(dir) && !is_suppressed(*node_id, local) {
+    for (dir, entry) in &remote_dirs {
+        if !local_dirs.contains(dir)
+            && !is_suppressed(entry.node_id, local)
+            && !is_under_suppressed_prefix(dir, &suppressed_prefixes)
+        {
             plan.actions
                 .push(SyncAction::CreateLocalDir((*dir).clone()));
         }
     }
     for dir in &local_dirs {
-        if !remote_dirs.contains_key(dir) {
+        if !remote_dirs.contains_key(dir) && !is_under_suppressed_prefix(dir, &suppressed_prefixes)
+        {
             plan.actions
                 .push(SyncAction::CreateRemoteDir((*dir).clone()));
         }
     }
+    suppressed_prefixes
+}
+
+fn is_under_suppressed_prefix(path: &RelPath, prefixes: &[&RelPath]) -> bool {
+    let path_str = path.as_str();
+    prefixes.iter().any(|prefix| {
+        let prefix_str = prefix.as_str();
+        // Match full segment boundaries so "CON" never suppresses sibling "CONTROL".
+        path_str == prefix_str
+            || path_str
+                .strip_prefix(prefix_str)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 fn is_suppressed(node_id: NodeId, local: &LocalState) -> bool {
@@ -297,6 +354,17 @@ fn is_remote_changed(rem: &FileEntry, syn: &FileEntry) -> bool {
     rem.sha256 != syn.sha256 || rem.size != syn.size
 }
 
+fn push_skip_too_large(rel_path: &RelPath, size: u64, limit: u64, plan: &mut SyncPlan) {
+    plan.actions.push(SyncAction::SkipTooLarge {
+        rel_path: rel_path.clone(),
+        size,
+        limit,
+    });
+    plan.warnings.push(format!(
+        "skipped {rel_path}: {size} bytes exceeds {limit}-byte Telegram limit"
+    ));
+}
+
 fn plan_local_write(
     rel_path: &RelPath,
     loc: &LocalFileInput,
@@ -305,22 +373,20 @@ fn plan_local_write(
     plan: &mut SyncPlan,
 ) {
     if loc.size == 0 {
+        let (node_id, old_msg_id) = match existing_node {
+            Some((node_id, old_msg_id)) => (Some(node_id), old_msg_id),
+            None => (None, None),
+        };
         plan.actions.push(SyncAction::UploadZeroByteMeta {
+            node_id,
             rel_path: rel_path.clone(),
+            old_msg_id,
             mtime: loc.mtime,
         });
         return;
     }
     if loc.size > size_limit {
-        plan.actions.push(SyncAction::SkipTooLarge {
-            rel_path: rel_path.clone(),
-            size: loc.size,
-            limit: size_limit,
-        });
-        plan.warnings.push(format!(
-            "skipped {rel_path}: {} bytes exceeds {size_limit}-byte Telegram limit",
-            loc.size
-        ));
+        push_skip_too_large(rel_path, loc.size, size_limit, plan);
         return;
     }
     let Some(sha256) = &loc.sha256 else {
@@ -392,23 +458,16 @@ fn plan_conflict(
         return;
     }
     if loc.size > size_limit {
-        plan.actions.push(SyncAction::SkipTooLarge {
-            rel_path: rel_path.clone(),
-            size: loc.size,
-            limit: size_limit,
-        });
+        push_skip_too_large(rel_path, loc.size, size_limit, plan);
+        return;
+    }
+    if rem.size > 0 && rem.msg_id.is_none() {
         plan.warnings.push(format!(
-            "skipped {rel_path}: {} bytes exceeds {size_limit}-byte Telegram limit",
-            loc.size
+            "conflict on {rel_path}: remote entry has {} bytes but no message id; left both sides untouched",
+            rem.size
         ));
         return;
     }
-    let Some(remote_msg_id) = rem.msg_id else {
-        plan.warnings.push(format!(
-            "conflict on {rel_path}: remote entry has no message id; left both sides untouched"
-        ));
-        return;
-    };
     let conflict = conflict_path(rel_path, &opts.device_id, opts.now_unix);
     plan.warnings.push(format!(
         "conflict on {rel_path}: keeping remote as {rel_path} and local as {conflict}"
@@ -417,7 +476,7 @@ fn plan_conflict(
         node_id: rem.node_id,
         rel_path: rel_path.clone(),
         conflict_path: conflict,
-        remote_msg_id,
+        remote_msg_id: rem.msg_id,
         remote_file_id: rem.remote_file_id.clone(),
         remote_sha256: rem.sha256.clone(),
     });
@@ -596,7 +655,9 @@ mod tests {
             plan.actions,
             vec![
                 SyncAction::UploadZeroByteMeta {
+                    node_id: None,
                     rel_path: rel(".gitkeep"),
+                    old_msg_id: None,
                     mtime: 123,
                 },
                 SyncAction::WriteZeroByteLocal {
@@ -758,7 +819,7 @@ mod tests {
                 node_id: node,
                 rel_path: rel("docs/spec.md"),
                 conflict_path: rel("docs/spec (conflict 12345678 2026-12-26_1225).md"),
-                remote_msg_id: MessageId::new(51),
+                remote_msg_id: Some(MessageId::new(51)),
                 remote_file_id: Some("rf_51".to_owned()),
                 remote_sha256: test_sha('2'),
             }]
@@ -1262,6 +1323,276 @@ mod tests {
             &default_opts(),
         );
         assert!(plan.actions.is_empty());
+        assert_eq!(plan.warnings.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_rel_paths_warn_and_use_deduped_mass_delete_denominator() {
+        let dir_first = test_node(601);
+        let dir_dup = test_node(602);
+        let file_first = test_node(603);
+        let file_dup = test_node(604);
+        let keep_node = test_node(605);
+        let remote_new_first = test_node(606);
+        let remote_new_dup = test_node(607);
+
+        let syn_del_one = file_entry(
+            file_first,
+            "dup.txt",
+            10,
+            100,
+            test_sha('1'),
+            Some(MessageId::new(1)),
+        );
+        let syn_del_one_dup = file_entry(
+            file_dup,
+            "dup.txt",
+            10,
+            100,
+            test_sha('2'),
+            Some(MessageId::new(2)),
+        );
+        let syn_del_two = file_entry(
+            test_node(608),
+            "gone2.txt",
+            10,
+            100,
+            test_sha('3'),
+            Some(MessageId::new(3)),
+        );
+        let syn_keep = file_entry(
+            keep_node,
+            "keep.txt",
+            10,
+            100,
+            test_sha('4'),
+            Some(MessageId::new(4)),
+        );
+
+        let remote_dir_first = DirEntry {
+            node_id: dir_first,
+            rel_path: rel("dup_dir"),
+            name: "dup_dir".to_owned(),
+        };
+        let remote_dir_dup = DirEntry {
+            node_id: dir_dup,
+            rel_path: rel("dup_dir"),
+            name: "dup_dir".to_owned(),
+        };
+        let new_file_first = file_entry(
+            remote_new_first,
+            "new.txt",
+            10,
+            200,
+            test_sha('5'),
+            Some(MessageId::new(5)),
+        );
+        let new_file_dup = file_entry(
+            remote_new_dup,
+            "new.txt",
+            20,
+            200,
+            test_sha('6'),
+            Some(MessageId::new(6)),
+        );
+
+        let local = LocalState {
+            files: vec![local_file("keep.txt", 10, 100, None)],
+            ..LocalState::default()
+        };
+        let remote = TreeSnapshot {
+            dirs: vec![remote_dir_first, remote_dir_dup],
+            files: vec![
+                syn_del_one.clone(),
+                syn_del_two.clone(),
+                syn_keep.clone(),
+                new_file_first,
+                new_file_dup,
+            ],
+        };
+        // 4 raw synced rows, 3 unique paths: 2 deletes / 3 unique (> 50%) MUST trigger guard.
+        let synced = vec![syn_del_one, syn_del_one_dup, syn_del_two, syn_keep];
+        let plan = plan_sync(&local, &remote, &synced, &default_opts());
+
+        assert_eq!(plan.blocked_deletes.len(), 2);
+        assert!(plan.blocked_deletes.contains(&SyncAction::DeleteRemote {
+            node_id: file_first,
+            rel_path: rel("dup.txt"),
+            msg_id: Some(MessageId::new(1)),
+        }));
+        assert_eq!(
+            plan.actions,
+            vec![
+                SyncAction::CreateLocalDir(rel("dup_dir")),
+                SyncAction::Download {
+                    node_id: remote_new_first,
+                    rel_path: rel("new.txt"),
+                    msg_id: MessageId::new(5),
+                    remote_file_id: Some("rf_5".to_owned()),
+                    sha256: test_sha('5'),
+                },
+            ]
+        );
+        // 3 duplicate warnings (dir, remote file, synced file) + 1 mass-delete guard warning.
+        assert_eq!(plan.warnings.len(), 4);
+    }
+
+    #[test]
+    fn descendants_of_suppressed_dir_are_suppressed_without_prefix_collision() {
+        let skipped_root = test_node(620);
+        let synced_child = file_entry(
+            test_node(624),
+            "CON/old.txt",
+            10,
+            100,
+            test_sha('1'),
+            Some(MessageId::new(10)),
+        );
+        let control_file = file_entry(
+            test_node(626),
+            "CONTROL/ok.txt",
+            15,
+            100,
+            test_sha('2'),
+            Some(MessageId::new(11)),
+        );
+
+        let mut local = LocalState {
+            dirs: vec![rel("CON/local_sub")],
+            ..LocalState::default()
+        };
+        local.os_skipped_nodes.insert(skipped_root);
+
+        let remote = TreeSnapshot {
+            dirs: vec![
+                DirEntry {
+                    node_id: skipped_root,
+                    rel_path: rel("CON"),
+                    name: "CON".to_owned(),
+                },
+                DirEntry {
+                    node_id: test_node(621),
+                    rel_path: rel("CON/nested"),
+                    name: "nested".to_owned(),
+                },
+                DirEntry {
+                    node_id: test_node(625),
+                    rel_path: rel("CONTROL"),
+                    name: "CONTROL".to_owned(),
+                },
+            ],
+            files: vec![
+                file_entry(
+                    test_node(622),
+                    "CON/a.txt",
+                    10,
+                    100,
+                    test_sha('a'),
+                    Some(MessageId::new(12)),
+                ),
+                file_entry(test_node(623), "CON/empty", 0, 100, test_sha('e'), None),
+                synced_child.clone(),
+                control_file,
+            ],
+        };
+
+        let plan = plan_sync(
+            &local,
+            &remote,
+            std::slice::from_ref(&synced_child),
+            &default_opts(),
+        );
+        assert_eq!(
+            plan.actions,
+            vec![
+                SyncAction::CreateLocalDir(rel("CONTROL")),
+                SyncAction::Download {
+                    node_id: test_node(626),
+                    rel_path: rel("CONTROL/ok.txt"),
+                    msg_id: MessageId::new(11),
+                    remote_file_id: Some("rf_11".to_owned()),
+                    sha256: test_sha('2'),
+                },
+            ]
+        );
+        assert!(plan.blocked_deletes.is_empty());
+    }
+
+    #[test]
+    fn truncate_to_zero_carries_node_id_and_old_msg_id() {
+        let node = test_node(630);
+        let synced = file_entry(
+            node,
+            "notes.txt",
+            100,
+            100,
+            test_sha('1'),
+            Some(MessageId::new(77)),
+        );
+        let local = LocalState {
+            files: vec![local_file("notes.txt", 0, 250, Some(test_sha('e')))],
+            ..LocalState::default()
+        };
+        let remote = TreeSnapshot {
+            dirs: vec![],
+            files: vec![synced.clone()],
+        };
+
+        let plan = plan_sync(
+            &local,
+            &remote,
+            std::slice::from_ref(&synced),
+            &default_opts(),
+        );
+        assert_eq!(
+            plan.actions,
+            vec![SyncAction::UploadZeroByteMeta {
+                node_id: Some(node),
+                rel_path: rel("notes.txt"),
+                old_msg_id: Some(MessageId::new(77)),
+                mtime: 250,
+            }]
+        );
+    }
+
+    #[test]
+    fn conflict_with_zero_byte_remote_emits_keep_both_without_msg_id() {
+        let node = test_node(640);
+        let synced = file_entry(
+            node,
+            "draft.txt",
+            10,
+            100,
+            test_sha('1'),
+            Some(MessageId::new(88)),
+        );
+        let remote_zero = file_entry(node, "draft.txt", 0, 200, test_sha('e'), None);
+        let local = LocalState {
+            files: vec![local_file("draft.txt", 18, 210, Some(test_sha('2')))],
+            ..LocalState::default()
+        };
+        let remote = TreeSnapshot {
+            dirs: vec![],
+            files: vec![remote_zero],
+        };
+
+        let plan = plan_sync(
+            &local,
+            &remote,
+            std::slice::from_ref(&synced),
+            &default_opts(),
+        );
+        assert_eq!(
+            plan.actions,
+            vec![SyncAction::ConflictKeepBoth {
+                node_id: node,
+                rel_path: rel("draft.txt"),
+                conflict_path: rel("draft (conflict 12345678 2026-12-26_1225).txt"),
+                remote_msg_id: None,
+                remote_file_id: None,
+                remote_sha256: test_sha('e'),
+            }]
+        );
         assert_eq!(plan.warnings.len(), 1);
     }
 }
