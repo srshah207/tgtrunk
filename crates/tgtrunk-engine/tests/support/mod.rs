@@ -50,6 +50,8 @@ struct FakeState {
     pinned: HashMap<ChannelId, MessageId>,
     staging_dir: TempDir,
     upload_document_calls: Vec<(ChannelId, String)>,
+    upload_bytes_count: usize,
+    edit_media_count: usize,
     deleted_msg_ids: Vec<(ChannelId, MessageId)>,
     fail_next_upload_bytes_count: usize,
     get_pinned_calls: usize,
@@ -79,6 +81,8 @@ impl FakeTransport {
                 pinned: HashMap::new(),
                 staging_dir,
                 upload_document_calls: Vec::new(),
+                upload_bytes_count: 0,
+                edit_media_count: 0,
                 deleted_msg_ids: Vec::new(),
                 fail_next_upload_bytes_count: 0,
                 get_pinned_calls: 0,
@@ -108,6 +112,14 @@ impl FakeTransport {
 
     pub fn upload_document_calls(&self) -> Vec<(ChannelId, String)> {
         self.lock_state().upload_document_calls.clone()
+    }
+
+    pub fn upload_bytes_count(&self) -> usize {
+        self.lock_state().upload_bytes_count
+    }
+
+    pub fn edit_media_count(&self) -> usize {
+        self.lock_state().edit_media_count
     }
 
     pub fn fail_next_upload_bytes(&self, count: usize) {
@@ -285,6 +297,7 @@ impl Transport for FakeTransport {
                 "injected upload_bytes failure".to_owned(),
             ));
         }
+        state.upload_bytes_count += 1;
         let msg = alloc_message(
             &mut state,
             channel_id,
@@ -312,6 +325,7 @@ impl Transport for FakeTransport {
         let edit_date = self.clock.now_unix();
         let file_id = format!("fake-file-{}", state.next_file_id);
         state.next_file_id += 1;
+        state.edit_media_count += 1;
         state.files.insert(file_id.clone(), bytes.to_vec());
 
         let stored = state

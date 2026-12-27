@@ -814,6 +814,97 @@ async fn failed_delta_upload_retains_superseded_delete_and_retries_both() {
 }
 
 #[tokio::test]
+async fn cold_restart_pure_pull_does_not_reupload_peer_delta() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-cold-restart")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+    let dev_b_dir = TempDir::new().expect("create device B sync root");
+    let dev_b_store_path = TempDir::new().expect("create device B db dir");
+    let db_path = dev_b_store_path.path().join("local.db");
+    let dev_b_device_id = DeviceId::new();
+
+    // Seed initial state across A and B (persisting B's app_state.last_loro_vv to disk).
+    dev_a.write_file("first.txt", b"initial");
+    dev_a.engine.sync_once().await.expect("A initial sync");
+
+    {
+        let meta = LoroMetadataStore::new(2).expect("meta B1");
+        let store = SqliteLocalStore::open(&db_path).expect("open B1 local.db");
+        store
+            .save_app_state(&AppState {
+                device_id: dev_b_device_id,
+                channel_id: Some(channel.id),
+                sync_root: Some(dev_b_dir.path().to_path_buf()),
+                checkpoint_msg_id: None,
+                last_loro_vv: None,
+                last_snapshot_edit_date: 0,
+                paused: false,
+            })
+            .expect("seed B1 app_state");
+        let fs_adapter = LocalFs::new(dev_b_dir.path().to_path_buf(), Arc::new(EchoGuard::new()));
+        let engine_b1 = TgTrunkEngine::new(
+            transport.clone(),
+            meta,
+            store,
+            fs_adapter,
+            clock.clone(),
+            EngineConfig::default(),
+        );
+        let first_pull = engine_b1.sync_once().await.expect("B1 initial pull");
+        assert_eq!(first_pull.downloaded, 1);
+    }
+
+    // Peer A uploads a new file and delta while B is offline.
+    clock.advance(5);
+    dev_a.write_file("second.txt", b"from peer A");
+    dev_a.engine.sync_once().await.expect("A second sync");
+
+    let upload_bytes_before = transport.upload_bytes_count();
+    let edit_media_before = transport.edit_media_count();
+
+    // Cold-restart B with a brand-new empty LoroMetadataStore and persisted local.db.
+    let meta = LoroMetadataStore::new(2).expect("meta B2");
+    let store = SqliteLocalStore::open(&db_path).expect("reopen B2 local.db");
+    let fs_adapter = LocalFs::new(dev_b_dir.path().to_path_buf(), Arc::new(EchoGuard::new()));
+    let engine_b2 = TgTrunkEngine::new(
+        transport.clone(),
+        meta,
+        store,
+        fs_adapter,
+        clock,
+        EngineConfig::default(),
+    );
+
+    let restart_pull = engine_b2.sync_once().await.expect("B2 restart pull");
+    assert_eq!(restart_pull.downloaded, 1);
+    assert_eq!(
+        fs::read(dev_b_dir.path().join("second.txt")).expect("read second.txt"),
+        b"from peer A"
+    );
+    assert_eq!(
+        transport.upload_bytes_count(),
+        upload_bytes_before,
+        "cold-restart pure pull must not re-upload peer delta"
+    );
+    assert_eq!(
+        transport.edit_media_count(),
+        edit_media_before,
+        "cold-restart pure pull must not edit snapshot.loro"
+    );
+}
+
+#[tokio::test]
 async fn watch_filters_unrelated_channel_updates_and_shuts_down_on_cancel() {
     let clock = FakeClock::new(1_766_780_000);
     let transport = FakeTransport::new(clock.clone());

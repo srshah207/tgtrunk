@@ -90,6 +90,7 @@ pub struct EngineStatus {
 struct RuntimeState {
     blocked_deletes: Vec<SyncAction>,
     index_unavailable: bool,
+    meta_unsent: bool,
     last_full_hash_audit: Instant,
     dirty_uploads_since_checkpoint: usize,
     checkpoint_dirty: bool,
@@ -103,6 +104,7 @@ impl RuntimeState {
         Self {
             blocked_deletes: Vec::new(),
             index_unavailable: false,
+            meta_unsent: false,
             last_full_hash_audit: Instant::now(),
             dirty_uploads_since_checkpoint: 0,
             checkpoint_dirty: false,
@@ -147,17 +149,53 @@ struct PendingDownload {
     sha256: Sha256Hex,
 }
 
+struct PendingJobCache {
+    ids: HashMap<(QueueJobKind, RelPath, Option<MessageId>), QueueJobId>,
+}
+
+impl PendingJobCache {
+    fn load<L: LocalStore>(local_store: &L) -> Result<Self, TgTrunkError> {
+        let ids = local_store
+            .list_pending_jobs()?
+            .into_iter()
+            .map(|job| ((job.kind, job.rel_path, job.target_msg_id), job.id))
+            .collect();
+        Ok(Self { ids })
+    }
+
+    fn enqueue_if_absent<L: LocalStore>(
+        &mut self,
+        local_store: &L,
+        kind: QueueJobKind,
+        node_id: Option<NodeId>,
+        rel_path: &RelPath,
+        target_msg_id: Option<MessageId>,
+    ) -> Result<QueueJobId, TgTrunkError> {
+        let key = (kind, rel_path.clone(), target_msg_id);
+        if let Some(&id) = self.ids.get(&key) {
+            return Ok(id);
+        }
+        let id = local_store.enqueue_job(kind, node_id, rel_path, target_msg_id)?;
+        self.ids.insert(key, id);
+        Ok(id)
+    }
+
+    fn has_kind(&self, kind: QueueJobKind) -> bool {
+        self.ids.keys().any(|(job_kind, _, _)| *job_kind == kind)
+    }
+}
+
 struct CommitState {
-    meta_dirty: bool,
     dirty_uploads: usize,
+    pending_jobs: PendingJobCache,
 }
 
 impl CommitState {
-    fn new() -> Self {
-        Self {
-            meta_dirty: false,
+    fn load<L: LocalStore>(local_store: &L) -> Result<Self, TgTrunkError> {
+        Ok(Self {
             dirty_uploads: 0,
-        }
+            pending_jobs: PendingJobCache::load(local_store)?,
+        })
     }
 }
 
@@ -314,13 +352,6 @@ where
         let mut summary = SyncSummary::default();
         self.emit(SyncEvent::Started);
 
-        let pre_replay_vv = self.meta.version_vector();
-        let has_stranded_local_vv = active
-            .state
-            .last_loro_vv
-            .as_deref()
-            .is_some_and(|saved| saved != pre_replay_vv.as_slice());
-
         let (mut pinned_msg_id, mut last_snapshot_edit_date, replayed_high_water) = match self
             .replay_remote_state(active.channel_id, &active.state)
             .await?
@@ -340,18 +371,19 @@ where
                 return Ok(summary);
             }
         };
-        {
+        let meta_unsent = {
             let mut runtime = self.lock_runtime()?;
             runtime.replayed_high_water = replayed_high_water;
-        }
+            runtime.meta_unsent
+        };
         let pre_mutation_vv = self.meta.version_vector();
-        // Advance baseline VV after clean remote replays, but never mask stranded local ops.
+        // Advance baseline VV after clean remote replays without masking unsent local ops.
         let snapshot_changed = pinned_msg_id.is_some()
             && (active.state.checkpoint_msg_id != pinned_msg_id
                 || active.state.last_snapshot_edit_date != last_snapshot_edit_date);
         let baseline_missing = pinned_msg_id.is_some() && active.state.last_loro_vv.is_none();
         let replayed_remote_only = pinned_msg_id.is_some()
-            && !has_stranded_local_vv
+            && !meta_unsent
             && active.state.last_loro_vv.as_deref() != Some(pre_mutation_vv.as_slice());
         if snapshot_changed || baseline_missing || replayed_remote_only {
             active.state.checkpoint_msg_id = pinned_msg_id;
@@ -395,10 +427,10 @@ where
             .iter()
             .map(|entry| (entry.rel_path.clone(), entry.clone()))
             .collect();
-        let mut commits = CommitState::new();
+        let mut commits = CommitState::load(self.local_store.as_ref())?;
         let buckets = ExecutionBuckets::partition(plan.actions);
 
-        self.execute_dir_and_skip_actions(&buckets, &mut commits, &mut summary)?;
+        self.execute_dir_and_skip_actions(&buckets, &mut summary)?;
         self.execute_zero_byte_actions(
             &buckets,
             active.state.device_id,
@@ -414,8 +446,13 @@ where
             &mut summary,
         )
         .await?;
-        self.execute_concurrent_downloads(buckets.downloads, &remote_by_path, &mut summary)
-            .await?;
+        self.execute_concurrent_downloads(
+            buckets.downloads,
+            &remote_by_path,
+            &mut commits.pending_jobs,
+            &mut summary,
+        )
+        .await?;
         self.execute_conflicts(
             active.channel_id,
             active.state.device_id,
@@ -429,8 +466,12 @@ where
 
         self.record_blocked_deletes(plan.blocked_deletes, synced.len(), &mut summary)?;
 
-        let has_unsent_metadata = self.has_unsent_metadata(&active.state, commits.meta_dirty);
-        if has_unsent_metadata || self.has_pending_superseded_deletes()? {
+        let has_unsent_metadata = self.lock_runtime()?.meta_unsent;
+        if has_unsent_metadata
+            || commits
+                .pending_jobs
+                .has_kind(QueueJobKind::DeleteSupersededMsg)
+        {
             self.flush_metadata_and_superseded(
                 &mut active.state,
                 active.channel_id,
@@ -477,11 +518,15 @@ where
                 runtime.replayed_high_water,
             )
         };
-        let mut commits = CommitState::new();
+        let mut commits = CommitState::load(self.local_store.as_ref())?;
         self.execute_deletes(blocked, &mut commits, &mut summary)?;
 
-        let has_unsent_metadata = self.has_unsent_metadata(&active.state, commits.meta_dirty);
-        if has_unsent_metadata || self.has_pending_superseded_deletes()? {
+        let has_unsent_metadata = self.lock_runtime()?.meta_unsent;
+        if has_unsent_metadata
+            || commits
+                .pending_jobs
+                .has_kind(QueueJobKind::DeleteSupersededMsg)
+        {
             self.flush_metadata_and_superseded(
                 &mut active.state,
                 active.channel_id,
@@ -905,7 +950,6 @@ where
     fn execute_dir_and_skip_actions(
         &self,
         buckets: &ExecutionBuckets,
-        commits: &mut CommitState,
         summary: &mut SyncSummary,
     ) -> Result<(), TgTrunkError> {
         for rel_path in &buckets.create_local_dirs {
@@ -913,7 +957,7 @@ where
         }
         for rel_path in &buckets.create_remote_dirs {
             self.meta.upsert_dir(rel_path)?;
-            commits.meta_dirty = true;
+            self.set_meta_unsent(true)?;
         }
         for (rel_path, size, limit) in &buckets.skip_too_large {
             summary.skipped += 1;
@@ -953,10 +997,11 @@ where
             if opt_node_id.is_some() {
                 self.local_store.clear_local_dismissed(&node_id)?;
             }
-            commits.meta_dirty = true;
+            self.set_meta_unsent(true)?;
             summary.uploaded += 1;
             if let Some(old_id) = *old_msg_id {
-                self.enqueue_job_if_absent(
+                commits.pending_jobs.enqueue_if_absent(
+                    self.local_store.as_ref(),
                     QueueJobKind::DeleteSupersededMsg,
                     Some(node_id),
                     rel_path,
@@ -1016,7 +1061,8 @@ where
                 } => (node_id, rel_path, old_msg_id, size, mtime, sha256),
                 _ => continue,
             };
-            let job_id = self.enqueue_job_if_absent(
+            let job_id = commits.pending_jobs.enqueue_if_absent(
+                self.local_store.as_ref(),
                 QueueJobKind::Upload,
                 Some(node_id),
                 &rel_path,
@@ -1083,7 +1129,7 @@ where
                     self.upsert_synced_file_replacing_path(&entry)?;
                     self.local_store.clear_local_dismissed(&item.node_id)?;
                     self.local_store.complete_job(item.job_id)?;
-                    commits.meta_dirty = true;
+                    self.set_meta_unsent(true)?;
                     commits.dirty_uploads += 1;
                     summary.uploaded += 1;
                     self.emit(SyncEvent::Uploaded {
@@ -1093,7 +1139,8 @@ where
                     if let Some(old_id) = item.old_msg_id
                         && old_id != remote_msg.msg_id
                     {
-                        self.enqueue_job_if_absent(
+                        commits.pending_jobs.enqueue_if_absent(
+                            self.local_store.as_ref(),
                             QueueJobKind::DeleteSupersededMsg,
                             Some(item.node_id),
                             &item.rel_path,
@@ -1116,6 +1163,7 @@ where
         &self,
         actions: Vec<SyncAction>,
         remote_by_path: &HashMap<RelPath, FileEntry>,
+        pending_jobs: &mut PendingJobCache,
         summary: &mut SyncSummary,
     ) -> Result<(), TgTrunkError> {
         let mut pending = Vec::with_capacity(actions.len());
@@ -1136,7 +1184,8 @@ where
                 ));
                 continue;
             };
-            let job_id = self.enqueue_job_if_absent(
+            let job_id = pending_jobs.enqueue_if_absent(
+                self.local_store.as_ref(),
                 QueueJobKind::Download,
                 Some(node_id),
                 &rel_path,
@@ -1331,7 +1380,7 @@ where
 
             self.meta.upsert_file(&conflict_entry)?;
             self.upsert_synced_file_replacing_path(&conflict_entry)?;
-            commits.meta_dirty = true;
+            self.set_meta_unsent(true)?;
             summary.conflicts += 1;
             self.emit(SyncEvent::Conflict {
                 rel_path,
@@ -1350,7 +1399,8 @@ where
         for action in actions {
             match action {
                 SyncAction::DeleteLocal { node_id, rel_path } => {
-                    let job_id = self.enqueue_job_if_absent(
+                    let job_id = commits.pending_jobs.enqueue_if_absent(
+                        self.local_store.as_ref(),
                         QueueJobKind::DeleteLocal,
                         Some(node_id),
                         &rel_path,
@@ -1370,16 +1420,18 @@ where
                     rel_path,
                     msg_id,
                 } => {
-                    let job_id = self.enqueue_job_if_absent(
+                    let job_id = commits.pending_jobs.enqueue_if_absent(
+                        self.local_store.as_ref(),
                         QueueJobKind::DeleteRemote,
                         Some(node_id),
                         &rel_path,
                         msg_id,
                     )?;
                     self.meta.delete_node(&node_id)?;
-                    commits.meta_dirty = true;
+                    self.set_meta_unsent(true)?;
                     if let Some(old_msg_id) = msg_id {
-                        self.enqueue_job_if_absent(
+                        commits.pending_jobs.enqueue_if_absent(
+                            self.local_store.as_ref(),
                             QueueJobKind::DeleteSupersededMsg,
                             Some(node_id),
                             &rel_path,
@@ -1487,6 +1539,7 @@ where
             }
 
             self.local_store.save_app_state(state)?;
+            self.set_meta_unsent(false)?;
         }
 
         // Drain persisted superseded deletes only after metadata delta/checkpoint persisted cleanly.
@@ -1525,44 +1578,9 @@ where
         Ok(())
     }
 
-    fn has_unsent_metadata(&self, state: &AppState, meta_dirty: bool) -> bool {
-        if meta_dirty {
-            return true;
-        }
-        let current_vv = self.meta.version_vector();
-        state
-            .last_loro_vv
-            .as_deref()
-            .is_some_and(|saved| saved != current_vv.as_slice())
-    }
-
-    fn has_pending_superseded_deletes(&self) -> Result<bool, TgTrunkError> {
-        Ok(self
-            .local_store
-            .list_pending_jobs()?
-            .into_iter()
-            .any(|job| job.kind == QueueJobKind::DeleteSupersededMsg))
-    }
-
-    fn enqueue_job_if_absent(
-        &self,
-        kind: QueueJobKind,
-        node_id: Option<NodeId>,
-        rel_path: &RelPath,
-        target_msg_id: Option<MessageId>,
-    ) -> Result<QueueJobId, TgTrunkError> {
-        if let Some(existing) = self
-            .local_store
-            .list_pending_jobs()?
-            .into_iter()
-            .find(|job| {
-                job.kind == kind && job.rel_path == *rel_path && job.target_msg_id == target_msg_id
-            })
-        {
-            return Ok(existing.id);
-        }
-        self.local_store
-            .enqueue_job(kind, node_id, rel_path, target_msg_id)
+    fn set_meta_unsent(&self, unsent: bool) -> Result<(), TgTrunkError> {
+        self.lock_runtime()?.meta_unsent = unsent;
+        Ok(())
     }
 
     async fn write_snapshot_checkpoint(
