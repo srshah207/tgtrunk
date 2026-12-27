@@ -552,6 +552,7 @@ pub enum SyncEvent {
     Error {
         message: String,
     },
+    Finished,
 }
 
 #[cfg(test)]

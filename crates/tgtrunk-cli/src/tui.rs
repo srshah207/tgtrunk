@@ -141,6 +141,7 @@ impl AppState {
             SyncEvent::IndexUnavailable { reason } => {
                 self.index_unavailable = true;
                 self.sync_in_flight = false;
+                self.active_transfers.clear();
                 if let Some(status) = &mut self.status {
                     status.index_unavailable = true;
                 }
@@ -160,7 +161,12 @@ impl AppState {
             }
             SyncEvent::Error { message } => {
                 self.sync_in_flight = false;
+                self.active_transfers.clear();
                 self.push_warning(format!("error: {message}"));
+            }
+            SyncEvent::Finished => {
+                self.sync_in_flight = false;
+                self.active_transfers.clear();
             }
         }
     }
@@ -183,6 +189,7 @@ impl AppState {
 
     pub fn finish_manual_sync(&mut self, result: Result<SyncSummary, TgTrunkError>) {
         self.sync_in_flight = false;
+        self.active_transfers.clear();
         match result {
             Ok(summary) => {
                 self.push_event(format!(
@@ -515,7 +522,7 @@ where
     F: FileSystem + 'static,
     C: Clock + 'static,
 {
-    if !io::stdout().is_terminal() {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("interactive dashboard requires a TTY; use `tgtrunk sync`, `watch`, or `status`");
     }
 
@@ -546,8 +553,16 @@ where
         None
     };
 
-    let (_guard, mut terminal) =
-        TerminalGuard::enter().context("failed to initialize terminal dashboard")?;
+    let (_guard, mut terminal) = match TerminalGuard::enter() {
+        Ok(pair) => pair,
+        Err(err) => {
+            cancel.cancel();
+            if let Some(task) = watch_task {
+                let _ = time::timeout(WATCH_SHUTDOWN_TIMEOUT, task).await;
+            }
+            return Err(err).context("failed to initialize terminal dashboard");
+        }
+    };
 
     let mut ui_tick = time::interval(UI_POLL_INTERVAL);
     ui_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -650,6 +665,8 @@ where
             KeyCode::Char('s') => {
                 if !is_configured {
                     state.record_warning("configure channel and folder before syncing");
+                } else if state.paused {
+                    state.record_notice("sync is paused; press [p] to resume");
                 } else if *manual_sync_active {
                     state.record_notice("sync already in progress");
                 } else {
@@ -826,5 +843,92 @@ mod tests {
             state.scroll_down();
         }
         assert_eq!(state.scroll_offset, 0);
+    }
+
+    #[test]
+    fn finished_error_index_unavailable_and_manual_sync_clear_in_flight_and_transfers() {
+        let path = RelPath::parse("archive.zip").expect("valid path");
+
+        let mut state = AppState::new();
+        state.apply_event(&SyncEvent::Started);
+        state.apply_event(&SyncEvent::Progress {
+            rel_path: path.clone(),
+            done: 10,
+            total: 100,
+        });
+        assert!(state.sync_in_flight);
+        assert_eq!(state.active_transfers.len(), 1);
+        state.apply_event(&SyncEvent::Finished);
+        assert!(!state.sync_in_flight);
+        assert!(state.active_transfers.is_empty());
+
+        state.apply_event(&SyncEvent::Started);
+        state.apply_event(&SyncEvent::Progress {
+            rel_path: path.clone(),
+            done: 20,
+            total: 100,
+        });
+        state.apply_event(&SyncEvent::Error {
+            message: "lost connection".to_owned(),
+        });
+        assert!(!state.sync_in_flight);
+        assert!(state.active_transfers.is_empty());
+
+        state.apply_event(&SyncEvent::Started);
+        state.apply_event(&SyncEvent::Progress {
+            rel_path: path.clone(),
+            done: 30,
+            total: 100,
+        });
+        state.apply_event(&SyncEvent::IndexUnavailable {
+            reason: "missing snapshot".to_owned(),
+        });
+        assert!(!state.sync_in_flight);
+        assert!(state.active_transfers.is_empty());
+
+        state.apply_event(&SyncEvent::Started);
+        state.apply_event(&SyncEvent::Progress {
+            rel_path: path,
+            done: 40,
+            total: 100,
+        });
+        state.finish_manual_sync(Ok(SyncSummary::default()));
+        assert!(!state.sync_in_flight);
+        assert!(state.active_transfers.is_empty());
+    }
+
+    #[test]
+    fn render_dashboard_smoke_test_with_test_backend() {
+        use ratatui::backend::TestBackend;
+
+        let mut state = AppState::with_status(sample_status());
+        state.apply_event(&SyncEvent::Started);
+        state.apply_event(&SyncEvent::Progress {
+            rel_path: RelPath::parse("docs/notes.md").expect("valid path"),
+            done: 512,
+            total: 1024,
+        });
+        state.apply_event(&SyncEvent::DeleteGuardPaused {
+            count: 2,
+            total_synced: 3,
+        });
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| render_dashboard(frame, &state))
+            .expect("render dashboard");
+
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("TgTrunk"));
+        assert!(rendered.contains("DELETE GUARD"));
+        assert!(rendered.contains("docs/notes.md"));
+        assert!(rendered.contains("[q] quit"));
     }
 }

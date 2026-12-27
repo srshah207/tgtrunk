@@ -149,6 +149,14 @@ impl RuntimeState {
     }
 }
 
+struct EmitFinishedOnDrop<'a>(&'a broadcast::Sender<SyncEvent>);
+
+impl Drop for EmitFinishedOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.send(SyncEvent::Finished);
+    }
+}
+
 enum ReplayOutcome {
     Ready {
         pinned_msg_id: Option<MessageId>,
@@ -444,6 +452,7 @@ where
         };
         let mut summary = SyncSummary::default();
         self.emit(SyncEvent::Started);
+        let _finished_guard = EmitFinishedOnDrop(&self.events);
 
         let Some(mut prepared) = self.prepare_remote_state(&mut active, &mut summary).await? else {
             return Ok(summary);

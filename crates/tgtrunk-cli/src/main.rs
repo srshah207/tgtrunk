@@ -267,7 +267,9 @@ async fn build_configured_engine(
     let state = store
         .load_app_state()
         .context("failed to load local device state")?
-        .context("device not initialized; run `tgtrunk channel` and `tgtrunk init <folder>`")?;
+        .context(
+            "device not initialized; run `tgtrunk login`, `tgtrunk channel`, and `tgtrunk init <folder>`",
+        )?;
     if state.channel_id.is_none() {
         bail!("no sync channel selected; run `tgtrunk channel` first");
     }
@@ -426,13 +428,20 @@ async fn run_channel_command(
             .with_context(|| format!("failed to create private channel '{title}'"))?,
         (None, Some(raw_id)) => {
             let id = ChannelId::new(raw_id);
-            let title = transport
-                .list_channels()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .find(|ch| ch.id == id)
-                .map_or_else(|| format!("channel {id}"), |ch| ch.title);
+            let title = match transport.list_channels().await {
+                Ok(channels) => channels
+                    .into_iter()
+                    .find(|ch| ch.id == id)
+                    .map_or_else(|| format!("channel {id}"), |ch| ch.title),
+                Err(err) => {
+                    tracing::warn!(
+                        channel_id = %id,
+                        error = %err,
+                        "failed to list channels while resolving title"
+                    );
+                    format!("channel {id}")
+                }
+            };
             tgtrunk_model::ChannelSummary { id, title }
         }
         (None, None) => {
@@ -478,6 +487,16 @@ async fn run_channel_command(
         .load_app_state()
         .context("failed to read local app state")?
         .unwrap_or_else(default_app_state);
+    if let Some(existing) = state.channel_id
+        && existing != selected.id
+    {
+        let _ = transport.close().await;
+        bail!(
+            "local state is already paired with channel {existing}; cannot switch to {} while stale checkpoint and synced_files remain. Remove '{}' to reset local state before pairing a different channel.",
+            selected.id,
+            local_db_path(data_dir).display()
+        );
+    }
     state.channel_id = Some(selected.id);
     store
         .save_app_state(&state)
@@ -564,6 +583,14 @@ fn run_init_command(data_dir: &Path, folder: &Path) -> Result<()> {
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 async fn run_sync_command(data_dir: &Path) -> Result<()> {
     let engine = build_configured_engine(data_dir).await?;
+    if engine
+        .status()
+        .context("failed to read engine status")?
+        .paused
+    {
+        println!("Sync is paused; resume before running sync.");
+        return Ok(());
+    }
     let rx = engine.subscribe();
     let stop_progress = CancellationToken::new();
     let progress_task = spawn_progress_reporter(rx, stop_progress.clone(), "Syncing...");
@@ -613,6 +640,9 @@ async fn run_watch_command(_data_dir: &Path) -> Result<()> {
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 async fn run_tui_command(data_dir: &Path) -> Result<()> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        bail!("interactive dashboard requires a TTY; use `tgtrunk sync`, `watch`, or `status`");
+    }
     let engine = build_configured_engine(data_dir).await?;
     let cancel = CancellationToken::new();
     tui::run_tui(engine, cancel).await
@@ -803,6 +833,7 @@ fn render_progress_event(
         SyncEvent::Error { message } => {
             let _ = multi.println(format!("error: {message}"));
         }
+        SyncEvent::Finished => {}
     }
 }
 
