@@ -9,13 +9,37 @@ pub fn migrations() -> Migrations<'static> {
             .down(include_str!("../migrations/0001_init.down.sql")),
         M::up(include_str!("../migrations/0002_pending_meta.up.sql"))
             .down(include_str!("../migrations/0002_pending_meta.down.sql")),
+        M::up(include_str!("../migrations/0003_bindings.up.sql"))
+            .down(include_str!("../migrations/0003_bindings.down.sql")),
     ])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::Connection;
+    use rusqlite::{Connection, params};
+    use tgtrunk_model::BindingId;
+
+    const MIGRATED_BINDING_ID: &str = "00000000-0000-4000-8000-000000000001";
+
+    fn table_names(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+                 ORDER BY name ASC",
+            )
+            .expect("prepare table list");
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .expect("query table list")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect table names")
+    }
+
+    fn user_version(conn: &Connection) -> i64 {
+        conn.pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("query user_version")
+    }
 
     #[test]
     fn migrations_validate_and_up_down_up_round_trip() {
@@ -23,42 +47,342 @@ mod tests {
         m.validate().expect("migrations must be valid");
 
         let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("enable foreign keys");
         m.to_latest(&mut conn).expect("migrate to latest");
 
-        let version: i64 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .expect("query user_version");
-        assert_eq!(version, 2);
-
-        let table_count: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('synced_files', 'transfer_queue', 'app_state', 'os_skipped_nodes', 'local_dismissed_nodes', 'pending_meta')",
-                [],
-                |row| row.get(0),
-            )
-            .expect("query tables");
-        assert_eq!(table_count, 6);
+        assert_eq!(user_version(&conn), 3);
+        assert_eq!(
+            table_names(&conn),
+            vec![
+                "app_state",
+                "channels",
+                "local_dismissed_nodes",
+                "os_skipped_nodes",
+                "sync_bindings",
+                "synced_files",
+                "transfer_queue",
+                "ui_preferences",
+            ]
+        );
 
         m.to_version(&mut conn, 0).expect("migrate down to 0");
-        let version_after_down: i64 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .expect("query user_version after down");
-        assert_eq!(version_after_down, 0);
-
-        let remaining_tables: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("query remaining tables");
-        assert_eq!(remaining_tables, 0);
+        assert_eq!(user_version(&conn), 0);
+        assert!(table_names(&conn).is_empty());
 
         m.to_latest(&mut conn)
             .expect("re-migrate to latest idempotently");
-        let version_after_reup: i64 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .expect("query user_version after re-up");
-        assert_eq!(version_after_reup, 2);
+        assert_eq!(user_version(&conn), 3);
+    }
+
+    #[test]
+    fn migrations_upgrade_populated_v2_to_v3_and_round_trip() {
+        let m = migrations();
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("enable foreign keys");
+        m.to_version(&mut conn, 2).expect("migrate to v2");
+
+        let device_id = "11111111-1111-4111-8111-111111111111";
+        let node_id = "22222222-2222-4222-8222-222222222222";
+        let skipped_id = "33333333-3333-4333-8333-333333333333";
+        let dismissed_id = "44444444-4444-4444-8444-444444444444";
+        let channel_id: i64 = -1006062023612;
+        let sync_root = r"D:\Courses\GFG";
+        let vv = vec![1_u8, 2, 3, 4];
+        let pending = vec![9_u8, 8, 7];
+
+        conn.execute(
+            "INSERT INTO app_state (
+                singleton_id, device_id, channel_id, sync_root, checkpoint_msg_id,
+                last_loro_vv, last_snapshot_edit_date, paused
+             ) VALUES (1, ?1, ?2, ?3, 55, ?4, 1700000123, 1)",
+            params![device_id, channel_id, sync_root, vv],
+        )
+        .expect("seed app_state");
+        conn.execute(
+            "INSERT INTO pending_meta (singleton_id, delta_bytes) VALUES (1, ?1)",
+            params![pending],
+        )
+        .expect("seed pending_meta");
+        conn.execute(
+            "INSERT INTO synced_files (
+                node_id, rel_path, name, size, mtime, sha256, msg_id, remote_file_id, device_id
+             ) VALUES (?1, 'notes/a.txt', 'a.txt', 12, 1700000000, ?2, 77, 'rf_77', ?3)",
+            params![
+                node_id,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                device_id
+            ],
+        )
+        .expect("seed synced_files");
+        conn.execute(
+            "INSERT INTO transfer_queue (
+                id, kind, node_id, rel_path, target_msg_id, attempts, last_error
+             ) VALUES (7, 'upload', ?1, 'notes/a.txt', NULL, 2, 'timeout')",
+            params![node_id],
+        )
+        .expect("seed transfer_queue");
+        conn.execute(
+            "INSERT INTO os_skipped_nodes (node_id, rel_path, reason)
+             VALUES (?1, 'CON.txt', 'Windows reserved device name')",
+            params![skipped_id],
+        )
+        .expect("seed os_skipped_nodes");
+        conn.execute(
+            "INSERT INTO local_dismissed_nodes (node_id, rel_path)
+             VALUES (?1, 'old.zip')",
+            params![dismissed_id],
+        )
+        .expect("seed local_dismissed_nodes");
+
+        m.to_latest(&mut conn).expect("upgrade v2 -> v3");
+        assert_eq!(user_version(&conn), 3);
+
+        // Verify channel row preserved checkpoint and pending_meta bytes.
+        struct MigratedChannel {
+            channel_id: i64,
+            title: String,
+            checkpoint_msg_id: Option<i64>,
+            last_loro_vv: Option<Vec<u8>>,
+            last_snapshot_edit_date: i64,
+            pending_meta: Option<Vec<u8>>,
+        }
+        let ch = conn
+            .query_row(
+                "SELECT channel_id, title, checkpoint_msg_id, last_loro_vv,
+                        last_snapshot_edit_date, pending_meta
+                 FROM channels",
+                [],
+                |row| {
+                    Ok(MigratedChannel {
+                        channel_id: row.get(0)?,
+                        title: row.get(1)?,
+                        checkpoint_msg_id: row.get(2)?,
+                        last_loro_vv: row.get(3)?,
+                        last_snapshot_edit_date: row.get(4)?,
+                        pending_meta: row.get(5)?,
+                    })
+                },
+            )
+            .expect("query migrated channel");
+        assert_eq!(ch.channel_id, channel_id);
+        assert_eq!(ch.title, format!("Channel {channel_id}"));
+        assert_eq!(ch.checkpoint_msg_id, Some(55));
+        assert_eq!(ch.last_loro_vv, Some(vv.clone()));
+        assert_eq!(ch.last_snapshot_edit_date, 1700000123);
+        assert_eq!(ch.pending_meta, Some(pending.clone()));
+
+        // Verify migrated binding parses as BindingId and keeps M1 mirror delete policy.
+        let (b_id, b_ch, b_root, b_prefix, b_norm, b_mode, b_del, b_paused): (
+            String,
+            i64,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT binding_id, channel_id, local_root, remote_prefix,
+                        remote_prefix_norm, sync_mode, delete_policy, paused
+                 FROM sync_bindings",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )
+            .expect("query migrated binding");
+        assert_eq!(b_id, MIGRATED_BINDING_ID);
+        assert!(b_id.parse::<BindingId>().is_ok());
+        assert_eq!(b_ch, channel_id);
+        assert_eq!(b_root, sync_root);
+        assert_eq!(b_prefix, None);
+        assert_eq!(b_norm, "");
+        assert_eq!(b_mode, "mirror");
+        assert_eq!(b_del, "mirror");
+        assert_eq!(b_paused, 1);
+
+        // Verify ui_preferences defaults.
+        let (theme, accent, density, corners, def_del): (String, String, String, String, String) =
+            conn.query_row(
+                "SELECT theme, accent, density, corners, default_delete_policy
+                 FROM ui_preferences WHERE singleton_id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .expect("query ui_preferences");
+        assert_eq!(
+            (
+                theme.as_str(),
+                accent.as_str(),
+                density.as_str(),
+                corners.as_str(),
+                def_del.as_str()
+            ),
+            ("graphite", "blue", "compact", "sharp", "keep_remote")
+        );
+
+        // Verify scoped table rows copied with MIGRATED_BINDING_ID.
+        for table in [
+            "synced_files",
+            "transfer_queue",
+            "os_skipped_nodes",
+            "local_dismissed_nodes",
+        ] {
+            let count: i64 = conn
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE binding_id = ?1"),
+                    params![MIGRATED_BINDING_ID],
+                    |row| row.get(0),
+                )
+                .expect("count scoped rows");
+            assert_eq!(count, 1, "expected 1 migrated row in {table}");
+        }
+
+        // Verify down migration restores v2 tables cleanly.
+        m.to_version(&mut conn, 2).expect("downgrade v3 -> v2");
+        assert_eq!(user_version(&conn), 2);
+        assert_eq!(
+            table_names(&conn),
+            vec![
+                "app_state",
+                "local_dismissed_nodes",
+                "os_skipped_nodes",
+                "pending_meta",
+                "synced_files",
+                "transfer_queue",
+            ]
+        );
+        let restored_pending: Vec<u8> = conn
+            .query_row(
+                "SELECT delta_bytes FROM pending_meta WHERE singleton_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query restored pending_meta");
+        assert_eq!(restored_pending, pending);
+
+        let (restored_dev, restored_ch, restored_root, restored_paused): (
+            String,
+            Option<i64>,
+            Option<String>,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT device_id, channel_id, sync_root, paused
+                 FROM app_state WHERE singleton_id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("query restored app_state");
+        assert_eq!(restored_dev, device_id);
+        assert_eq!(restored_ch, Some(channel_id));
+        assert_eq!(restored_root.as_deref(), Some(sync_root));
+        assert_eq!(restored_paused, 1);
+
+        let restored_job_id: i64 = conn
+            .query_row("SELECT id FROM transfer_queue", [], |row| row.get(0))
+            .expect("query restored queue job");
+        assert_eq!(restored_job_id, 7);
+
+        // Re-migrate up to v3 idempotently.
+        m.to_latest(&mut conn).expect("re-upgrade v2 -> v3");
+        assert_eq!(user_version(&conn), 3);
+        let re_pending: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT pending_meta FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("query re-migrated pending_meta");
+        assert_eq!(re_pending, Some(pending));
+    }
+
+    #[test]
+    fn migrations_handle_v2_channel_without_sync_root() {
+        let m = migrations();
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("enable foreign keys");
+        m.to_version(&mut conn, 2).expect("migrate to v2");
+
+        let channel_id: i64 = -1006062023612;
+        let pending = vec![4_u8, 5, 6];
+        conn.execute(
+            "INSERT INTO app_state (
+                singleton_id, device_id, channel_id, sync_root, checkpoint_msg_id,
+                last_loro_vv, last_snapshot_edit_date, paused
+             ) VALUES (1, '11111111-1111-4111-8111-111111111111', ?1, NULL, 10, NULL, 42, 0)",
+            params![channel_id],
+        )
+        .expect("seed channel-only app_state");
+        conn.execute(
+            "INSERT INTO pending_meta (singleton_id, delta_bytes) VALUES (1, ?1)",
+            params![pending],
+        )
+        .expect("seed pending_meta");
+
+        m.to_latest(&mut conn).expect("upgrade v2 -> v3");
+        let channel_count: i64 = conn
+            .query_row("SELECT count(*) FROM channels", [], |row| row.get(0))
+            .expect("count channels");
+        let binding_count: i64 = conn
+            .query_row("SELECT count(*) FROM sync_bindings", [], |row| row.get(0))
+            .expect("count sync_bindings");
+        assert_eq!(channel_count, 1);
+        assert_eq!(binding_count, 0);
+
+        let migrated_pending: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT pending_meta FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("query channel pending_meta");
+        assert_eq!(migrated_pending, Some(pending.clone()));
+
+        m.to_version(&mut conn, 2).expect("downgrade v3 -> v2");
+        let (ch, root): (Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT channel_id, sync_root FROM app_state WHERE singleton_id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("query restored app_state");
+        assert_eq!(ch, Some(channel_id));
+        assert_eq!(root, None);
+        let restored_pending: Vec<u8> = conn
+            .query_row(
+                "SELECT delta_bytes FROM pending_meta WHERE singleton_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query restored pending_meta");
+        assert_eq!(restored_pending, pending);
+
+        m.to_latest(&mut conn).expect("re-upgrade v2 -> v3");
+        let binding_count_after: i64 = conn
+            .query_row("SELECT count(*) FROM sync_bindings", [], |row| row.get(0))
+            .expect("count bindings after re-up");
+        assert_eq!(binding_count_after, 0);
     }
 }

@@ -1,172 +1,82 @@
-//! `SqliteLocalStore` implementing `tgtrunk_model::LocalStore` over `rusqlite`.
+//! `SqliteLocalStore` and shared binding-scoped SQL helpers over `rusqlite`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
 use tgtrunk_model::{
-    AppState, ChannelId, FileEntry, LocalStore, MessageId, NodeId, QueueJob, QueueJobId,
+    AppState, BindingId, ChannelId, FileEntry, LocalStore, MessageId, NodeId, QueueJob, QueueJobId,
     QueueJobKind, RelPath, TgTrunkError,
 };
 
 use crate::migrations::migrations;
 
-/// Thread-safe `rusqlite` adapter for `local.db`.
+pub(crate) const DEFAULT_BINDING_ID: &str = "00000000-0000-4000-8000-000000000001";
+const DEFAULT_CHANNEL_ID: i64 = 0;
+
+/// Thread-safe `rusqlite` adapter targeting the primary binding in `local.db`.
 pub struct SqliteLocalStore {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
 }
 
 impl SqliteLocalStore {
     /// Opens or creates a persistent `local.db` on disk with WAL mode and foreign keys enabled.
     pub fn open(path: &Path) -> Result<Self, TgTrunkError> {
-        let mut conn = Connection::open(path).map_err(storage_err)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
-        )
-        .map_err(storage_err)?;
-        migrations().to_latest(&mut conn).map_err(migration_err)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(open_disk_connection(path)?)),
         })
     }
 
     /// Opens an isolated in-memory `local.db` for unit and integration tests.
     pub fn open_in_memory() -> Result<Self, TgTrunkError> {
-        let mut conn = Connection::open_in_memory().map_err(storage_err)?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")
-            .map_err(storage_err)?;
-        migrations().to_latest(&mut conn).map_err(migration_err)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(open_memory_connection()?)),
         })
-    }
-
-    fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, TgTrunkError> {
-        self.conn
-            .lock()
-            .map_err(|err| TgTrunkError::Storage(format!("local.db mutex poisoned: {err}")))
-    }
-
-    fn insert_node_set_entry(
-        &self,
-        sql: &str,
-        node_id: &NodeId,
-        rel_path: &RelPath,
-    ) -> Result<(), TgTrunkError> {
-        let conn = self.lock_conn()?;
-        conn.execute(sql, params![node_id.to_string(), rel_path.as_str()])
-            .map_err(storage_err)?;
-        Ok(())
-    }
-
-    fn delete_by_node_id(&self, sql: &str, node_id: &NodeId) -> Result<(), TgTrunkError> {
-        let conn = self.lock_conn()?;
-        conn.execute(sql, params![node_id.to_string()])
-            .map_err(storage_err)?;
-        Ok(())
-    }
-
-    fn select_node_id_set(&self, sql: &str) -> Result<HashSet<NodeId>, TgTrunkError> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(sql).map_err(storage_err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                let raw: String = row.get(0)?;
-                parse_from_sql::<NodeId>(&raw, 0)
-            })
-            .map_err(storage_err)?;
-
-        let mut set = HashSet::new();
-        for row in rows {
-            set.insert(row.map_err(storage_err)?);
-        }
-        Ok(set)
     }
 }
 
 impl LocalStore for SqliteLocalStore {
     fn upsert_synced_file(&self, entry: &FileEntry) -> Result<(), TgTrunkError> {
-        let size_i64 = i64::try_from(entry.size).map_err(|_| {
-            TgTrunkError::Storage(format!("file size exceeds SQLite INTEGER: {}", entry.size))
-        })?;
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO synced_files (
-                node_id, rel_path, name, size, mtime, sha256, msg_id, remote_file_id, device_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(node_id) DO UPDATE SET
-                rel_path = excluded.rel_path,
-                name = excluded.name,
-                size = excluded.size,
-                mtime = excluded.mtime,
-                sha256 = excluded.sha256,
-                msg_id = excluded.msg_id,
-                remote_file_id = excluded.remote_file_id,
-                device_id = excluded.device_id",
-            params![
-                entry.node_id.to_string(),
-                entry.rel_path.as_str(),
-                entry.name,
-                size_i64,
-                entry.mtime,
-                entry.sha256.as_str(),
-                entry.msg_id.map(MessageId::get),
-                entry.remote_file_id,
-                entry.device_id.to_string(),
-            ],
-        )
-        .map_err(storage_err)?;
-        Ok(())
+        let conn = lock_connection(&self.conn)?;
+        let binding_id = ensure_primary_binding_id(&conn)?;
+        upsert_synced_file_for_binding(&conn, &binding_id, entry)
     }
 
     fn get_synced_file_by_path(
         &self,
         rel_path: &RelPath,
     ) -> Result<Option<FileEntry>, TgTrunkError> {
-        let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT node_id, rel_path, name, size, mtime, sha256, msg_id, remote_file_id, device_id
-             FROM synced_files WHERE rel_path = ?1",
-            params![rel_path.as_str()],
-            row_to_file_entry,
-        )
-        .optional()
-        .map_err(storage_err)
+        let conn = lock_connection(&self.conn)?;
+        let Some(binding_id) = resolve_primary_binding_id(&conn)? else {
+            return Ok(None);
+        };
+        get_synced_file_by_path_for_binding(&conn, &binding_id, rel_path)
     }
 
     fn get_synced_file_by_node(&self, node_id: &NodeId) -> Result<Option<FileEntry>, TgTrunkError> {
-        let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT node_id, rel_path, name, size, mtime, sha256, msg_id, remote_file_id, device_id
-             FROM synced_files WHERE node_id = ?1",
-            params![node_id.to_string()],
-            row_to_file_entry,
-        )
-        .optional()
-        .map_err(storage_err)
+        let conn = lock_connection(&self.conn)?;
+        let Some(binding_id) = resolve_primary_binding_id(&conn)? else {
+            return Ok(None);
+        };
+        get_synced_file_by_node_for_binding(&conn, &binding_id, node_id)
     }
 
     fn delete_synced_file(&self, node_id: &NodeId) -> Result<(), TgTrunkError> {
-        self.delete_by_node_id("DELETE FROM synced_files WHERE node_id = ?1", node_id)
+        let conn = lock_connection(&self.conn)?;
+        let Some(binding_id) = resolve_primary_binding_id(&conn)? else {
+            return Ok(());
+        };
+        delete_synced_file_for_binding(&conn, &binding_id, node_id)
     }
 
     fn list_synced_files(&self) -> Result<Vec<FileEntry>, TgTrunkError> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT node_id, rel_path, name, size, mtime, sha256, msg_id, remote_file_id, device_id
-                 FROM synced_files ORDER BY rel_path ASC",
-            )
-            .map_err(storage_err)?;
-        let rows = stmt.query_map([], row_to_file_entry).map_err(storage_err)?;
-
-        let mut entries = Vec::new();
-        for row in rows {
-            entries.push(row.map_err(storage_err)?);
-        }
-        Ok(entries)
+        let conn = lock_connection(&self.conn)?;
+        let Some(binding_id) = resolve_primary_binding_id(&conn)? else {
+            return Ok(Vec::new());
+        };
+        list_synced_files_for_binding(&conn, &binding_id)
     }
 
     fn enqueue_job(
@@ -176,60 +86,37 @@ impl LocalStore for SqliteLocalStore {
         rel_path: &RelPath,
         target_msg_id: Option<MessageId>,
     ) -> Result<QueueJobId, TgTrunkError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO transfer_queue (kind, node_id, rel_path, target_msg_id)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                job_kind_to_str(kind),
-                node_id.map(|id| id.to_string()),
-                rel_path.as_str(),
-                target_msg_id.map(MessageId::get),
-            ],
-        )
-        .map_err(storage_err)?;
-        Ok(QueueJobId::new(conn.last_insert_rowid()))
+        let conn = lock_connection(&self.conn)?;
+        let binding_id = ensure_primary_binding_id(&conn)?;
+        enqueue_job_for_binding(&conn, &binding_id, kind, node_id, rel_path, target_msg_id)
     }
 
     fn list_pending_jobs(&self) -> Result<Vec<QueueJob>, TgTrunkError> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, kind, node_id, rel_path, target_msg_id, attempts, last_error
-                 FROM transfer_queue ORDER BY id ASC",
-            )
-            .map_err(storage_err)?;
-        let rows = stmt.query_map([], row_to_queue_job).map_err(storage_err)?;
-
-        let mut jobs = Vec::new();
-        for row in rows {
-            jobs.push(row.map_err(storage_err)?);
-        }
-        Ok(jobs)
+        let conn = lock_connection(&self.conn)?;
+        let Some(binding_id) = resolve_primary_binding_id(&conn)? else {
+            return Ok(Vec::new());
+        };
+        list_pending_jobs_for_binding(&conn, &binding_id)
     }
 
     fn record_job_failure(&self, job_id: QueueJobId, error: &str) -> Result<(), TgTrunkError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE transfer_queue SET attempts = attempts + 1, last_error = ?2 WHERE id = ?1",
-            params![job_id.get(), error],
-        )
-        .map_err(storage_err)?;
-        Ok(())
+        let conn = lock_connection(&self.conn)?;
+        let Some(binding_id) = resolve_primary_binding_id(&conn)? else {
+            return Ok(());
+        };
+        record_job_failure_for_binding(&conn, &binding_id, job_id, error)
     }
 
     fn complete_job(&self, job_id: QueueJobId) -> Result<(), TgTrunkError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "DELETE FROM transfer_queue WHERE id = ?1",
-            params![job_id.get()],
-        )
-        .map_err(storage_err)?;
-        Ok(())
+        let conn = lock_connection(&self.conn)?;
+        let Some(binding_id) = resolve_primary_binding_id(&conn)? else {
+            return Ok(());
+        };
+        complete_job_for_binding(&conn, &binding_id, job_id)
     }
 
     fn load_app_state(&self) -> Result<Option<AppState>, TgTrunkError> {
-        let conn = self.lock_conn()?;
+        let conn = lock_connection(&self.conn)?;
         conn.query_row(
             "SELECT device_id, channel_id, sync_root, checkpoint_msg_id, last_loro_vv,
                     last_snapshot_edit_date, paused
@@ -242,17 +129,9 @@ impl LocalStore for SqliteLocalStore {
     }
 
     fn save_app_state(&self, state: &AppState) -> Result<(), TgTrunkError> {
-        let sync_root = state
-            .sync_root
-            .as_ref()
-            .map(|path| {
-                path.to_str().ok_or_else(|| {
-                    TgTrunkError::Storage("sync_root path is not valid UTF-8".to_owned())
-                })
-            })
-            .transpose()?;
+        let sync_root = state.sync_root.as_deref().map(path_to_utf8).transpose()?;
 
-        let conn = self.lock_conn()?;
+        let conn = lock_connection(&self.conn)?;
         conn.execute(
             "INSERT INTO app_state (
                 singleton_id, device_id, channel_id, sync_root, checkpoint_msg_id,
@@ -277,37 +156,100 @@ impl LocalStore for SqliteLocalStore {
             ],
         )
         .map_err(storage_err)?;
+
+        if let Some(channel_id) = state.channel_id {
+            // Preserve existing channel title and pending_meta when syncing legacy AppState.
+            conn.execute(
+                "INSERT INTO channels (
+                    channel_id, title, checkpoint_msg_id, last_loro_vv,
+                    last_snapshot_edit_date, last_seen_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 0)
+                 ON CONFLICT(channel_id) DO UPDATE SET
+                    checkpoint_msg_id = excluded.checkpoint_msg_id,
+                    last_loro_vv = excluded.last_loro_vv,
+                    last_snapshot_edit_date = excluded.last_snapshot_edit_date",
+                params![
+                    channel_id.get(),
+                    format!("Channel {}", channel_id.get()),
+                    state.checkpoint_msg_id.map(MessageId::get),
+                    state.last_loro_vv,
+                    state.last_snapshot_edit_date,
+                ],
+            )
+            .map_err(storage_err)?;
+
+            // Carry pending_meta written before app_state named the real channel.
+            if channel_id.get() != DEFAULT_CHANNEL_ID {
+                conn.execute(
+                    "UPDATE channels
+                     SET pending_meta = (
+                         SELECT pending_meta FROM channels WHERE channel_id = ?1
+                     )
+                     WHERE channel_id = ?2
+                       AND pending_meta IS NULL
+                       AND EXISTS (
+                           SELECT 1 FROM channels
+                           WHERE channel_id = ?1 AND pending_meta IS NOT NULL
+                       )",
+                    params![DEFAULT_CHANNEL_ID, channel_id.get()],
+                )
+                .map_err(storage_err)?;
+            }
+
+            if let Some(root) = sync_root {
+                if let Some(primary_id) = resolve_primary_binding_id(&conn)? {
+                    conn.execute(
+                        "UPDATE sync_bindings
+                         SET channel_id = ?2, local_root = ?3, paused = ?4
+                         WHERE binding_id = ?1",
+                        params![primary_id.to_string(), channel_id.get(), root, state.paused],
+                    )
+                    .map_err(storage_err)?;
+                } else {
+                    conn.execute(
+                        "INSERT INTO sync_bindings (
+                            binding_id, channel_id, local_root, remote_prefix, remote_prefix_norm,
+                            sync_mode, delete_policy, paused, created_at
+                         ) VALUES (?1, ?2, ?3, NULL, '', 'mirror', 'mirror', ?4, 0)",
+                        params![DEFAULT_BINDING_ID, channel_id.get(), root, state.paused],
+                    )
+                    .map_err(storage_err)?;
+                }
+            }
+
+            if channel_id.get() != DEFAULT_CHANNEL_ID {
+                conn.execute(
+                    "DELETE FROM channels
+                     WHERE channel_id = ?1
+                       AND NOT EXISTS (SELECT 1 FROM sync_bindings WHERE channel_id = ?1)",
+                    params![DEFAULT_CHANNEL_ID],
+                )
+                .map_err(storage_err)?;
+            }
+        }
         Ok(())
     }
 
     fn save_pending_meta(&self, bytes: &[u8]) -> Result<(), TgTrunkError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO pending_meta (singleton_id, delta_bytes)
-             VALUES (1, ?1)
-             ON CONFLICT(singleton_id) DO UPDATE SET delta_bytes = excluded.delta_bytes",
-            params![bytes],
-        )
-        .map_err(storage_err)?;
-        Ok(())
+        let conn = lock_connection(&self.conn)?;
+        let channel_id = ensure_primary_channel_id(&conn)?;
+        save_channel_pending_meta_conn(&conn, channel_id, bytes)
     }
 
     fn load_pending_meta(&self) -> Result<Option<Vec<u8>>, TgTrunkError> {
-        let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT delta_bytes FROM pending_meta WHERE singleton_id = 1",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(storage_err)
+        let conn = lock_connection(&self.conn)?;
+        let Some(channel_id) = resolve_primary_channel_id(&conn)? else {
+            return Ok(None);
+        };
+        load_channel_pending_meta_conn(&conn, channel_id)
     }
 
     fn clear_pending_meta(&self) -> Result<(), TgTrunkError> {
-        let conn = self.lock_conn()?;
-        conn.execute("DELETE FROM pending_meta WHERE singleton_id = 1", [])
-            .map_err(storage_err)?;
-        Ok(())
+        let conn = lock_connection(&self.conn)?;
+        let Some(channel_id) = resolve_primary_channel_id(&conn)? else {
+            return Ok(());
+        };
+        clear_channel_pending_meta_conn(&conn, channel_id)
     }
 
     fn mark_os_skipped(
@@ -316,25 +258,25 @@ impl LocalStore for SqliteLocalStore {
         rel_path: &RelPath,
         reason: &str,
     ) -> Result<(), TgTrunkError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO os_skipped_nodes (node_id, rel_path, reason)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(node_id) DO UPDATE SET
-                rel_path = excluded.rel_path,
-                reason = excluded.reason",
-            params![node_id.to_string(), rel_path.as_str(), reason],
-        )
-        .map_err(storage_err)?;
-        Ok(())
+        let conn = lock_connection(&self.conn)?;
+        let binding_id = ensure_primary_binding_id(&conn)?;
+        mark_os_skipped_for_binding(&conn, &binding_id, node_id, rel_path, reason)
     }
 
     fn clear_os_skipped(&self, node_id: &NodeId) -> Result<(), TgTrunkError> {
-        self.delete_by_node_id("DELETE FROM os_skipped_nodes WHERE node_id = ?1", node_id)
+        let conn = lock_connection(&self.conn)?;
+        let Some(binding_id) = resolve_primary_binding_id(&conn)? else {
+            return Ok(());
+        };
+        clear_os_skipped_for_binding(&conn, &binding_id, node_id)
     }
 
     fn list_os_skipped(&self) -> Result<HashSet<NodeId>, TgTrunkError> {
-        self.select_node_id_set("SELECT node_id FROM os_skipped_nodes")
+        let conn = lock_connection(&self.conn)?;
+        let Some(binding_id) = resolve_primary_binding_id(&conn)? else {
+            return Ok(HashSet::new());
+        };
+        list_os_skipped_for_binding(&conn, &binding_id)
     }
 
     fn mark_local_dismissed(
@@ -342,28 +284,475 @@ impl LocalStore for SqliteLocalStore {
         node_id: &NodeId,
         rel_path: &RelPath,
     ) -> Result<(), TgTrunkError> {
-        self.insert_node_set_entry(
-            "INSERT INTO local_dismissed_nodes (node_id, rel_path)
-             VALUES (?1, ?2)
-             ON CONFLICT(node_id) DO UPDATE SET rel_path = excluded.rel_path",
-            node_id,
-            rel_path,
-        )
+        let conn = lock_connection(&self.conn)?;
+        let binding_id = ensure_primary_binding_id(&conn)?;
+        mark_local_dismissed_for_binding(&conn, &binding_id, node_id, rel_path)
     }
 
     fn clear_local_dismissed(&self, node_id: &NodeId) -> Result<(), TgTrunkError> {
-        self.delete_by_node_id(
-            "DELETE FROM local_dismissed_nodes WHERE node_id = ?1",
-            node_id,
-        )
+        let conn = lock_connection(&self.conn)?;
+        let Some(binding_id) = resolve_primary_binding_id(&conn)? else {
+            return Ok(());
+        };
+        clear_local_dismissed_for_binding(&conn, &binding_id, node_id)
     }
 
     fn list_local_dismissed(&self) -> Result<HashSet<NodeId>, TgTrunkError> {
-        self.select_node_id_set("SELECT node_id FROM local_dismissed_nodes")
+        let conn = lock_connection(&self.conn)?;
+        let Some(binding_id) = resolve_primary_binding_id(&conn)? else {
+            return Ok(HashSet::new());
+        };
+        list_local_dismissed_for_binding(&conn, &binding_id)
     }
 }
 
-fn storage_err(err: rusqlite::Error) -> TgTrunkError {
+pub(crate) fn open_disk_connection(path: &Path) -> Result<Connection, TgTrunkError> {
+    let mut conn = Connection::open(path).map_err(storage_err)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+    )
+    .map_err(storage_err)?;
+    migrations().to_latest(&mut conn).map_err(migration_err)?;
+    Ok(conn)
+}
+
+pub(crate) fn open_memory_connection() -> Result<Connection, TgTrunkError> {
+    let mut conn = Connection::open_in_memory().map_err(storage_err)?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(storage_err)?;
+    migrations().to_latest(&mut conn).map_err(migration_err)?;
+    Ok(conn)
+}
+
+pub(crate) fn lock_connection(
+    conn: &Mutex<Connection>,
+) -> Result<MutexGuard<'_, Connection>, TgTrunkError> {
+    conn.lock()
+        .map_err(|err| TgTrunkError::Storage(format!("local.db mutex poisoned: {err}")))
+}
+
+pub(crate) fn path_to_utf8(path: &Path) -> Result<&str, TgTrunkError> {
+    path.to_str()
+        .ok_or_else(|| TgTrunkError::Storage("path is not valid UTF-8".to_owned()))
+}
+
+fn resolve_primary_binding_id(conn: &Connection) -> Result<Option<BindingId>, TgTrunkError> {
+    conn.query_row(
+        "SELECT binding_id FROM sync_bindings ORDER BY created_at ASC, binding_id ASC LIMIT 1",
+        [],
+        |row| {
+            let raw: String = row.get(0)?;
+            parse_from_sql::<BindingId>(&raw, 0)
+        },
+    )
+    .optional()
+    .map_err(storage_err)
+}
+
+fn resolve_primary_channel_id(conn: &Connection) -> Result<Option<ChannelId>, TgTrunkError> {
+    conn.query_row(
+        "SELECT COALESCE(
+            (SELECT channel_id FROM sync_bindings ORDER BY created_at ASC, binding_id ASC LIMIT 1),
+            (SELECT channel_id FROM app_state WHERE singleton_id = 1),
+            (SELECT channel_id FROM channels ORDER BY channel_id ASC LIMIT 1)
+         )",
+        [],
+        |row| Ok(row.get::<_, Option<i64>>(0)?.map(ChannelId::new)),
+    )
+    .map_err(storage_err)
+}
+
+fn ensure_primary_channel_id(conn: &Connection) -> Result<ChannelId, TgTrunkError> {
+    if let Some(channel_id) = resolve_primary_channel_id(conn)? {
+        return Ok(channel_id);
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO channels (channel_id, title, last_snapshot_edit_date, last_seen_at)
+         VALUES (?1, ?2, 0, 0)",
+        params![DEFAULT_CHANNEL_ID, format!("Channel {DEFAULT_CHANNEL_ID}")],
+    )
+    .map_err(storage_err)?;
+    Ok(ChannelId::new(DEFAULT_CHANNEL_ID))
+}
+
+fn ensure_primary_binding_id(conn: &Connection) -> Result<BindingId, TgTrunkError> {
+    if let Some(binding_id) = resolve_primary_binding_id(conn)? {
+        return Ok(binding_id);
+    }
+    let channel_id = ensure_primary_channel_id(conn)?;
+    let local_root: String = conn
+        .query_row(
+            "SELECT COALESCE(sync_root, '') FROM app_state WHERE singleton_id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_err)?
+        .unwrap_or_default();
+    let paused: bool = conn
+        .query_row(
+            "SELECT paused FROM app_state WHERE singleton_id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_err)?
+        .unwrap_or(false);
+
+    conn.execute(
+        "INSERT OR IGNORE INTO sync_bindings (
+            binding_id, channel_id, local_root, remote_prefix, remote_prefix_norm,
+            sync_mode, delete_policy, paused, created_at
+         ) VALUES (?1, ?2, ?3, NULL, '', 'mirror', 'mirror', ?4, 0)",
+        params![DEFAULT_BINDING_ID, channel_id.get(), local_root, paused],
+    )
+    .map_err(storage_err)?;
+    BindingId::from_str(DEFAULT_BINDING_ID)
+        .map_err(|err| TgTrunkError::Storage(format!("invalid default binding id: {err}")))
+}
+
+pub(crate) fn upsert_synced_file_for_binding(
+    conn: &Connection,
+    binding_id: &BindingId,
+    entry: &FileEntry,
+) -> Result<(), TgTrunkError> {
+    let size_i64 = i64::try_from(entry.size).map_err(|_| {
+        TgTrunkError::Storage(format!("file size exceeds SQLite INTEGER: {}", entry.size))
+    })?;
+    conn.execute(
+        "INSERT INTO synced_files (
+            binding_id, node_id, rel_path, name, size, mtime, sha256, msg_id, remote_file_id, device_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(binding_id, node_id) DO UPDATE SET
+            rel_path = excluded.rel_path,
+            name = excluded.name,
+            size = excluded.size,
+            mtime = excluded.mtime,
+            sha256 = excluded.sha256,
+            msg_id = excluded.msg_id,
+            remote_file_id = excluded.remote_file_id,
+            device_id = excluded.device_id",
+        params![
+            binding_id.to_string(),
+            entry.node_id.to_string(),
+            entry.rel_path.as_str(),
+            entry.name,
+            size_i64,
+            entry.mtime,
+            entry.sha256.as_str(),
+            entry.msg_id.map(MessageId::get),
+            entry.remote_file_id,
+            entry.device_id.to_string(),
+        ],
+    )
+    .map_err(storage_err)?;
+    Ok(())
+}
+
+pub(crate) fn get_synced_file_by_path_for_binding(
+    conn: &Connection,
+    binding_id: &BindingId,
+    rel_path: &RelPath,
+) -> Result<Option<FileEntry>, TgTrunkError> {
+    conn.query_row(
+        "SELECT node_id, rel_path, name, size, mtime, sha256, msg_id, remote_file_id, device_id
+         FROM synced_files WHERE binding_id = ?1 AND rel_path = ?2",
+        params![binding_id.to_string(), rel_path.as_str()],
+        row_to_file_entry,
+    )
+    .optional()
+    .map_err(storage_err)
+}
+
+pub(crate) fn get_synced_file_by_node_for_binding(
+    conn: &Connection,
+    binding_id: &BindingId,
+    node_id: &NodeId,
+) -> Result<Option<FileEntry>, TgTrunkError> {
+    conn.query_row(
+        "SELECT node_id, rel_path, name, size, mtime, sha256, msg_id, remote_file_id, device_id
+         FROM synced_files WHERE binding_id = ?1 AND node_id = ?2",
+        params![binding_id.to_string(), node_id.to_string()],
+        row_to_file_entry,
+    )
+    .optional()
+    .map_err(storage_err)
+}
+
+pub(crate) fn delete_synced_file_for_binding(
+    conn: &Connection,
+    binding_id: &BindingId,
+    node_id: &NodeId,
+) -> Result<(), TgTrunkError> {
+    delete_by_binding_and_node(
+        conn,
+        "DELETE FROM synced_files WHERE binding_id = ?1 AND node_id = ?2",
+        binding_id,
+        node_id,
+    )
+}
+
+pub(crate) fn list_synced_files_for_binding(
+    conn: &Connection,
+    binding_id: &BindingId,
+) -> Result<Vec<FileEntry>, TgTrunkError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT node_id, rel_path, name, size, mtime, sha256, msg_id, remote_file_id, device_id
+             FROM synced_files WHERE binding_id = ?1 ORDER BY rel_path ASC",
+        )
+        .map_err(storage_err)?;
+    let rows = stmt
+        .query_map(params![binding_id.to_string()], row_to_file_entry)
+        .map_err(storage_err)?;
+    let mut entries = Vec::new();
+    for row in rows {
+        entries.push(row.map_err(storage_err)?);
+    }
+    Ok(entries)
+}
+
+pub(crate) fn enqueue_job_for_binding(
+    conn: &Connection,
+    binding_id: &BindingId,
+    kind: QueueJobKind,
+    node_id: Option<NodeId>,
+    rel_path: &RelPath,
+    target_msg_id: Option<MessageId>,
+) -> Result<QueueJobId, TgTrunkError> {
+    conn.execute(
+        "INSERT INTO transfer_queue (binding_id, kind, node_id, rel_path, target_msg_id)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            binding_id.to_string(),
+            job_kind_to_str(kind),
+            node_id.map(|id| id.to_string()),
+            rel_path.as_str(),
+            target_msg_id.map(MessageId::get),
+        ],
+    )
+    .map_err(storage_err)?;
+    Ok(QueueJobId::new(conn.last_insert_rowid()))
+}
+
+pub(crate) fn list_pending_jobs_for_binding(
+    conn: &Connection,
+    binding_id: &BindingId,
+) -> Result<Vec<QueueJob>, TgTrunkError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, kind, node_id, rel_path, target_msg_id, attempts, last_error
+             FROM transfer_queue WHERE binding_id = ?1 ORDER BY id ASC",
+        )
+        .map_err(storage_err)?;
+    let rows = stmt
+        .query_map(params![binding_id.to_string()], row_to_queue_job)
+        .map_err(storage_err)?;
+    let mut jobs = Vec::new();
+    for row in rows {
+        jobs.push(row.map_err(storage_err)?);
+    }
+    Ok(jobs)
+}
+
+pub(crate) fn record_job_failure_for_binding(
+    conn: &Connection,
+    binding_id: &BindingId,
+    job_id: QueueJobId,
+    error: &str,
+) -> Result<(), TgTrunkError> {
+    conn.execute(
+        "UPDATE transfer_queue
+         SET attempts = attempts + 1, last_error = ?3
+         WHERE binding_id = ?1 AND id = ?2",
+        params![binding_id.to_string(), job_id.get(), error],
+    )
+    .map_err(storage_err)?;
+    Ok(())
+}
+
+pub(crate) fn complete_job_for_binding(
+    conn: &Connection,
+    binding_id: &BindingId,
+    job_id: QueueJobId,
+) -> Result<(), TgTrunkError> {
+    conn.execute(
+        "DELETE FROM transfer_queue WHERE binding_id = ?1 AND id = ?2",
+        params![binding_id.to_string(), job_id.get()],
+    )
+    .map_err(storage_err)?;
+    Ok(())
+}
+
+pub(crate) fn save_channel_pending_meta_conn(
+    conn: &Connection,
+    channel_id: ChannelId,
+    bytes: &[u8],
+) -> Result<(), TgTrunkError> {
+    let updated = conn
+        .execute(
+            "UPDATE channels SET pending_meta = ?2 WHERE channel_id = ?1",
+            params![channel_id.get(), bytes],
+        )
+        .map_err(storage_err)?;
+    if updated == 0 {
+        return Err(TgTrunkError::NotFound(format!(
+            "channel '{channel_id}' not found"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn load_channel_pending_meta_conn(
+    conn: &Connection,
+    channel_id: ChannelId,
+) -> Result<Option<Vec<u8>>, TgTrunkError> {
+    let value: Option<Option<Vec<u8>>> = conn
+        .query_row(
+            "SELECT pending_meta FROM channels WHERE channel_id = ?1",
+            params![channel_id.get()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_err)?;
+    Ok(value.flatten())
+}
+
+pub(crate) fn clear_channel_pending_meta_conn(
+    conn: &Connection,
+    channel_id: ChannelId,
+) -> Result<(), TgTrunkError> {
+    conn.execute(
+        "UPDATE channels SET pending_meta = NULL WHERE channel_id = ?1",
+        params![channel_id.get()],
+    )
+    .map_err(storage_err)?;
+    Ok(())
+}
+
+pub(crate) fn mark_os_skipped_for_binding(
+    conn: &Connection,
+    binding_id: &BindingId,
+    node_id: &NodeId,
+    rel_path: &RelPath,
+    reason: &str,
+) -> Result<(), TgTrunkError> {
+    conn.execute(
+        "INSERT INTO os_skipped_nodes (binding_id, node_id, rel_path, reason)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(binding_id, node_id) DO UPDATE SET
+            rel_path = excluded.rel_path,
+            reason = excluded.reason",
+        params![
+            binding_id.to_string(),
+            node_id.to_string(),
+            rel_path.as_str(),
+            reason
+        ],
+    )
+    .map_err(storage_err)?;
+    Ok(())
+}
+
+pub(crate) fn clear_os_skipped_for_binding(
+    conn: &Connection,
+    binding_id: &BindingId,
+    node_id: &NodeId,
+) -> Result<(), TgTrunkError> {
+    delete_by_binding_and_node(
+        conn,
+        "DELETE FROM os_skipped_nodes WHERE binding_id = ?1 AND node_id = ?2",
+        binding_id,
+        node_id,
+    )
+}
+
+pub(crate) fn list_os_skipped_for_binding(
+    conn: &Connection,
+    binding_id: &BindingId,
+) -> Result<HashSet<NodeId>, TgTrunkError> {
+    select_node_id_set_for_binding(
+        conn,
+        "SELECT node_id FROM os_skipped_nodes WHERE binding_id = ?1",
+        binding_id,
+    )
+}
+
+pub(crate) fn mark_local_dismissed_for_binding(
+    conn: &Connection,
+    binding_id: &BindingId,
+    node_id: &NodeId,
+    rel_path: &RelPath,
+) -> Result<(), TgTrunkError> {
+    conn.execute(
+        "INSERT INTO local_dismissed_nodes (binding_id, node_id, rel_path)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(binding_id, node_id) DO UPDATE SET rel_path = excluded.rel_path",
+        params![
+            binding_id.to_string(),
+            node_id.to_string(),
+            rel_path.as_str()
+        ],
+    )
+    .map_err(storage_err)?;
+    Ok(())
+}
+
+pub(crate) fn clear_local_dismissed_for_binding(
+    conn: &Connection,
+    binding_id: &BindingId,
+    node_id: &NodeId,
+) -> Result<(), TgTrunkError> {
+    delete_by_binding_and_node(
+        conn,
+        "DELETE FROM local_dismissed_nodes WHERE binding_id = ?1 AND node_id = ?2",
+        binding_id,
+        node_id,
+    )
+}
+
+pub(crate) fn list_local_dismissed_for_binding(
+    conn: &Connection,
+    binding_id: &BindingId,
+) -> Result<HashSet<NodeId>, TgTrunkError> {
+    select_node_id_set_for_binding(
+        conn,
+        "SELECT node_id FROM local_dismissed_nodes WHERE binding_id = ?1",
+        binding_id,
+    )
+}
+
+fn delete_by_binding_and_node(
+    conn: &Connection,
+    sql: &str,
+    binding_id: &BindingId,
+    node_id: &NodeId,
+) -> Result<(), TgTrunkError> {
+    conn.execute(sql, params![binding_id.to_string(), node_id.to_string()])
+        .map_err(storage_err)?;
+    Ok(())
+}
+
+fn select_node_id_set_for_binding(
+    conn: &Connection,
+    sql: &str,
+    binding_id: &BindingId,
+) -> Result<HashSet<NodeId>, TgTrunkError> {
+    let mut stmt = conn.prepare(sql).map_err(storage_err)?;
+    let rows = stmt
+        .query_map(params![binding_id.to_string()], |row| {
+            let raw: String = row.get(0)?;
+            parse_from_sql::<NodeId>(&raw, 0)
+        })
+        .map_err(storage_err)?;
+    let mut set = HashSet::new();
+    for row in rows {
+        set.insert(row.map_err(storage_err)?);
+    }
+    Ok(set)
+}
+
+pub(crate) fn storage_err(err: rusqlite::Error) -> TgTrunkError {
     TgTrunkError::Storage(err.to_string())
 }
 
@@ -371,7 +760,7 @@ fn migration_err(err: rusqlite_migration::Error) -> TgTrunkError {
     TgTrunkError::Storage(err.to_string())
 }
 
-fn parse_from_sql<T>(raw: &str, col: usize) -> rusqlite::Result<T>
+pub(crate) fn parse_from_sql<T>(raw: &str, col: usize) -> rusqlite::Result<T>
 where
     T: FromStr,
     T::Err: std::error::Error + Send + Sync + 'static,
@@ -700,5 +1089,28 @@ mod tests {
 
         store.clear_pending_meta().expect("clear pending meta");
         assert_eq!(store.load_pending_meta().expect("load after clear"), None);
+    }
+
+    #[test]
+    fn pending_meta_written_before_app_state_moves_to_real_channel() {
+        let store = SqliteLocalStore::open_in_memory().expect("open in-memory store");
+        store
+            .save_pending_meta(b"early-delta")
+            .expect("save pending meta before pairing");
+        store
+            .save_app_state(&AppState {
+                device_id: DeviceId::new(),
+                channel_id: Some(ChannelId::new(-100999)),
+                sync_root: Some(PathBuf::from("D:/Real")),
+                checkpoint_msg_id: None,
+                last_loro_vv: None,
+                last_snapshot_edit_date: 0,
+                paused: false,
+            })
+            .expect("save app state");
+        assert_eq!(
+            store.load_pending_meta().expect("load carried meta"),
+            Some(b"early-delta".to_vec())
+        );
     }
 }
