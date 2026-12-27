@@ -2562,3 +2562,252 @@ async fn sync_once_clears_os_skipped_and_downloads_after_remote_rename() {
         "normal sync_once must clear renamed valid node from os_skipped_nodes"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fetch_node_refuses_to_overwrite_differing_local_file_and_allows_identical() {
+    use tgtrunk_model::MetadataStore;
+
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-fetch-overwrite")
+        .await
+        .expect("create channel");
+
+    let seed_dir = TempDir::new().expect("seed dir");
+    let cloud_bytes = b"cloud version bytes";
+    fs::write(seed_dir.path().join("doc.txt"), cloud_bytes).expect("write cloud file");
+    let seed_fs = LocalFs::new(seed_dir.path().to_path_buf(), Arc::new(EchoGuard::new()));
+    let sha256 = seed_fs
+        .sha256_file(&RelPath::parse("doc.txt").expect("doc rel"))
+        .expect("hash cloud file");
+
+    let seed_meta = LoroMetadataStore::new(1).expect("seed meta");
+    let seed_device = DeviceId::new();
+    let uploaded = transport
+        .upload_bytes(channel.id, cloud_bytes, "doc.txt", "seed")
+        .await
+        .expect("upload doc.txt");
+    let doc_rel = RelPath::parse("doc.txt").expect("doc rel");
+    let doc_id = NodeId::new();
+    seed_meta
+        .upsert_file(&FileEntry {
+            node_id: doc_id,
+            rel_path: doc_rel.clone(),
+            name: "doc.txt".to_owned(),
+            size: cloud_bytes.len() as u64,
+            mtime: clock.now_unix(),
+            sha256,
+            msg_id: Some(uploaded.msg_id),
+            remote_file_id: uploaded.remote_file_id.clone(),
+            device_id: seed_device,
+        })
+        .expect("upsert doc.txt");
+    seed_remote_snapshot(&transport, channel.id, &seed_meta, seed_device, &clock);
+
+    let db_dir = TempDir::new().expect("db dir");
+    let db_path = db_dir.path().join("local.db");
+    let sync_dir = TempDir::new().expect("sync dir");
+    let store_b = SqliteLocalStore::open(&db_path).expect("open store B");
+    store_b
+        .save_app_state(&AppState {
+            device_id: DeviceId::new(),
+            channel_id: Some(channel.id),
+            sync_root: Some(sync_dir.path().to_path_buf()),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            paused: false,
+        })
+        .expect("seed app_state");
+    store_b
+        .mark_local_dismissed(&doc_id, &doc_rel)
+        .expect("seed dismissed");
+    let engine_b = TgTrunkEngine::new(
+        transport.clone(),
+        LoroMetadataStore::new(2).expect("meta B"),
+        store_b,
+        LocalFs::new(sync_dir.path().to_path_buf(), Arc::new(EchoGuard::new())),
+        clock,
+        EngineConfig {
+            sync_mode: SyncMode::OnDemand,
+            ..EngineConfig::default()
+        },
+    );
+
+    // Differing unsynced local file must never be overwritten.
+    let local_bytes = b"local unsynced edits";
+    fs::write(sync_dir.path().join("doc.txt"), local_bytes).expect("write local doc.txt");
+    let err = engine_b
+        .fetch_node(doc_id)
+        .await
+        .expect_err("must refuse overwriting differing local file");
+    assert!(
+        matches!(err, TgTrunkError::InvalidState(ref msg) if msg.contains("refusing to overwrite")),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        fs::read(sync_dir.path().join("doc.txt")).expect("read doc.txt"),
+        local_bytes
+    );
+    let doc_file_id = uploaded.remote_file_id.expect("remote_file_id");
+    assert_eq!(
+        transport
+            .download_calls()
+            .iter()
+            .filter(|id| id.as_str() == doc_file_id)
+            .count(),
+        0
+    );
+
+    // Identical local file is treated as an idempotent re-sync with zero download.
+    fs::write(sync_dir.path().join("doc.txt"), cloud_bytes).expect("write matching doc.txt");
+    let fetched = engine_b
+        .fetch_node(doc_id)
+        .await
+        .expect("matching local file should succeed idempotently");
+    assert_eq!(fetched, doc_rel);
+    assert_eq!(
+        transport
+            .download_calls()
+            .iter()
+            .filter(|id| id.as_str() == doc_file_id)
+            .count(),
+        0
+    );
+    let inspect = SqliteLocalStore::open(&db_path).expect("reopen local.db");
+    assert!(
+        inspect
+            .get_synced_file_by_node(&doc_id)
+            .expect("get synced")
+            .is_some()
+    );
+    assert!(
+        !inspect
+            .list_local_dismissed()
+            .expect("list dismissed")
+            .contains(&doc_id)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_once_skips_os_invalid_remote_dir_and_child_without_transfer() {
+    use tgtrunk_model::MetadataStore;
+
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-os-skip-dir")
+        .await
+        .expect("create channel");
+
+    let seed_dir = TempDir::new().expect("seed dir");
+    let payload = b"child inside invalid dir";
+    fs::write(seed_dir.path().join("child.txt"), payload).expect("write child payload");
+    let seed_fs = LocalFs::new(seed_dir.path().to_path_buf(), Arc::new(EchoGuard::new()));
+    let sha256 = seed_fs
+        .sha256_file(&RelPath::parse("child.txt").expect("child rel"))
+        .expect("hash child");
+
+    let seed_meta = LoroMetadataStore::new(1).expect("seed meta");
+    let seed_device = DeviceId::new();
+    let dir_rel = RelPath::parse("CON").expect("dir rel");
+    let dir_id = seed_meta.upsert_dir(&dir_rel).expect("upsert CON dir");
+    let child_rel = RelPath::parse("CON/child.txt").expect("child rel");
+    let child_id = NodeId::new();
+    let uploaded = transport
+        .upload_bytes(channel.id, payload, "child.txt", "seed")
+        .await
+        .expect("upload child");
+    seed_meta
+        .upsert_file(&FileEntry {
+            node_id: child_id,
+            rel_path: child_rel,
+            name: "child.txt".to_owned(),
+            size: payload.len() as u64,
+            mtime: clock.now_unix(),
+            sha256,
+            msg_id: Some(uploaded.msg_id),
+            remote_file_id: uploaded.remote_file_id.clone(),
+            device_id: seed_device,
+        })
+        .expect("upsert CON/child.txt");
+    seed_remote_snapshot(&transport, channel.id, &seed_meta, seed_device, &clock);
+
+    let db_dir = TempDir::new().expect("db dir");
+    let db_path = db_dir.path().join("local.db");
+    let sync_dir = TempDir::new().expect("sync dir");
+    let store_b = SqliteLocalStore::open(&db_path).expect("open store B");
+    store_b
+        .save_app_state(&AppState {
+            device_id: DeviceId::new(),
+            channel_id: Some(channel.id),
+            sync_root: Some(sync_dir.path().to_path_buf()),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            paused: false,
+        })
+        .expect("seed app_state");
+    // Reject only the dir path itself to prove same-pass subtree suppression protects children.
+    let engine_b = TgTrunkEngine::new(
+        transport.clone(),
+        LoroMetadataStore::new(2).expect("meta B"),
+        store_b,
+        RejectPathFs {
+            inner: LocalFs::new(sync_dir.path().to_path_buf(), Arc::new(EchoGuard::new())),
+            rejected_rel: dir_rel.clone(),
+        },
+        clock,
+        EngineConfig::default(),
+    );
+
+    let mut events_rx = engine_b.subscribe();
+    let summary = engine_b
+        .sync_once()
+        .await
+        .expect("sync should skip invalid dir instead of aborting");
+    let events = collect_events(&mut events_rx);
+
+    assert_eq!(summary.skipped, 1);
+    assert_eq!(summary.downloaded, 0);
+    assert!(!sync_dir.path().join("CON").exists());
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, SyncEvent::Skipped { rel_path, .. } if *rel_path == dir_rel)),
+        "expected Skipped event for CON dir, got {events:?}"
+    );
+    let child_file_id = uploaded.remote_file_id.expect("child remote_file_id");
+    assert_eq!(
+        transport
+            .download_calls()
+            .iter()
+            .filter(|id| id.as_str() == child_file_id)
+            .count(),
+        0,
+        "child inside OS-invalid dir must transfer zero bytes"
+    );
+    let inspect = SqliteLocalStore::open(&db_path).expect("reopen local.db");
+    let skipped_nodes = inspect.list_os_skipped().expect("list_os_skipped");
+    assert!(
+        skipped_nodes.contains(&dir_id),
+        "OS-invalid dir node_id must be marked in os_skipped_nodes"
+    );
+    assert!(
+        !skipped_nodes.contains(&child_id),
+        "same-pass dir skip should suppress child without marking it separately"
+    );
+
+    let second = engine_b.sync_once().await.expect("second sync");
+    assert_eq!(second.downloaded, 0);
+    assert_eq!(second.deleted_remote, 0);
+    assert_eq!(
+        transport
+            .download_calls()
+            .iter()
+            .filter(|id| id.as_str() == child_file_id)
+            .count(),
+        0
+    );
+}

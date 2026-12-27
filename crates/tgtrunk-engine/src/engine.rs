@@ -524,14 +524,21 @@ where
             .iter()
             .map(|entry| (entry.rel_path.clone(), entry.clone()))
             .collect();
+        let remote_dirs_by_path: HashMap<RelPath, NodeId> = remote
+            .dirs
+            .iter()
+            .map(|entry| (entry.rel_path.clone(), entry.node_id))
+            .collect();
         let mut commits = CommitState::load(self.local_store.as_ref())?;
         let buckets = ExecutionBuckets::partition(plan.actions);
 
-        self.execute_dir_and_skip_actions(&buckets, &mut summary)?;
+        let skipped_dir_prefixes =
+            self.execute_dir_and_skip_actions(&buckets, &remote_dirs_by_path, &mut summary)?;
         self.execute_zero_byte_actions(
             &buckets,
             active.state.device_id,
             &remote_by_path,
+            &skipped_dir_prefixes,
             &mut commits,
             &mut summary,
         )?;
@@ -546,6 +553,7 @@ where
         self.execute_concurrent_downloads(
             buckets.downloads,
             &remote_by_path,
+            &skipped_dir_prefixes,
             &mut commits.pending_jobs,
             &mut summary,
         )
@@ -668,10 +676,48 @@ where
             return Err(err);
         }
 
-        let (size, mtime) = if entry.size == 0 {
+        let abs_path = self.fs.absolute_path(&entry.rel_path);
+        let existing_meta = match fs::symlink_metadata(&abs_path) {
+            Ok(meta) => Some(meta),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(TgTrunkError::Filesystem(format!(
+                    "failed to read metadata for '{}': {err}",
+                    abs_path.display()
+                )));
+            }
+        };
+
+        let mut downloaded = false;
+        let (size, mtime) = if let Some(meta) = existing_meta {
+            let target_sha = if entry.size == 0 {
+                empty_sha256()?
+            } else {
+                entry.sha256.clone()
+            };
+            let local_sha = if meta.is_file() {
+                let fs_adapter = Arc::clone(&self.fs);
+                let rel_for_hash = entry.rel_path.clone();
+                tokio::task::spawn_blocking(move || fs_adapter.sha256_file(&rel_for_hash))
+                    .await
+                    .map_err(|err| TgTrunkError::Filesystem(format!("fetch hash panicked: {err}")))?
+                    .ok()
+            } else {
+                None
+            };
+            if local_sha.as_ref() != Some(&target_sha) {
+                return Err(TgTrunkError::InvalidState(format!(
+                    "local file already exists at '{}'; refusing to overwrite unsynced changes",
+                    entry.rel_path
+                )));
+            }
+            entry.sha256 = target_sha;
+            file_size_and_mtime(&abs_path)?
+        } else if entry.size == 0 {
             self.fs.write_empty_file(&entry.rel_path)?;
             entry.sha256 = empty_sha256()?;
-            file_size_and_mtime(&self.fs.absolute_path(&entry.rel_path))?
+            downloaded = true;
+            file_size_and_mtime(&abs_path)?
         } else {
             if entry.msg_id.is_none() {
                 return Err(TgTrunkError::Transport(format!(
@@ -679,6 +725,7 @@ where
                     entry.rel_path
                 )));
             }
+            downloaded = true;
             download_commit_and_cleanup(
                 Arc::clone(&self.transport),
                 Arc::clone(&self.fs),
@@ -695,7 +742,7 @@ where
         self.upsert_synced_file_replacing_path(&entry)?;
         self.local_store.clear_local_dismissed(&entry.node_id)?;
         self.local_store.clear_os_skipped(&entry.node_id)?;
-        if let Some(msg_id) = entry.msg_id {
+        if downloaded && let Some(msg_id) = entry.msg_id {
             self.emit(SyncEvent::Downloaded {
                 rel_path: entry.rel_path.clone(),
                 msg_id,
@@ -1243,9 +1290,32 @@ where
     fn execute_dir_and_skip_actions(
         &self,
         buckets: &ExecutionBuckets,
+        remote_dirs_by_path: &HashMap<RelPath, NodeId>,
         summary: &mut SyncSummary,
-    ) -> Result<(), TgTrunkError> {
+    ) -> Result<Vec<RelPath>, TgTrunkError> {
+        let mut skipped_dir_prefixes = Vec::new();
         for rel_path in &buckets.create_local_dirs {
+            if is_under_dir_prefix(rel_path, &skipped_dir_prefixes) {
+                continue;
+            }
+            if let Some(&dir_node_id) = remote_dirs_by_path.get(rel_path) {
+                if !self.ensure_valid_remote_path(dir_node_id, rel_path, summary)? {
+                    skipped_dir_prefixes.push(rel_path.clone());
+                    continue;
+                }
+            } else if let Err(err) = self.fs.validate_rel_path(rel_path) {
+                let reason = err.to_string();
+                summary.skipped += 1;
+                summary
+                    .warnings
+                    .push(format!("skipped '{rel_path}': {reason}"));
+                self.emit(SyncEvent::Skipped {
+                    rel_path: rel_path.clone(),
+                    reason,
+                });
+                skipped_dir_prefixes.push(rel_path.clone());
+                continue;
+            }
             self.fs.create_dir_all(rel_path)?;
         }
         for rel_path in &buckets.create_remote_dirs {
@@ -1259,7 +1329,7 @@ where
                 reason: format!("file size {size} bytes exceeds {limit}-byte Telegram limit"),
             });
         }
-        Ok(())
+        Ok(skipped_dir_prefixes)
     }
 
     fn execute_zero_byte_actions(
@@ -1267,6 +1337,7 @@ where
         buckets: &ExecutionBuckets,
         device_id: DeviceId,
         remote_by_path: &HashMap<RelPath, FileEntry>,
+        skipped_dir_prefixes: &[RelPath],
         commits: &mut CommitState,
         summary: &mut SyncSummary,
     ) -> Result<(), TgTrunkError> {
@@ -1304,7 +1375,9 @@ where
         }
 
         for (node_id, rel_path) in &buckets.write_zero_byte {
-            if !self.ensure_valid_remote_path(*node_id, rel_path, summary)? {
+            if is_under_dir_prefix(rel_path, skipped_dir_prefixes)
+                || !self.ensure_valid_remote_path(*node_id, rel_path, summary)?
+            {
                 continue;
             }
             self.fs.write_empty_file(rel_path)?;
@@ -1489,6 +1562,7 @@ where
         &self,
         actions: Vec<SyncAction>,
         remote_by_path: &HashMap<RelPath, FileEntry>,
+        skipped_dir_prefixes: &[RelPath],
         pending_jobs: &mut PendingJobCache,
         summary: &mut SyncSummary,
     ) -> Result<(), TgTrunkError> {
@@ -1510,7 +1584,9 @@ where
                 ));
                 continue;
             };
-            if !self.ensure_valid_remote_path(node_id, &rel_path, summary)? {
+            if is_under_dir_prefix(&rel_path, skipped_dir_prefixes)
+                || !self.ensure_valid_remote_path(node_id, &rel_path, summary)?
+            {
                 continue;
             }
             let job_id = pending_jobs.enqueue_if_absent(
@@ -2296,6 +2372,18 @@ fn split_file_name(file_name: &str) -> (&str, Option<&str>) {
         Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
         _ => (file_name, None),
     }
+}
+
+fn is_under_dir_prefix(path: &RelPath, prefixes: &[RelPath]) -> bool {
+    let path_str = path.as_str();
+    prefixes.iter().any(|prefix| {
+        let prefix_str = prefix.as_str();
+        // Segment-boundary check prevents "CON" from suppressing sibling "CONTROL".
+        path_str == prefix_str
+            || path_str
+                .strip_prefix(prefix_str)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 fn empty_sha256() -> Result<Sha256Hex, TgTrunkError> {
