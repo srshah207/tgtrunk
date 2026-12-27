@@ -10,13 +10,13 @@ use tgtrunk_model::{
     AppState, CaptionV1, ChannelId, Clock, DeletePolicy, DeviceId, FileEntry, FileSystem,
     LocalStore, MessageId, MetadataStore, NodeId, QueueJobId, QueueJobKind, RelPath, RemoteMessage,
     RemoteUpdate, Sha256Hex, SnapshotCaptionV1, SyncEvent, SyncMode, SyncSide, TgTrunkError,
-    Transport, TreeSnapshot,
+    TransferProgress, Transport, TreeSnapshot,
 };
 use tgtrunk_sync::{
     LocalFileInput, LocalState, MAX_FILE_BYTES_FREE, MAX_FILE_BYTES_PREMIUM, PlanOptions,
     SyncAction, plan_sync,
 };
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
@@ -716,7 +716,8 @@ where
         let snapshot_changed = pinned_msg_id.is_some()
             && (active.state.checkpoint_msg_id != pinned_msg_id
                 || active.state.last_snapshot_edit_date != last_snapshot_edit_date);
-        let baseline_missing = pinned_msg_id.is_some() && active.state.last_loro_vv.is_none();
+        let baseline_missing =
+            pinned_msg_id.is_some() && !meta_unsent && active.state.last_loro_vv.is_none();
         let replayed_remote_only = pinned_msg_id.is_some()
             && !meta_unsent
             && active.state.last_loro_vv.as_deref() != Some(pre_mutation_vv.as_slice());
@@ -932,7 +933,7 @@ where
     async fn read_and_remove_staged(&self, remote_file_id: &str) -> Result<Vec<u8>, TgTrunkError> {
         let staged_path = self
             .transport
-            .download_to_staging(remote_file_id, None)
+            .download_to_staging(remote_file_id, None, None)
             .await?;
         let read_res = fs::read(&staged_path).map_err(|err| {
             TgTrunkError::Filesystem(format!(
@@ -1262,6 +1263,7 @@ where
             }
             let transport = Arc::clone(&self.transport);
             let fs_adapter = Arc::clone(&self.fs);
+            let events = self.events.clone();
             join_set.spawn(async move {
                 let file_name = file_name_of(&item.rel_path);
                 let caption = CaptionV1 {
@@ -1275,9 +1277,18 @@ where
                 }
                 .encode();
                 let abs_path = fs_adapter.absolute_path(&item.rel_path);
+                let (progress_tx, progress_handle) =
+                    spawn_progress_forwarder(events, item.rel_path.clone());
                 let result = transport
-                    .upload_document(channel_id, &abs_path, &file_name, &caption)
+                    .upload_document(
+                        channel_id,
+                        &abs_path,
+                        &file_name,
+                        &caption,
+                        Some(progress_tx),
+                    )
                     .await;
+                let _ = progress_handle.await;
                 (item, file_name, result)
             });
         }
@@ -1400,10 +1411,12 @@ where
             }
             let transport = Arc::clone(&self.transport);
             let fs_adapter = Arc::clone(&self.fs);
+            let events = self.events.clone();
             join_set.spawn(async move {
                 let res = download_commit_and_cleanup(
                     transport,
                     fs_adapter,
+                    events,
                     item.remote_entry.rel_path.clone(),
                     item.remote_file_id.clone(),
                     item.sha256.clone(),
@@ -1485,6 +1498,7 @@ where
                     download_commit_and_cleanup(
                         Arc::clone(&self.transport),
                         Arc::clone(&self.fs),
+                        self.events.clone(),
                         rel_path.clone(),
                         remote_file_id.clone(),
                         remote_sha256.clone(),
@@ -1595,11 +1609,20 @@ where
                     path: Some(conflict_path.clone()),
                 }
                 .encode();
-                let uploaded = match self
+                let (progress_tx, progress_handle) =
+                    spawn_progress_forwarder(self.events.clone(), conflict_path.clone());
+                let upload_res = self
                     .transport
-                    .upload_document(channel_id, &conflict_abs, &conflict_name, &caption)
-                    .await
-                {
+                    .upload_document(
+                        channel_id,
+                        &conflict_abs,
+                        &conflict_name,
+                        &caption,
+                        Some(progress_tx),
+                    )
+                    .await;
+                let _ = progress_handle.await;
+                let uploaded = match upload_res {
                     Ok(msg) => msg,
                     Err(err) => {
                         let message =
@@ -1760,8 +1783,8 @@ where
         summary: &mut SyncSummary,
     ) -> Result<(), TgTrunkError> {
         if has_unsent_metadata {
-            if pinned_msg_id.is_none() {
-                // Fresh channel: write and pin snapshot.loro immediately so peers can join on sync #1.
+            if pinned_msg_id.is_none() || state.last_loro_vv.is_none() {
+                // Fresh channel or unsent first-sync metadata: publish merged snapshot.loro immediately.
                 self.write_snapshot_checkpoint(
                     channel_id,
                     state,
@@ -1994,9 +2017,27 @@ where
     }
 }
 
+fn spawn_progress_forwarder(
+    events: broadcast::Sender<SyncEvent>,
+    rel_path: RelPath,
+) -> (mpsc::Sender<TransferProgress>, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = mpsc::channel::<TransferProgress>(4);
+    let handle = tokio::spawn(async move {
+        while let Some(progress) = rx.recv().await {
+            let _ = events.send(SyncEvent::Progress {
+                rel_path: rel_path.clone(),
+                done: progress.done,
+                total: progress.total,
+            });
+        }
+    });
+    (tx, handle)
+}
+
 async fn download_commit_and_cleanup<T: Transport, F: FileSystem + 'static>(
     transport: Arc<T>,
     fs_adapter: Arc<F>,
+    events: broadcast::Sender<SyncEvent>,
     rel_path: RelPath,
     remote_file_id: Option<String>,
     expected_sha256: Sha256Hex,
@@ -2004,7 +2045,12 @@ async fn download_commit_and_cleanup<T: Transport, F: FileSystem + 'static>(
     let remote_file_id = remote_file_id.ok_or_else(|| {
         TgTrunkError::Transport(format!("missing remote_file_id for '{rel_path}'"))
     })?;
-    let staged_path = transport.download_to_staging(&remote_file_id, None).await?;
+    let (progress_tx, progress_handle) = spawn_progress_forwarder(events, rel_path.clone());
+    let staged_res = transport
+        .download_to_staging(&remote_file_id, None, Some(progress_tx))
+        .await;
+    let _ = progress_handle.await;
+    let staged_path = staged_res?;
     let staged_for_commit = staged_path.clone();
     let rel_for_commit = rel_path.clone();
     let fs_for_commit = Arc::clone(&fs_adapter);

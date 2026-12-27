@@ -330,6 +330,60 @@ mod tests {
         assert!(!saw_part, "watcher must ignore .tgtrunk-part files");
     }
 
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn watch_suppresses_committed_echo_and_emits_subsequent_edit() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).expect("create root");
+        let staged = dir.path().join("staged.bin");
+        fs::write(&staged, b"synced bytes").expect("write staged");
+        let expected_hash = sha256_path(&staged).expect("hash staged");
+
+        let fs_adapter = LocalFs::new(root.clone(), Arc::new(EchoGuard::new()));
+        let mut rx = fs_adapter
+            .watch(Duration::from_millis(50))
+            .expect("watch should start");
+
+        // Let the OS watcher finish subscribing before committing.
+        std::thread::sleep(Duration::from_millis(100));
+        let rel = RelPath::parse("echo.txt").expect("valid relpath");
+        fs_adapter
+            .commit_staged_file(&staged, &rel, &expected_hash)
+            .expect("commit_staged_file");
+
+        let echo_deadline = Instant::now() + Duration::from_millis(350);
+        while Instant::now() < echo_deadline {
+            match rx.try_recv() {
+                Ok(batch) => assert!(
+                    !batch.iter().any(|p| p == &rel),
+                    "watcher must suppress echo for committed echo.txt, got {batch:?}"
+                ),
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+
+        fs::write(root.join("echo.txt"), b"user edited bytes").expect("overwrite echo.txt");
+        let edit_deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_edit = false;
+        while Instant::now() < edit_deadline && !saw_edit {
+            match rx.try_recv() {
+                Ok(batch) => {
+                    if batch.iter().any(|p| p == &rel) {
+                        saw_edit = true;
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+
+        drop(rx);
+        assert!(
+            saw_edit,
+            "watcher must emit event after different content overwrites file"
+        );
+    }
+
     #[test]
     fn dir_empty_file_rename_and_remove_work_end_to_end() {
         let dir = TempDir::new().expect("temp dir");

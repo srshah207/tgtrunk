@@ -10,7 +10,8 @@ use tokio::sync::{broadcast, mpsc};
 use crate::error::TgTrunkError;
 use crate::types::{
     AppState, ChannelId, ChannelSummary, FileEntry, MessageId, NodeId, QueueJob, QueueJobId,
-    QueueJobKind, RelPath, RemoteMessage, RemoteUpdate, ScanResult, Sha256Hex, TreeSnapshot,
+    QueueJobKind, RelPath, RemoteMessage, RemoteUpdate, ScanResult, Sha256Hex, TransferProgress,
+    TreeSnapshot,
 };
 
 /// Remote channel transport port (implemented by `tgtrunk-transport-tdlib` and test fakes).
@@ -35,6 +36,7 @@ pub trait Transport: Send + Sync {
         path: &Path,
         file_name: &str,
         caption: &str,
+        progress: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<RemoteMessage, TgTrunkError>;
     async fn upload_bytes(
         &self,
@@ -57,6 +59,7 @@ pub trait Transport: Send + Sync {
         &self,
         remote_file_id: &str,
         file_id: Option<i32>,
+        progress: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<PathBuf, TgTrunkError>;
     /// Deletes a staged cache copy; adapters must refuse paths outside their staging directory.
     async fn remove_staged_file(&self, staged_path: &Path) -> Result<(), TgTrunkError>;

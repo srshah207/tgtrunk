@@ -12,15 +12,14 @@ use std::io::ErrorKind;
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::path::Path;
 use std::path::PathBuf;
-#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
-use std::sync::Mutex;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+use std::sync::{Arc, Mutex};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::thread;
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use async_trait::async_trait;
@@ -31,14 +30,14 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tdlib_rs::enums::{
     AuthorizationState, Chat as ChatEnum, ChatList, ChatType, Chats as ChatsEnum, File as FileEnum,
-    InputFile, InputMessageContent, Message as MessageEnum, MessageContent,
+    InputFile, InputMessageContent, LogStream, Message as MessageEnum, MessageContent,
     Messages as MessagesEnum, Update, User as UserEnum,
 };
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tdlib_rs::functions;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tdlib_rs::types::{
-    Error as TdError, FormattedText, InputFileLocal, InputMessageDocument, Message,
+    Error as TdError, FormattedText, InputFileLocal, InputMessageDocument, LogStreamFile, Message,
 };
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tempfile::TempDir;
@@ -46,11 +45,11 @@ use tgtrunk_model::TgTrunkError;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tgtrunk_model::{ChannelId, ChannelSummary, RemoteUpdate, Transport};
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
-use tgtrunk_model::{MessageId, RemoteMessage};
+use tgtrunk_model::{MessageId, RemoteMessage, TransferProgress};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tokio::sync::broadcast;
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 const TDLIB_DB_KEY_BYTES: usize = 32;
@@ -70,6 +69,10 @@ const MAX_CHATS_LIMIT: i32 = HISTORY_PAGE_LIMIT * (MAX_CHAT_LOAD_BATCHES as i32)
 const TDLIB_DOWNLOAD_PRIORITY_MAX: i32 = 32;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 const TDLIB_NOT_FOUND_CODE: i32 = 404;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+const TDLIB_LOG_MAX_BYTES: i64 = 10 * 1024 * 1024;
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
 
 /// Configuration needed to start a TDLib client session without embedding secrets in code.
 #[derive(Clone, PartialEq, Eq)]
@@ -260,6 +263,285 @@ struct StagedFileRegistry {
 }
 
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+struct ProgressEntry {
+    token: u64,
+    tx: mpsc::Sender<TransferProgress>,
+    file_id: Option<i32>,
+    last_emit: Option<Instant>,
+    completed_sent: bool,
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[derive(Default)]
+struct TransferProgressState {
+    next_token: u64,
+    uploads: HashMap<PathBuf, ProgressEntry>,
+    downloads: HashMap<String, ProgressEntry>,
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+enum ProgressKey {
+    Upload(PathBuf),
+    Download(String),
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+struct ProgressGuard {
+    registry: Arc<TransferProgressRegistry>,
+    key: ProgressKey,
+    token: u64,
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+impl Drop for ProgressGuard {
+    fn drop(&mut self) {
+        self.registry.remove(&self.key, self.token);
+    }
+}
+
+/// Maps active uploads (by local path) and downloads (by `remote_file_id`) to non-blocking progress senders.
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[derive(Default)]
+struct TransferProgressRegistry {
+    state: Mutex<TransferProgressState>,
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+impl TransferProgressRegistry {
+    fn register_upload(
+        self: &Arc<Self>,
+        path: &Path,
+        tx: mpsc::Sender<TransferProgress>,
+    ) -> ProgressGuard {
+        let key = normalize_progress_path(path);
+        let token = match self.state.lock() {
+            Ok(mut state) => {
+                let token = state.next_token;
+                state.next_token += 1;
+                state.uploads.insert(
+                    key.clone(),
+                    ProgressEntry {
+                        token,
+                        tx,
+                        file_id: None,
+                        last_emit: None,
+                        completed_sent: false,
+                    },
+                );
+                token
+            }
+            Err(_) => {
+                tracing::warn!("TDLib transfer progress registry lock poisoned");
+                0
+            }
+        };
+        ProgressGuard {
+            registry: Arc::clone(self),
+            key: ProgressKey::Upload(key),
+            token,
+        }
+    }
+
+    fn register_download(
+        self: &Arc<Self>,
+        remote_file_id: &str,
+        tx: mpsc::Sender<TransferProgress>,
+    ) -> ProgressGuard {
+        let key = remote_file_id.to_owned();
+        let token = match self.state.lock() {
+            Ok(mut state) => {
+                let token = state.next_token;
+                state.next_token += 1;
+                state.downloads.insert(
+                    key.clone(),
+                    ProgressEntry {
+                        token,
+                        tx,
+                        file_id: None,
+                        last_emit: None,
+                        completed_sent: false,
+                    },
+                );
+                token
+            }
+            Err(_) => {
+                tracing::warn!("TDLib transfer progress registry lock poisoned");
+                0
+            }
+        };
+        ProgressGuard {
+            registry: Arc::clone(self),
+            key: ProgressKey::Download(key),
+            token,
+        }
+    }
+
+    fn remove(&self, key: &ProgressKey, token: u64) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        match key {
+            ProgressKey::Upload(path) => {
+                if state.uploads.get(path).is_some_and(|e| e.token == token) {
+                    state.uploads.remove(path);
+                }
+            }
+            ProgressKey::Download(remote_id) => {
+                if state
+                    .downloads
+                    .get(remote_id)
+                    .is_some_and(|e| e.token == token)
+                {
+                    state.downloads.remove(remote_id);
+                }
+            }
+        }
+    }
+
+    fn record_upload_progress(
+        &self,
+        local_path: &Path,
+        file_id: i32,
+        done: u64,
+        total: u64,
+        is_completed: bool,
+        now: Instant,
+    ) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let normalized = normalize_progress_path(local_path);
+        let matched_key = if state.uploads.contains_key(&normalized) {
+            Some(normalized)
+        } else if normalized != local_path && state.uploads.contains_key(local_path) {
+            Some(local_path.to_path_buf())
+        } else {
+            None
+        };
+        if let Some(key) = matched_key
+            && let Some(entry) = state.uploads.get_mut(&key)
+            && !maybe_emit_progress(entry, file_id, done, total, is_completed, now)
+        {
+            state.uploads.remove(&key);
+        }
+    }
+
+    fn record_download_progress(
+        &self,
+        remote_file_id: &str,
+        file_id: i32,
+        done: u64,
+        total: u64,
+        is_completed: bool,
+        now: Instant,
+    ) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if let Some(entry) = state.downloads.get_mut(remote_file_id)
+            && !maybe_emit_progress(entry, file_id, done, total, is_completed, now)
+        {
+            state.downloads.remove(remote_file_id);
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    fn on_file_update(&self, file: &tdlib_rs::types::File) {
+        let total_raw = if file.size > 0 {
+            file.size
+        } else {
+            file.expected_size
+        };
+        let total = u64::try_from(total_raw.max(0)).unwrap_or(0);
+        let now = Instant::now();
+
+        if !file.local.path.is_empty()
+            && (file.remote.is_uploading_active
+                || file.remote.is_uploading_completed
+                || file.remote.uploaded_size > 0)
+        {
+            let uploaded = u64::try_from(file.remote.uploaded_size.max(0)).unwrap_or(0);
+            self.record_upload_progress(
+                Path::new(&file.local.path),
+                file.id,
+                uploaded,
+                total,
+                file.remote.is_uploading_completed,
+                now,
+            );
+        }
+
+        if !file.remote.id.is_empty()
+            && (file.local.is_downloading_active
+                || file.local.is_downloading_completed
+                || file.local.downloaded_size > 0)
+        {
+            let downloaded = u64::try_from(file.local.downloaded_size.max(0)).unwrap_or(0);
+            self.record_download_progress(
+                &file.remote.id,
+                file.id,
+                downloaded,
+                total,
+                file.local.is_downloading_completed,
+                now,
+            );
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn normalize_progress_path(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn maybe_emit_progress(
+    entry: &mut ProgressEntry,
+    file_id: i32,
+    done: u64,
+    total: u64,
+    is_completed: bool,
+    now: Instant,
+) -> bool {
+    let effective_done = if is_completed && total > 0 {
+        total
+    } else {
+        done
+    };
+    if total == 0 && effective_done == 0 {
+        return true;
+    }
+    let is_final = is_completed || (total > 0 && effective_done >= total);
+    if is_final && entry.completed_sent {
+        return true;
+    }
+    // Throttle intermediate ticks per file_id so high-rate TDLib updates never starve the recv loop.
+    if !is_final
+        && entry.file_id == Some(file_id)
+        && entry
+            .last_emit
+            .is_some_and(|prev| now.saturating_duration_since(prev) < PROGRESS_THROTTLE)
+    {
+        return true;
+    }
+    match entry.tx.try_send(TransferProgress {
+        done: effective_done,
+        total,
+    }) {
+        Ok(()) => {
+            entry.file_id = Some(file_id);
+            entry.last_emit = Some(now);
+            if is_final {
+                entry.completed_sent = true;
+            }
+            true
+        }
+        Err(mpsc::error::TrySendError::Full(_)) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 impl StagedFileRegistry {
     fn register(&self, path: PathBuf, file_id: i32) {
         let Ok(mut guard) = self.entries.lock() else {
@@ -311,6 +593,7 @@ pub struct TdlibTransport {
     pending_sends: Arc<PendingSends>,
     current_auth: Arc<Mutex<Option<AuthorizationState>>>,
     staged_files: StagedFileRegistry,
+    progress: Arc<TransferProgressRegistry>,
 }
 
 /// Unsupported-OS placeholder for targets without a prebuilt `libtdjson` yet.
@@ -384,6 +667,7 @@ impl TdlibTransport {
         let (auth_tx, _) = broadcast::channel(32);
         let pending_sends = Arc::new(PendingSends::default());
         let current_auth = Arc::new(Mutex::new(None));
+        let progress = Arc::new(TransferProgressRegistry::default());
 
         let recv_handle = match spawn_receive_thread(
             client_id,
@@ -392,6 +676,7 @@ impl TdlibTransport {
             auth_tx.clone(),
             Arc::clone(&pending_sends),
             Arc::clone(&current_auth),
+            Arc::clone(&progress),
         ) {
             Ok(handle) => handle,
             Err(err) => {
@@ -411,6 +696,7 @@ impl TdlibTransport {
             pending_sends,
             current_auth,
             staged_files: StagedFileRegistry::default(),
+            progress,
         };
 
         let init_res = initialize_client(
@@ -475,8 +761,10 @@ impl TdlibTransport {
         channel_id: ChannelId,
         path: &Path,
         caption: &str,
+        progress: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<RemoteMessage, TgTrunkError> {
         self.pending_sends.ensure_open()?;
+        let _progress_guard = progress.map(|tx| self.progress.register_upload(path, tx));
         let content = document_input_content(path, caption);
         let MessageEnum::Message(sent) =
             functions::send_message(channel_id.get(), None, None, None, content, self.client_id)
@@ -508,6 +796,15 @@ impl Drop for ClosePendingOnExit {
     }
 }
 
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub(crate) fn tdlib_log_path(db_dir: &Path) -> PathBuf {
+    let parent = db_dir
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(db_dir);
+    parent.join("tdlib.log")
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 async fn initialize_client(
     client_id: i32,
@@ -516,6 +813,27 @@ async fn initialize_client(
     db_encryption_key_b64: String,
     device_model: &str,
 ) -> Result<(), TgTrunkError> {
+    // Redirect TDLib C++ logs away from stderr/TUI before lowering verbosity.
+    let log_path = tdlib_log_path(&cfg.db_dir);
+    if let Some(parent) = log_path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|err| {
+            TgTrunkError::Filesystem(format!(
+                "failed to create TDLib log dir '{}': {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    functions::set_log_stream(
+        LogStream::File(LogStreamFile {
+            path: log_path.to_string_lossy().into_owned(),
+            max_file_size: TDLIB_LOG_MAX_BYTES,
+            redirect_stderr: false,
+        }),
+        client_id,
+    )
+    .await
+    .map_err(|err| map_tdlib_error("set_log_stream", err))?;
+
     // TDLib requires at least one request before emitting updates for a new client.
     functions::set_log_verbosity_level(1, client_id)
         .await
@@ -584,6 +902,7 @@ fn spawn_receive_thread(
     auth_tx: broadcast::Sender<AuthorizationState>,
     pending_sends: Arc<PendingSends>,
     current_auth: Arc<Mutex<Option<AuthorizationState>>>,
+    progress: Arc<TransferProgressRegistry>,
 ) -> Result<thread::JoinHandle<()>, TgTrunkError> {
     thread::Builder::new()
         .name("tgtrunk-tdlib-recv".to_owned())
@@ -632,6 +951,9 @@ fn spawn_receive_thread(
                         close_pending
                             .0
                             .resolve_deleted(deleted.chat_id, &deleted.message_ids);
+                    }
+                    Update::File(file_update) => {
+                        progress.on_file_update(&file_update.file);
                     }
                     _ => {}
                 }
@@ -778,9 +1100,11 @@ impl Transport for TdlibTransport {
         // Ignored intentionally: TDLib preserves `path`'s basename for raw uploaded filenames.
         _file_name: &str,
         caption: &str,
+        progress: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<RemoteMessage, TgTrunkError> {
         // Pass user file directly via `InputFile::Local` so bytes are never copied or edited in place.
-        self.send_document_and_wait(channel_id, path, caption).await
+        self.send_document_and_wait(channel_id, path, caption, progress)
+            .await
     }
 
     async fn upload_bytes(
@@ -791,7 +1115,7 @@ impl Transport for TdlibTransport {
         caption: &str,
     ) -> Result<RemoteMessage, TgTrunkError> {
         let (_temp_dir, temp_path) = stage_temp_bytes_in_dir(&self.files_dir, bytes, file_name)?;
-        self.send_document_and_wait(channel_id, &temp_path, caption)
+        self.send_document_and_wait(channel_id, &temp_path, caption, None)
             .await
     }
 
@@ -817,7 +1141,10 @@ impl Transport for TdlibTransport {
         &self,
         remote_file_id: &str,
         file_id: Option<i32>,
+        progress: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<PathBuf, TgTrunkError> {
+        let _progress_guard =
+            progress.map(|tx| self.progress.register_download(remote_file_id, tx));
         let resolved_file_id = match file_id {
             Some(id) => id,
             None => {
@@ -1291,6 +1618,152 @@ mod tests {
 
         drop(temp_guard);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn tdlib_log_path_places_log_beside_db_dir() {
+        assert_eq!(
+            tdlib_log_path(Path::new("/app/tdlib/db")),
+            PathBuf::from("/app/tdlib/tdlib.log")
+        );
+        assert_eq!(
+            tdlib_log_path(Path::new("db")),
+            PathBuf::from("db/tdlib.log")
+        );
+    }
+
+    #[test]
+    fn transfer_progress_registry_matches_paths_and_remote_ids_with_throttle_and_cleanup() {
+        let registry = Arc::new(TransferProgressRegistry::default());
+        let base = Instant::now();
+
+        // Upload matching via normalized relative path, throttling, and completion flush.
+        let (up_tx, mut up_rx) = mpsc::channel(8);
+        let rel_upload = Path::new("sync-dir/video.mp4");
+        let abs_upload = std::path::absolute(rel_upload).expect("absolute path");
+        let up_guard = registry.register_upload(rel_upload, up_tx);
+
+        registry.record_upload_progress(&abs_upload, 7, 100, 1000, false, base);
+        registry.record_upload_progress(
+            &abs_upload,
+            7,
+            200,
+            1000,
+            false,
+            base + Duration::from_millis(40),
+        );
+        registry.record_upload_progress(
+            &abs_upload,
+            7,
+            500,
+            1000,
+            false,
+            base + Duration::from_millis(120),
+        );
+        // Completion flushes immediately even inside the 100ms throttle window.
+        registry.record_upload_progress(
+            &abs_upload,
+            7,
+            1000,
+            1000,
+            true,
+            base + Duration::from_millis(130),
+        );
+        // Duplicate completion is suppressed.
+        registry.record_upload_progress(
+            &abs_upload,
+            7,
+            1000,
+            1000,
+            true,
+            base + Duration::from_millis(250),
+        );
+
+        let mut up_events = Vec::new();
+        while let Ok(ev) = up_rx.try_recv() {
+            up_events.push(ev);
+        }
+        assert_eq!(
+            up_events,
+            vec![
+                TransferProgress {
+                    done: 100,
+                    total: 1000
+                },
+                TransferProgress {
+                    done: 500,
+                    total: 1000
+                },
+                TransferProgress {
+                    done: 1000,
+                    total: 1000
+                },
+            ]
+        );
+
+        // RAII drop removes upload entry so future updates do not emit.
+        drop(up_guard);
+        registry.record_upload_progress(
+            &abs_upload,
+            8,
+            100,
+            1000,
+            false,
+            base + Duration::from_secs(1),
+        );
+        assert!(up_rx.try_recv().is_err());
+
+        // Download matching by remote_file_id, throttling, completion flush, and RAII drop.
+        let (dl_tx, mut dl_rx) = mpsc::channel(8);
+        let dl_guard = registry.register_download("remote-xyz", dl_tx);
+        registry.record_download_progress("other-id", 9, 50, 500, false, base);
+        assert!(dl_rx.try_recv().is_err());
+
+        registry.record_download_progress("remote-xyz", 9, 50, 500, false, base);
+        registry.record_download_progress(
+            "remote-xyz",
+            9,
+            250,
+            500,
+            false,
+            base + Duration::from_millis(50),
+        );
+        registry.record_download_progress(
+            "remote-xyz",
+            9,
+            500,
+            500,
+            false,
+            base + Duration::from_millis(60),
+        );
+        let mut dl_events = Vec::new();
+        while let Ok(ev) = dl_rx.try_recv() {
+            dl_events.push(ev);
+        }
+        assert_eq!(
+            dl_events,
+            vec![
+                TransferProgress {
+                    done: 50,
+                    total: 500
+                },
+                TransferProgress {
+                    done: 500,
+                    total: 500
+                },
+            ]
+        );
+
+        drop(dl_guard);
+        registry.record_download_progress(
+            "remote-xyz",
+            10,
+            100,
+            500,
+            false,
+            base + Duration::from_secs(1),
+        );
+        assert!(dl_rx.try_recv().is_err());
     }
 
     #[test]

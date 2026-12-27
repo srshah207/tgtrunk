@@ -1517,3 +1517,201 @@ async fn watch_filters_unrelated_channel_updates_and_shuts_down_on_cancel() {
         .expect("watch task join")
         .expect("watch returns Ok(())");
 }
+
+#[tokio::test]
+async fn first_sync_checkpoint_failure_merges_with_peer_snapshot_on_retry() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-first-sync-race")
+        .await
+        .expect("create channel");
+
+    let db_dir = TempDir::new().expect("create db dir");
+    let db_path = db_dir.path().join("local.db");
+    let dir_a = TempDir::new().expect("create device A sync root");
+    let store_a = SqliteLocalStore::open(&db_path).expect("open store A");
+    store_a
+        .save_app_state(&AppState {
+            device_id: DeviceId::new(),
+            channel_id: Some(channel.id),
+            sync_root: Some(dir_a.path().to_path_buf()),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            paused: false,
+        })
+        .expect("seed app_state A");
+    let meta_a = LoroMetadataStore::new(1).expect("meta A");
+    let fs_a = LocalFs::new(dir_a.path().to_path_buf(), Arc::new(EchoGuard::new()));
+    let engine_a = TgTrunkEngine::new(
+        transport.clone(),
+        meta_a,
+        store_a,
+        fs_a,
+        clock.clone(),
+        EngineConfig::default(),
+    );
+
+    fs::write(dir_a.path().join("a.txt"), b"from device A").expect("write a.txt");
+    transport.fail_next_upload_bytes(1);
+    assert!(
+        engine_a.sync_once().await.is_err(),
+        "first checkpoint snapshot upload failure must return Err"
+    );
+
+    // Confirm exact race precondition: unsent pending_meta persisted with no baseline VV yet.
+    let inspect_store = SqliteLocalStore::open(&db_path).expect("reopen store A");
+    assert!(
+        inspect_store
+            .load_app_state()
+            .expect("load state")
+            .expect("state exists")
+            .last_loro_vv
+            .is_none(),
+        "last_loro_vv must remain None after failed first checkpoint"
+    );
+    assert!(
+        inspect_store
+            .load_pending_meta()
+            .expect("load pending_meta")
+            .is_some(),
+        "pending_meta must be retained after failed first checkpoint"
+    );
+
+    // Peer uploads b.txt and pins snapshot.loro first.
+    let dev_b = DeviceFixture::new(
+        2,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+    dev_b.write_file("b.txt", b"from device B");
+    dev_b
+        .engine
+        .sync_once()
+        .await
+        .expect("device B pins snapshot");
+
+    // Device A retries sync_once(): pinned snapshot must merge both a.txt and b.txt.
+    engine_a.sync_once().await.expect("device A retry sync");
+
+    assert!(
+        inspect_store
+            .load_pending_meta()
+            .expect("load pending_meta after retry")
+            .is_none(),
+        "pending_meta must be cleared after merged snapshot is published"
+    );
+    assert!(
+        inspect_store
+            .load_app_state()
+            .expect("load state after retry")
+            .expect("state exists")
+            .last_loro_vv
+            .is_some(),
+        "last_loro_vv must be recorded after merged snapshot is published"
+    );
+    assert_eq!(
+        fs::read(dir_a.path().join("a.txt")).expect("read A a.txt"),
+        b"from device A"
+    );
+    assert_eq!(
+        fs::read(dir_a.path().join("b.txt")).expect("read A b.txt"),
+        b"from device B"
+    );
+
+    // Fresh Device C joining from the pinned snapshot must receive both files.
+    let dev_c = DeviceFixture::new(3, transport, clock, channel.id, EngineConfig::default());
+    let summary_c = dev_c.engine.sync_once().await.expect("device C fresh sync");
+    assert_eq!(summary_c.downloaded, 2);
+    assert_eq!(dev_c.read_file("a.txt"), b"from device A");
+    assert_eq!(dev_c.read_file("b.txt"), b"from device B");
+}
+
+#[tokio::test]
+async fn emits_progress_events_for_upload_and_download() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-progress")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+    let dev_b = DeviceFixture::new(2, transport, clock, channel.id, EngineConfig::default());
+
+    let payload = b"progress payload bytes".repeat(64);
+    let expected_total = payload.len() as u64;
+    dev_a.write_file("sub/data.bin", &payload);
+
+    let mut rx_a = dev_a.engine.subscribe();
+    let summary_a = dev_a.engine.sync_once().await.expect("device A upload");
+    assert_eq!(summary_a.uploaded, 1);
+    let events_a = collect_events(&mut rx_a);
+    let upload_progress_idx = events_a
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                SyncEvent::Progress {
+                    rel_path,
+                    done,
+                    total,
+                } if rel_path.as_str() == "sub/data.bin"
+                    && *done == expected_total
+                    && *total == expected_total
+            )
+        })
+        .expect("expected final upload Progress event");
+    let uploaded_idx = events_a
+        .iter()
+        .position(|e| {
+            matches!(e, SyncEvent::Uploaded { rel_path, .. } if rel_path.as_str() == "sub/data.bin")
+        })
+        .expect("expected Uploaded event");
+    assert!(
+        upload_progress_idx < uploaded_idx,
+        "upload Progress must arrive before Uploaded event"
+    );
+
+    let mut rx_b = dev_b.engine.subscribe();
+    let summary_b = dev_b.engine.sync_once().await.expect("device B download");
+    assert_eq!(summary_b.downloaded, 1);
+    let events_b = collect_events(&mut rx_b);
+    let download_progress_idx = events_b
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                SyncEvent::Progress {
+                    rel_path,
+                    done,
+                    total,
+                } if rel_path.as_str() == "sub/data.bin"
+                    && *done == expected_total
+                    && *total == expected_total
+            )
+        })
+        .expect("expected final download Progress event");
+    let downloaded_idx = events_b
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                SyncEvent::Downloaded { rel_path, .. } if rel_path.as_str() == "sub/data.bin"
+            )
+        })
+        .expect("expected Downloaded event");
+    assert!(
+        download_progress_idx < downloaded_idx,
+        "download Progress must arrive before Downloaded event"
+    );
+}

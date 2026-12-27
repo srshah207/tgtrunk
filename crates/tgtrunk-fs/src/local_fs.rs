@@ -212,7 +212,7 @@ impl FileSystem for LocalFs {
     fn watch(&self, debounce: Duration) -> Result<mpsc::Receiver<Vec<RelPath>>, TgTrunkError> {
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         {
-            watch_desktop(&self.root, debounce)
+            watch_desktop(&self.root, debounce, Arc::clone(&self.echo_guard))
         }
 
         #[cfg(any(
@@ -357,6 +357,7 @@ fn commit_staged_file_desktop(
 fn watch_desktop(
     root: &Path,
     debounce: Duration,
+    echo_guard: Arc<EchoGuard>,
 ) -> Result<mpsc::Receiver<Vec<RelPath>>, TgTrunkError> {
     use notify_debouncer_full::notify::RecursiveMode;
     use notify_debouncer_full::{DebounceEventResult, new_debouncer};
@@ -393,9 +394,17 @@ fn watch_desktop(
                     &[abs_root.as_path()],
                     Some(&canonical_root),
                     path,
-                ) && seen.insert(rel.clone())
-                {
-                    batch.push(rel);
+                ) {
+                    // Hash only when an echo entry is active so normal edits stay unlocked and zero-overhead.
+                    if echo_guard.has_active_entry(&rel)
+                        && let Ok(hash) = sha256_path(path)
+                        && echo_guard.should_suppress(&rel, &hash)
+                    {
+                        continue;
+                    }
+                    if seen.insert(rel.clone()) {
+                        batch.push(rel);
+                    }
                 }
             }
         }

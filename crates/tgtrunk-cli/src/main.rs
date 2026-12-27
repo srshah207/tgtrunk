@@ -528,6 +528,26 @@ async fn run_channel_command(
     Err(unsupported_tdlib_error("TDLib channel setup"))
 }
 
+fn ensure_sync_root_switch_allowed(
+    state: &StoredAppState,
+    new_root: &Path,
+    has_synced_files: bool,
+    db_path: &Path,
+) -> Result<()> {
+    if let Some(existing) = state.sync_root.as_deref()
+        && existing != new_root
+        && (state.checkpoint_msg_id.is_some() || has_synced_files)
+    {
+        bail!(
+            "local state is already paired with folder '{}'; cannot switch to '{}' while checkpoint or synced_files remain. Remove '{}' to reset local state before pairing a different folder.",
+            existing.display(),
+            new_root.display(),
+            db_path.display()
+        );
+    }
+    Ok(())
+}
+
 fn run_init_command(data_dir: &Path, folder: &Path) -> Result<()> {
     if !folder.exists() {
         bail!("folder '{}' does not exist", folder.display());
@@ -560,12 +580,18 @@ fn run_init_command(data_dir: &Path, folder: &Path) -> Result<()> {
         }
     }
 
-    let store = SqliteLocalStore::open(&local_db_path(data_dir))
-        .with_context(|| format!("failed to open '{}'", local_db_path(data_dir).display()))?;
+    let db_path = local_db_path(data_dir);
+    let store = SqliteLocalStore::open(&db_path)
+        .with_context(|| format!("failed to open '{}'", db_path.display()))?;
     let mut state = store
         .load_app_state()
         .context("failed to read local app state")?
         .unwrap_or_else(default_app_state);
+    let has_synced_files = !store
+        .list_synced_files()
+        .context("failed to list synced files")?
+        .is_empty();
+    ensure_sync_root_switch_allowed(&state, &canonical, has_synced_files, &db_path)?;
     state.sync_root = Some(canonical.clone());
     store
         .save_app_state(&state)
@@ -839,7 +865,47 @@ fn render_progress_event(
 
 #[cfg(test)]
 mod tests {
+    use tgtrunk_model::MessageId;
+
     use super::*;
+
+    #[test]
+    fn sync_root_switch_guard_allows_safe_and_rejects_paired_changes() {
+        let root_a = Path::new("/sync/folder-a");
+        let root_b = Path::new("/sync/folder-b");
+        let db_path = Path::new("/data/local.db");
+
+        // Fresh DB with no existing root is always allowed.
+        let fresh = default_app_state();
+        assert!(ensure_sync_root_switch_allowed(&fresh, root_a, false, db_path).is_ok());
+
+        // Same canonical root is allowed even with checkpoint and synced files.
+        let mut paired = default_app_state();
+        paired.sync_root = Some(root_a.to_path_buf());
+        paired.checkpoint_msg_id = Some(MessageId::new(42));
+        assert!(ensure_sync_root_switch_allowed(&paired, root_a, true, db_path).is_ok());
+
+        // Switching to a different root is rejected when checkpoint_msg_id is set.
+        let err_checkpoint = ensure_sync_root_switch_allowed(&paired, root_b, false, db_path)
+            .expect_err("checkpoint must block root switch");
+        let msg_cp = err_checkpoint.to_string();
+        assert!(msg_cp.contains(&root_a.display().to_string()));
+        assert!(msg_cp.contains(&root_b.display().to_string()));
+        assert!(msg_cp.contains("local.db"));
+
+        // Switching to a different root is rejected when synced_files is non-empty.
+        let mut synced_only = default_app_state();
+        synced_only.sync_root = Some(root_a.to_path_buf());
+        let err_synced = ensure_sync_root_switch_allowed(&synced_only, root_b, true, db_path)
+            .expect_err("synced_files must block root switch");
+        let msg_sf = err_synced.to_string();
+        assert!(msg_sf.contains(&root_a.display().to_string()));
+        assert!(msg_sf.contains(&root_b.display().to_string()));
+        assert!(msg_sf.contains("local.db"));
+
+        // Switching to a different root is allowed when no checkpoint and no synced files exist.
+        assert!(ensure_sync_root_switch_allowed(&synced_only, root_b, false, db_path).is_ok());
+    }
 
     #[test]
     fn cli_command_definition_is_valid() {

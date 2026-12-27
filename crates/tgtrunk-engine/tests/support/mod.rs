@@ -10,9 +10,9 @@ use async_trait::async_trait;
 use tempfile::TempDir;
 use tgtrunk_model::{
     ChannelId, ChannelSummary, Clock, MessageId, RemoteMessage, RemoteUpdate, TgTrunkError,
-    Transport,
+    TransferProgress, Transport,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 #[derive(Debug, Clone)]
 pub struct FakeClock {
@@ -275,10 +275,21 @@ impl Transport for FakeTransport {
         path: &Path,
         file_name: &str,
         caption: &str,
+        progress: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<RemoteMessage, TgTrunkError> {
         let bytes = fs::read(path).map_err(|err| {
             TgTrunkError::Filesystem(format!("fake read '{}': {err}", path.display()))
         })?;
+        if let Some(tx) = progress {
+            let total = bytes.len() as u64;
+            if total > 1 {
+                let _ = tx.try_send(TransferProgress {
+                    done: total / 2,
+                    total,
+                });
+            }
+            let _ = tx.try_send(TransferProgress { done: total, total });
+        }
         let mut state = self.lock_state();
         state
             .upload_document_calls
@@ -357,6 +368,7 @@ impl Transport for FakeTransport {
         &self,
         remote_file_id: &str,
         _file_id: Option<i32>,
+        progress: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<PathBuf, TgTrunkError> {
         let (bytes, staged_path) = {
             let mut state = self.lock_state();
@@ -378,6 +390,16 @@ impl Transport for FakeTransport {
                 .join(format!("{remote_file_id}.bin"));
             (bytes, path)
         };
+        if let Some(tx) = progress {
+            let total = bytes.len() as u64;
+            if total > 1 {
+                let _ = tx.try_send(TransferProgress {
+                    done: total / 2,
+                    total,
+                });
+            }
+            let _ = tx.try_send(TransferProgress { done: total, total });
+        }
         fs::write(&staged_path, bytes).map_err(|err| {
             TgTrunkError::Filesystem(format!(
                 "fake stage write '{}': {err}",

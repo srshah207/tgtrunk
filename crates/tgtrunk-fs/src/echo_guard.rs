@@ -66,16 +66,17 @@ impl EchoGuard {
         guard.remove(path);
     }
 
+    /// Returns `true` if `path` has an unexpired or in-flight echo-suppression entry.
+    pub fn has_active_entry(&self, path: &RelPath) -> bool {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        prune_expired(&mut guard, self.ttl);
+        guard.contains_key(path)
+    }
+
     /// Returns `true` when `current_sha256` matches a recent or in-flight commit for `path`.
     pub fn should_suppress(&self, path: &RelPath, current_sha256: &Sha256Hex) -> bool {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        guard.retain(|_, entry| {
-            entry.in_flight
-                || entry
-                    .finished_at
-                    .is_some_and(|ts| now.saturating_duration_since(ts) <= self.ttl)
-        });
+        prune_expired(&mut guard, self.ttl);
 
         match guard.get(path) {
             Some(entry) if &entry.expected_sha256 == current_sha256 => true,
@@ -89,4 +90,14 @@ impl EchoGuard {
             None => false,
         }
     }
+}
+
+fn prune_expired(entries: &mut HashMap<RelPath, EchoEntry>, ttl: Duration) {
+    let now = Instant::now();
+    entries.retain(|_, entry| {
+        entry.in_flight
+            || entry
+                .finished_at
+                .is_some_and(|ts| now.saturating_duration_since(ts) <= ttl)
+    });
 }

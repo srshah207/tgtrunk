@@ -509,6 +509,13 @@ pub struct ScanResult {
     pub ignored_paths: Vec<PathBuf>,
 }
 
+/// Byte progress snapshot for an active document upload or download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferProgress {
+    pub done: u64,
+    pub total: u64,
+}
+
 /// Typed progress and safety events broadcast by `tgtrunk-engine` to all frontends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncEvent {

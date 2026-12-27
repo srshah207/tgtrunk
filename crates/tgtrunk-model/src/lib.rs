@@ -12,5 +12,5 @@ pub use types::{
     AppState, ChannelId, ChannelSummary, DeletePolicy, DeviceId, DirEntry, FileEntry,
     LocalScanEntry, MessageId, NodeId, NodeKind, QueueJob, QueueJobId, QueueJobKind, RelPath,
     RemoteMessage, RemoteUpdate, ScanResult, Sha256Hex, SyncEvent, SyncMode, SyncSide,
-    TreeSnapshot,
+    TransferProgress, TreeSnapshot,
 };
