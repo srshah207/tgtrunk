@@ -567,7 +567,7 @@ where
         Ok(())
     }
 
-    fn current_policy(&self) -> Result<(SyncMode, DeletePolicy), TgTrunkError> {
+    pub(crate) fn current_policy(&self) -> Result<(SyncMode, DeletePolicy), TgTrunkError> {
         self.policy.lock().map(|guard| *guard).map_err(|err| {
             TgTrunkError::InvalidState(format!("engine policy mutex poisoned: {err}"))
         })
