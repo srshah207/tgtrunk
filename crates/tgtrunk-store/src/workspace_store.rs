@@ -72,15 +72,21 @@ fn normalize_path(path: &Path) -> NormalizedPath {
         (PathRoot::Relative, unified.as_str())
     };
 
+    // UNC stores server and share as the first two segments, so clamp ".." there.
+    let min_depth = match root {
+        PathRoot::Unc => 2,
+        PathRoot::Relative | PathRoot::PosixRoot | PathRoot::Drive(_) => 0,
+    };
     let mut segments = Vec::new();
     for segment in rest.split('/') {
         match segment {
             "" | "." => {}
             ".." => match segments.last().map(String::as_str) {
                 Some("..") => segments.push("..".to_owned()),
-                Some(_) => {
+                Some(_) if segments.len() > min_depth => {
                     segments.pop();
                 }
+                Some(_) => {}
                 None if root == PathRoot::Relative => segments.push("..".to_owned()),
                 None => {}
             },
@@ -1272,6 +1278,18 @@ mod tests {
         ));
         assert!(paths_overlap(
             Path::new(r"\\server\share\dir\..\other"),
+            Path::new(r"\\server\share\other")
+        ));
+        assert!(!paths_overlap(
+            Path::new(r"\\server\share\..\..\other"),
+            Path::new(r"\\other\foo")
+        ));
+        assert!(!paths_overlap(
+            Path::new(r"\\server\share\..\other"),
+            Path::new(r"\\server\other")
+        ));
+        assert!(paths_overlap(
+            Path::new(r"\\server\share\..\other"),
             Path::new(r"\\server\share\other")
         ));
 
