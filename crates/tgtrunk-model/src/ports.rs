@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -9,9 +10,10 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::error::TgTrunkError;
 use crate::types::{
-    AppState, ChannelId, ChannelSummary, FileEntry, MessageId, NodeId, QueueJob, QueueJobId,
-    QueueJobKind, RelPath, RemoteMessage, RemoteUpdate, ScanResult, Sha256Hex, TransferProgress,
-    TreeSnapshot,
+    AccountInfo, AppState, BindingId, ChannelId, ChannelRecord, ChannelSummary, DeviceId,
+    FileEntry, MessageId, NodeId, QueueJob, QueueJobId, QueueJobKind, RelPath, RemoteMessage,
+    RemoteUpdate, ScanResult, Sha256Hex, SyncBinding, TransferProgress, TreeSnapshot,
+    UiPreferences,
 };
 
 /// Remote channel transport port (implemented by `tgtrunk-transport-tdlib` and test fakes).
@@ -74,6 +76,8 @@ pub trait Transport: Send + Sync {
         msg_id: MessageId,
     ) -> Result<(), TgTrunkError>;
     async fn is_premium(&self) -> Result<bool, TgTrunkError>;
+    async fn account_info(&self) -> Result<AccountInfo, TgTrunkError>;
+    async fn log_out(&self) -> Result<(), TgTrunkError>;
     fn subscribe_updates(&self) -> broadcast::Receiver<RemoteUpdate>;
 }
 
@@ -162,7 +166,45 @@ pub trait FileSystem: Send + Sync {
     fn write_empty_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError>;
     fn rename_file(&self, from: &RelPath, to: &RelPath) -> Result<(), TgTrunkError>;
     fn remove_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError>;
+    fn validate_rel_path(&self, rel_path: &RelPath) -> Result<(), TgTrunkError>;
     fn absolute_path(&self, rel_path: &RelPath) -> PathBuf;
+}
+
+/// Device-level persistence port spanning multiple channels, bindings, and UI preferences.
+pub trait WorkspaceStore: Send + Sync {
+    fn load_device_id(&self) -> Result<Option<DeviceId>, TgTrunkError>;
+    fn save_device_id(&self, device_id: DeviceId) -> Result<(), TgTrunkError>;
+
+    fn upsert_channel(&self, channel: &ChannelRecord) -> Result<(), TgTrunkError>;
+    fn get_channel(&self, channel_id: ChannelId) -> Result<Option<ChannelRecord>, TgTrunkError>;
+    fn list_channels(&self) -> Result<Vec<ChannelRecord>, TgTrunkError>;
+    fn update_channel_title(
+        &self,
+        channel_id: ChannelId,
+        title: &str,
+        seen_at: i64,
+    ) -> Result<(), TgTrunkError>;
+    fn delete_channel_if_unreferenced(&self, channel_id: ChannelId) -> Result<bool, TgTrunkError>;
+    fn save_channel_pending_meta(
+        &self,
+        channel_id: ChannelId,
+        bytes: &[u8],
+    ) -> Result<(), TgTrunkError>;
+    fn load_channel_pending_meta(
+        &self,
+        channel_id: ChannelId,
+    ) -> Result<Option<Vec<u8>>, TgTrunkError>;
+    fn clear_channel_pending_meta(&self, channel_id: ChannelId) -> Result<(), TgTrunkError>;
+
+    fn create_binding(&self, binding: &SyncBinding) -> Result<(), TgTrunkError>;
+    fn update_binding(&self, binding: &SyncBinding) -> Result<(), TgTrunkError>;
+    fn get_binding(&self, binding_id: BindingId) -> Result<Option<SyncBinding>, TgTrunkError>;
+    fn list_bindings(&self) -> Result<Vec<SyncBinding>, TgTrunkError>;
+    fn delete_binding(&self, binding_id: BindingId) -> Result<(), TgTrunkError>;
+    fn binding_store(&self, binding_id: BindingId) -> Arc<dyn LocalStore>;
+
+    fn load_ui_preferences(&self) -> Result<UiPreferences, TgTrunkError>;
+    fn save_ui_preferences(&self, prefs: &UiPreferences) -> Result<(), TgTrunkError>;
 }
 
 /// OS keychain port for API credentials and TDLib session DB key (implemented by `tgtrunk-secrets`).
@@ -191,5 +233,6 @@ mod tests {
         assert_send_sync_dyn::<dyn FileSystem>();
         assert_send_sync_dyn::<dyn SecretStore>();
         assert_send_sync_dyn::<dyn Clock>();
+        assert_send_sync_dyn::<dyn WorkspaceStore>();
     }
 }

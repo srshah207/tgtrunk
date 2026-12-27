@@ -125,6 +125,47 @@ impl From<Uuid> for DeviceId {
     }
 }
 
+/// Stable identifier for one local folder to Telegram channel binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BindingId(pub Uuid);
+
+impl BindingId {
+    // Explicit constructor avoids silently minting random v4 UUIDs via `Default::default()`.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+
+    pub const fn from_uuid(uuid: Uuid) -> Self {
+        Self(uuid)
+    }
+
+    pub const fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+impl fmt::Display for BindingId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl FromStr for BindingId {
+    type Err = uuid::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Uuid::parse_str(s).map(Self)
+    }
+}
+
+impl From<Uuid> for BindingId {
+    fn from(uuid: Uuid) -> Self {
+        Self(uuid)
+    }
+}
+
 /// Telegram private channel chat identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -595,6 +636,273 @@ pub enum SyncEvent {
     Finished,
 }
 
+/// Persisted channel metadata and shared CRDT checkpoint state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelRecord {
+    pub channel_id: ChannelId,
+    pub title: String,
+    pub checkpoint_msg_id: Option<MessageId>,
+    pub last_loro_vv: Option<Vec<u8>>,
+    pub last_snapshot_edit_date: i64,
+    pub last_seen_at: Option<i64>,
+}
+
+/// Link between one local directory and a Telegram channel (or optional subfolder).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncBinding {
+    pub binding_id: BindingId,
+    pub channel_id: ChannelId,
+    pub local_root: PathBuf,
+    pub remote_prefix: Option<RelPath>,
+    pub sync_mode: SyncMode,
+    pub delete_policy: DeletePolicy,
+    pub paused: bool,
+    pub created_at: i64,
+}
+
+/// Base surface palette selected in TUI appearance preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeBase {
+    #[default]
+    Graphite,
+    Cinema,
+    Ink,
+    Paper,
+}
+
+impl ThemeBase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Graphite => "graphite",
+            Self::Cinema => "cinema",
+            Self::Ink => "ink",
+            Self::Paper => "paper",
+        }
+    }
+}
+
+impl fmt::Display for ThemeBase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ThemeBase {
+    type Err = TgTrunkError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "graphite" => Ok(Self::Graphite),
+            "cinema" => Ok(Self::Cinema),
+            "ink" => Ok(Self::Ink),
+            "paper" => Ok(Self::Paper),
+            _ => Err(TgTrunkError::InvalidState(format!(
+                "unknown theme base '{raw}'"
+            ))),
+        }
+    }
+}
+
+/// Accent swatch selected in TUI appearance preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeAccent {
+    #[default]
+    Blue,
+    Crimson,
+    Teal,
+    Amber,
+    Sage,
+    Mono,
+}
+
+impl ThemeAccent {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Blue => "blue",
+            Self::Crimson => "crimson",
+            Self::Teal => "teal",
+            Self::Amber => "amber",
+            Self::Sage => "sage",
+            Self::Mono => "mono",
+        }
+    }
+}
+
+impl fmt::Display for ThemeAccent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ThemeAccent {
+    type Err = TgTrunkError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "blue" => Ok(Self::Blue),
+            "crimson" => Ok(Self::Crimson),
+            "teal" => Ok(Self::Teal),
+            "amber" => Ok(Self::Amber),
+            "sage" => Ok(Self::Sage),
+            "mono" => Ok(Self::Mono),
+            _ => Err(TgTrunkError::InvalidState(format!(
+                "unknown theme accent '{raw}'"
+            ))),
+        }
+    }
+}
+
+/// Row and spacing density selected in TUI appearance preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDensity {
+    #[default]
+    Compact,
+    Airy,
+}
+
+impl UiDensity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Airy => "airy",
+        }
+    }
+}
+
+impl fmt::Display for UiDensity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for UiDensity {
+    type Err = TgTrunkError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "compact" => Ok(Self::Compact),
+            "airy" => Ok(Self::Airy),
+            _ => Err(TgTrunkError::InvalidState(format!(
+                "unknown ui density '{raw}'"
+            ))),
+        }
+    }
+}
+
+/// Box border corner style selected in TUI appearance preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiCorners {
+    #[default]
+    Sharp,
+    Round,
+}
+
+impl UiCorners {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sharp => "sharp",
+            Self::Round => "round",
+        }
+    }
+}
+
+impl fmt::Display for UiCorners {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for UiCorners {
+    type Err = TgTrunkError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "sharp" => Ok(Self::Sharp),
+            "round" => Ok(Self::Round),
+            _ => Err(TgTrunkError::InvalidState(format!(
+                "unknown ui corners '{raw}'"
+            ))),
+        }
+    }
+}
+
+/// Persisted TUI appearance, default binding policy, and release-update state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiPreferences {
+    pub theme: ThemeBase,
+    pub accent: ThemeAccent,
+    pub density: UiDensity,
+    pub corners: UiCorners,
+    pub default_delete_policy: DeletePolicy,
+    pub last_seen_version: Option<String>,
+    pub pending_release_notes: Option<String>,
+    pub previous_version: Option<String>,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            theme: ThemeBase::Graphite,
+            accent: ThemeAccent::Blue,
+            density: UiDensity::Compact,
+            corners: UiCorners::Sharp,
+            // Manual Default keeps new bindings non-destructive instead of DeletePolicy::Mirror.
+            default_delete_policy: DeletePolicy::KeepRemote,
+            last_seen_version: None,
+            pending_release_notes: None,
+            previous_version: None,
+        }
+    }
+}
+
+/// Read-only plan summary shown before starting a new binding's first sync.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DryRunPreview {
+    pub uploads: usize,
+    pub upload_bytes: u64,
+    pub downloads: usize,
+    pub download_bytes: u64,
+    pub cloud_only: usize,
+    pub cloud_bytes: u64,
+    pub skipped_too_large: Vec<(RelPath, u64)>,
+    pub skipped_os: Vec<(RelPath, String)>,
+}
+
+/// Signed-in Telegram account details displayed in Settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountInfo {
+    pub display_name: String,
+    pub phone_hint: Option<String>,
+    pub username: Option<String>,
+    pub is_premium: bool,
+}
+
+/// Combined binding config and live sync counters consumed by TUI views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingStatus {
+    pub binding: SyncBinding,
+    pub channel_title: String,
+    pub checkpoint_msg_id: Option<MessageId>,
+    pub pending_jobs: usize,
+    pub blocked_deletes: usize,
+    pub index_unavailable: bool,
+    pub active_transfers: usize,
+    pub synced_count: usize,
+    pub sync_in_flight: bool,
+}
+
+/// Engine sync event tagged with the originating binding and channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingEvent {
+    pub binding_id: BindingId,
+    pub channel_id: ChannelId,
+    pub event: SyncEvent,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,5 +1036,106 @@ mod tests {
             strip_verbatim_prefix(PathBuf::from("/tmp/sync/file.txt")),
             PathBuf::from("/tmp/sync/file.txt")
         );
+    }
+
+    #[test]
+    fn binding_id_round_trips_display_and_from_str() {
+        let raw_uuid = Uuid::parse_str("00000000-0000-4000-8000-000000000001").expect("valid uuid");
+        let id = BindingId::from_uuid(raw_uuid);
+        assert_eq!(id.as_uuid(), raw_uuid);
+        assert_eq!(BindingId::from(raw_uuid), id);
+        let formatted = id.to_string();
+        assert_eq!(formatted, "00000000-0000-4000-8000-000000000001");
+        assert_eq!(
+            BindingId::from_str(&formatted).expect("valid binding id"),
+            id
+        );
+        assert!(BindingId::from_str("not-a-uuid").is_err());
+
+        let generated_a = BindingId::new();
+        let generated_b = BindingId::new();
+        assert_ne!(generated_a, generated_b);
+    }
+
+    #[test]
+    fn ui_preferences_default_matches_recommended_preset() {
+        let prefs = UiPreferences::default();
+        assert_eq!(prefs.theme, ThemeBase::Graphite);
+        assert_eq!(prefs.accent, ThemeAccent::Blue);
+        assert_eq!(prefs.density, UiDensity::Compact);
+        assert_eq!(prefs.corners, UiCorners::Sharp);
+        assert_eq!(prefs.default_delete_policy, DeletePolicy::KeepRemote);
+        assert_eq!(prefs.last_seen_version, None);
+        assert_eq!(prefs.pending_release_notes, None);
+        assert_eq!(prefs.previous_version, None);
+    }
+
+    #[test]
+    fn theme_enums_round_trip_as_str_and_from_str_and_reject_unknown() {
+        assert_eq!(ThemeBase::default(), ThemeBase::Graphite);
+        for (variant, expected) in [
+            (ThemeBase::Graphite, "graphite"),
+            (ThemeBase::Cinema, "cinema"),
+            (ThemeBase::Ink, "ink"),
+            (ThemeBase::Paper, "paper"),
+        ] {
+            assert_eq!(variant.as_str(), expected);
+            assert_eq!(variant.to_string(), expected);
+            assert_eq!(ThemeBase::from_str(expected).expect("valid base"), variant);
+        }
+        assert!(ThemeBase::from_str("unknown").is_err());
+
+        assert_eq!(ThemeAccent::default(), ThemeAccent::Blue);
+        for (variant, expected) in [
+            (ThemeAccent::Blue, "blue"),
+            (ThemeAccent::Crimson, "crimson"),
+            (ThemeAccent::Teal, "teal"),
+            (ThemeAccent::Amber, "amber"),
+            (ThemeAccent::Sage, "sage"),
+            (ThemeAccent::Mono, "mono"),
+        ] {
+            assert_eq!(variant.as_str(), expected);
+            assert_eq!(variant.to_string(), expected);
+            assert_eq!(
+                ThemeAccent::from_str(expected).expect("valid accent"),
+                variant
+            );
+        }
+        assert!(ThemeAccent::from_str("purple").is_err());
+
+        assert_eq!(UiDensity::default(), UiDensity::Compact);
+        for (variant, expected) in [(UiDensity::Compact, "compact"), (UiDensity::Airy, "airy")] {
+            assert_eq!(variant.as_str(), expected);
+            assert_eq!(variant.to_string(), expected);
+            assert_eq!(
+                UiDensity::from_str(expected).expect("valid density"),
+                variant
+            );
+        }
+        assert!(UiDensity::from_str("dense").is_err());
+
+        assert_eq!(UiCorners::default(), UiCorners::Sharp);
+        for (variant, expected) in [(UiCorners::Sharp, "sharp"), (UiCorners::Round, "round")] {
+            assert_eq!(variant.as_str(), expected);
+            assert_eq!(variant.to_string(), expected);
+            assert_eq!(
+                UiCorners::from_str(expected).expect("valid corners"),
+                variant
+            );
+        }
+        assert!(UiCorners::from_str("pill").is_err());
+    }
+
+    #[test]
+    fn dry_run_preview_defaults_to_zero_counts_and_empty_skips() {
+        let preview = DryRunPreview::default();
+        assert_eq!(preview.uploads, 0);
+        assert_eq!(preview.upload_bytes, 0);
+        assert_eq!(preview.downloads, 0);
+        assert_eq!(preview.download_bytes, 0);
+        assert_eq!(preview.cloud_only, 0);
+        assert_eq!(preview.cloud_bytes, 0);
+        assert!(preview.skipped_too_large.is_empty());
+        assert!(preview.skipped_os.is_empty());
     }
 }
