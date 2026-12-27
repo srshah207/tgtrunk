@@ -3855,6 +3855,7 @@ dependencies = [
  "directories",
  "indicatif",
  "ratatui",
+ "tempfile",
  "tgtrunk-engine",
  "tgtrunk-fs",
  "tgtrunk-meta",

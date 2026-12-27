@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use indicatif::{HumanBytes, MultiProgress, ProgressBar, ProgressStyle};
 use tgtrunk_engine::SyncSummary;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tgtrunk_engine::{EngineConfig, TgTrunkEngine};
@@ -40,6 +40,12 @@ use tracing_subscriber::EnvFilter;
 const KEYRING_SERVICE: &str = "tgtrunk";
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 const AUTH_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+const TELEGRAM_APPS_URL: &str = "https://my.telegram.org/apps";
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+const MAX_AUTH_ATTEMPTS: usize = 3;
+// Telegram free-account upload cap; matches `tgtrunk_sync::MAX_FILE_BYTES_FREE`.
+const FREE_UPLOAD_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -120,9 +126,11 @@ async fn main() -> Result<()> {
 
     match command {
         Command::Tui => run_tui_command(&data_dir).await,
-        Command::Login => run_login_command(&data_dir).await,
-        Command::Channel { create, select } => run_channel_command(&data_dir, create, select).await,
-        Command::Init { folder } => run_init_command(&data_dir, &folder),
+        Command::Login => run_login_command(&data_dir, false).await,
+        Command::Channel { create, select } => {
+            run_channel_command(&data_dir, create, select, false).await
+        }
+        Command::Init { folder } => run_init_command(&data_dir, &folder, false).map(|_| ()),
         Command::Sync => run_sync_command(&data_dir).await,
         Command::Watch => run_watch_command(&data_dir).await,
         Command::Status => run_status_command(&data_dir),
@@ -257,6 +265,246 @@ fn unsupported_tdlib_error(feature: &'static str) -> anyhow::Error {
     .into()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupStep {
+    Login,
+    Channel,
+    InitFolder,
+    Ready,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChannelChoice {
+    CreateNew,
+    Existing(ChannelId),
+}
+
+fn next_setup_step(has_credentials: bool, state: Option<&StoredAppState>) -> SetupStep {
+    if !has_credentials {
+        return SetupStep::Login;
+    }
+    match state {
+        None => SetupStep::Channel,
+        Some(s) if s.channel_id.is_none() => SetupStep::Channel,
+        Some(s) if s.sync_root.is_none() => SetupStep::InitFolder,
+        Some(_) => SetupStep::Ready,
+    }
+}
+
+fn os_keychain_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "Windows Credential Manager"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macOS Keychain"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "Linux Secret Service"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        "OS keychain"
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn open_url_in_browser(url: &str) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .status();
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(url).status();
+    #[cfg(target_os = "linux")]
+    let status = std::process::Command::new("xdg-open").arg(url).status();
+
+    let status = status.with_context(|| format!("failed to open '{url}' in default browser"))?;
+    if !status.success() {
+        bail!("browser launcher exited with status {status}");
+    }
+    Ok(())
+}
+
+fn parse_api_id(raw: &str) -> std::result::Result<i32, &'static str> {
+    match raw.trim().parse::<i32>() {
+        Ok(id) if id > 0 => Ok(id),
+        _ => Err("enter the numeric App api_id from https://my.telegram.org/apps (e.g. 12345678)"),
+    }
+}
+
+fn parse_api_hash(raw: &str) -> std::result::Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 32 && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(trimmed.to_owned())
+    } else {
+        Err("App api_hash must be 32 hex characters from https://my.telegram.org/apps")
+    }
+}
+
+fn parse_phone_number(raw: &str) -> std::result::Result<String, &'static str> {
+    let normalized: String = raw
+        .chars()
+        .filter(|ch| !matches!(ch, ' ' | '-' | '(' | ')'))
+        .collect();
+    let Some(digits) = normalized.strip_prefix('+') else {
+        return Err("include country code starting with '+' (e.g. +15551234567)");
+    };
+    if digits.len() >= 7 && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        Ok(normalized)
+    } else {
+        Err("enter '+' followed by at least 7 digits (e.g. +15551234567)")
+    }
+}
+
+fn parse_folder_input(raw: &str) -> std::result::Result<PathBuf, &'static str> {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed);
+    if unquoted.is_empty() {
+        return Err("folder path cannot be empty");
+    }
+    let path = PathBuf::from(unquoted);
+    if !path.exists() {
+        return Err("folder does not exist");
+    }
+    if !path.is_dir() {
+        return Err("path is not a directory");
+    }
+    Ok(path)
+}
+
+fn is_interactive_tty() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn has_stored_credentials(secrets: &KeyringSecretStore) -> Result<bool> {
+    use tgtrunk_model::SecretStore;
+
+    let api_id_ok = secrets
+        .get(KEY_API_ID)
+        .context("failed to read API ID from OS keychain")?
+        .is_some_and(|raw| raw.trim().parse::<i32>().is_ok_and(|id| id > 0));
+    let api_hash_ok = secrets
+        .get(KEY_API_HASH)
+        .context("failed to read API hash from OS keychain")?
+        .is_some_and(|raw| !raw.trim().is_empty());
+    Ok(api_id_ok && api_hash_ok)
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn prompt_sync_folder() -> Result<PathBuf> {
+    let raw: String = cliclack::input("Local folder to sync")
+        .placeholder(r"D:\Sync\TgTrunk")
+        .validate(|input: &String| parse_folder_input(input).map(|_| ()))
+        .interact()?;
+    parse_folder_input(&raw).map_err(|msg| anyhow::anyhow!("{msg}"))
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn ensure_setup_ready(data_dir: &Path) -> Result<bool> {
+    if !is_interactive_tty() {
+        return Ok(true);
+    }
+
+    let secrets = KeyringSecretStore::new(KEYRING_SERVICE);
+    let db_path = local_db_path(data_dir);
+    let mut started_wizard = false;
+
+    for _ in 0..4 {
+        let store = SqliteLocalStore::open(&db_path)
+            .with_context(|| format!("failed to open '{}'", db_path.display()))?;
+        let state = store
+            .load_app_state()
+            .context("failed to read local app state")?;
+        drop(store);
+
+        let has_creds = has_stored_credentials(&secrets)?;
+        let step = next_setup_step(has_creds, state.as_ref());
+        if step != SetupStep::Ready && !started_wizard {
+            cliclack::intro("TgTrunk Setup")?;
+            cliclack::log::remark(
+                "One-time setup · files always stay raw & unencrypted, byte for byte.",
+            )?;
+            started_wizard = true;
+        }
+
+        match step {
+            SetupStep::Login => {
+                cliclack::log::step("Step 1/3 · Telegram Login")?;
+                run_login_command(data_dir, true).await?;
+            }
+            SetupStep::Channel => {
+                cliclack::log::step("Step 2/3 · Private Sync Channel")?;
+                run_channel_command(data_dir, None, None, true).await?;
+            }
+            SetupStep::InitFolder => {
+                cliclack::log::step("Step 3/3 · Local Folder")?;
+                let folder = prompt_sync_folder()?;
+                if !run_init_command(data_dir, &folder, true)? {
+                    cliclack::outro_cancel("Setup cancelled. Run `tgtrunk` again when ready.")?;
+                    return Ok(false);
+                }
+            }
+            SetupStep::Ready => {
+                if started_wizard {
+                    cliclack::outro("All set! Launching TgTrunk...")?;
+                }
+                return Ok(true);
+            }
+        }
+    }
+
+    bail!(
+        "setup did not complete; run `tgtrunk login`, `tgtrunk channel`, and `tgtrunk init <folder>`"
+    )
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn start_authorized_transport(
+    secrets: &KeyringSecretStore,
+    data_dir: &Path,
+) -> Result<TdlibTransport> {
+    let transport = start_tdlib_transport(secrets, data_dir).await?;
+    match transport.auth_login().await {
+        Ok(()) => Ok(transport),
+        Err(err) if is_interactive_tty() => {
+            let sign_in =
+                cliclack::confirm("Telegram session is not authorized or expired. Sign in now?")
+                    .initial_value(true)
+                    .interact()?;
+            if !sign_in {
+                let _ = transport.close().await;
+                return Err(err)
+                    .context("Telegram session is not authorized; run `tgtrunk login` first");
+            }
+            let _ = transport.close().await;
+            run_login_command(data_dir, false).await?;
+            let retry = start_tdlib_transport(secrets, data_dir).await?;
+            retry
+                .auth_login()
+                .await
+                .context("Telegram session is still not authorized; run `tgtrunk login` again")?;
+            Ok(retry)
+        }
+        Err(err) => {
+            let _ = transport.close().await;
+            Err(err).context("Telegram session is not authorized; run `tgtrunk login` first")
+        }
+    }
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 async fn build_configured_engine(
     data_dir: &Path,
@@ -279,11 +527,7 @@ async fn build_configured_engine(
         .context("no local sync folder configured; run `tgtrunk init <folder>` first")?;
 
     let secrets = KeyringSecretStore::new(KEYRING_SERVICE);
-    let transport = start_tdlib_transport(&secrets, data_dir).await?;
-    transport
-        .auth_login()
-        .await
-        .context("Telegram session is not authorized; run `tgtrunk login` first")?;
+    let transport = start_authorized_transport(&secrets, data_dir).await?;
 
     let meta = LoroMetadataStore::new(peer_id_from_device(state.device_id))
         .context("failed to initialize CRDT metadata store")?;
@@ -299,46 +543,101 @@ async fn build_configured_engine(
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-async fn run_login_command(data_dir: &Path) -> Result<()> {
+fn prompt_and_save_api_credentials(secrets: &KeyringSecretStore) -> Result<()> {
     use tgtrunk_model::SecretStore;
+
+    let keychain = os_keychain_name();
+    let guide = format!(
+        "1. Open:  {TELEGRAM_APPS_URL}\n\
+         2. Log in with your Telegram phone number\n\
+         3. Open \"API development tools\" (any app title works, e.g. TgTrunk)\n\
+         4. Copy App api_id (digits) and App api_hash (32 hex chars)\n\
+         \n\
+         Privacy: saved only in {keychain} — never written to plain files."
+    );
+    cliclack::note(
+        "Get your Telegram API credentials (one-time, ~1 min)",
+        guide,
+    )?;
+
+    let should_open = cliclack::confirm(format!("Open {TELEGRAM_APPS_URL} in your browser?"))
+        .initial_value(false)
+        .interact()?;
+    if should_open {
+        match open_url_in_browser(TELEGRAM_APPS_URL) {
+            Ok(()) => cliclack::log::info(format!("Opened {TELEGRAM_APPS_URL}"))?,
+            Err(err) => {
+                cliclack::log::warning(format!("Could not open browser automatically: {err}"))?;
+                cliclack::log::info(format!("Open manually: {TELEGRAM_APPS_URL}"))?;
+            }
+        }
+    }
+
+    let api_id_str: String = cliclack::input("Telegram App api_id")
+        .placeholder("12345678")
+        .validate(|raw: &String| parse_api_id(raw).map(|_| ()))
+        .interact()?;
+    let api_hash: String = cliclack::password("Telegram App api_hash (hidden)")
+        .mask('•')
+        .validate(|raw: &String| parse_api_hash(raw).map(|_| ()))
+        .interact()?;
+
+    let api_id = parse_api_id(&api_id_str).map_err(|msg| anyhow::anyhow!("{msg}"))?;
+    let clean_hash = parse_api_hash(&api_hash).map_err(|msg| anyhow::anyhow!("{msg}"))?;
+    secrets
+        .set(KEY_API_ID, &api_id.to_string())
+        .context("failed to save Telegram API ID to OS keychain")?;
+    secrets
+        .set(KEY_API_HASH, &clean_hash)
+        .context("failed to save Telegram API hash to OS keychain")?;
+    cliclack::log::success(format!("Saved API credentials in {keychain}"))?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn run_login_command(data_dir: &Path, in_wizard: bool) -> Result<()> {
     use tgtrunk_transport_tdlib::AuthorizationState;
 
     if !io::stdin().is_terminal() {
         bail!("`tgtrunk login` requires an interactive terminal");
     }
 
-    cliclack::intro("TgTrunk Login")?;
-    let api_id_str: String = cliclack::input("Telegram API ID")
-        .placeholder("12345678")
-        .validate(|raw: &String| match raw.trim().parse::<i32>() {
-            Ok(id) if id > 0 => Ok(()),
-            _ => Err("enter a positive numeric Telegram API ID"),
-        })
-        .interact()?;
-    let api_hash: String = cliclack::password("Telegram API hash")
-        .mask('•')
-        .validate(|raw: &String| {
-            if raw.trim().is_empty() {
-                Err("API hash cannot be empty")
-            } else {
-                Ok(())
-            }
-        })
-        .interact()?;
+    if !in_wizard {
+        cliclack::intro("TgTrunk Login")?;
+    }
 
     let secrets = KeyringSecretStore::new(KEYRING_SERVICE);
-    secrets
-        .set(KEY_API_ID, api_id_str.trim())
-        .context("failed to save Telegram API ID to OS keychain")?;
-    secrets
-        .set(KEY_API_HASH, api_hash.trim())
-        .context("failed to save Telegram API hash to OS keychain")?;
+    let reuse_saved = has_stored_credentials(&secrets)?
+        && cliclack::confirm(format!(
+            "Reuse saved API credentials from {}?",
+            os_keychain_name()
+        ))
+        .initial_value(true)
+        .interact()?;
+    if !reuse_saved {
+        prompt_and_save_api_credentials(&secrets)?;
+    }
+
     let _ = get_or_create_tdlib_db_key(&secrets)
         .context("failed to initialize TDLib DB encryption key in OS keychain")?;
 
-    let transport = start_tdlib_transport(&secrets, data_dir).await?;
+    let connect_spinner = cliclack::spinner();
+    connect_spinner.start("Connecting to Telegram...");
+    let transport = match start_tdlib_transport(&secrets, data_dir).await {
+        Ok(transport) => {
+            connect_spinner.stop("Connected to Telegram");
+            transport
+        }
+        Err(err) => {
+            connect_spinner.error("Failed to connect to Telegram");
+            return Err(err);
+        }
+    };
+
     let mut auth_rx = transport.subscribe_auth_states();
     let mut current_state = transport.authorization_state();
+    let mut code_attempts = 0usize;
+    let mut password_attempts = 0usize;
 
     loop {
         let state = match current_state.take() {
@@ -349,24 +648,27 @@ async fn run_login_command(data_dir: &Path) -> Result<()> {
                 .context("TDLib authorization update channel closed")?,
         };
 
+        let retry_state = state.clone();
         match state {
             AuthorizationState::WaitPhoneNumber => {
-                let phone: String = cliclack::input("Phone number (with country code)")
+                let phone_raw: String = cliclack::input("Phone number (with country code)")
                     .placeholder("+15551234567")
-                    .validate(|raw: &String| {
-                        if raw.trim().is_empty() {
-                            Err("phone number cannot be empty")
-                        } else {
-                            Ok(())
-                        }
-                    })
+                    .validate(|raw: &String| parse_phone_number(raw).map(|_| ()))
                     .interact()?;
-                transport
-                    .submit_phone(phone.trim())
-                    .await
-                    .context("failed to submit phone number")?;
+                let phone =
+                    parse_phone_number(&phone_raw).map_err(|msg| anyhow::anyhow!("{msg}"))?;
+                let sp = cliclack::spinner();
+                sp.start("Requesting login code from Telegram...");
+                match transport.submit_phone(&phone).await {
+                    Ok(()) => sp.stop("Code requested — check your Telegram app or SMS"),
+                    Err(err) => {
+                        sp.error("Failed to submit phone number");
+                        return Err(err).context("failed to submit phone number");
+                    }
+                }
             }
             AuthorizationState::WaitCode(_) => {
+                code_attempts += 1;
                 let code: String = cliclack::input("Telegram login code")
                     .validate(|raw: &String| {
                         if raw.trim().is_empty() {
@@ -376,23 +678,62 @@ async fn run_login_command(data_dir: &Path) -> Result<()> {
                         }
                     })
                     .interact()?;
-                transport
-                    .submit_code(code.trim())
-                    .await
-                    .context("failed to verify login code")?;
+                let sp = cliclack::spinner();
+                sp.start("Verifying login code...");
+                match transport.submit_code(code.trim()).await {
+                    Ok(()) => sp.stop("Login code accepted"),
+                    Err(err) if code_attempts < MAX_AUTH_ATTEMPTS => {
+                        sp.error("Login code rejected");
+                        cliclack::log::warning(format!(
+                            "Try again ({}/{}): {err}",
+                            code_attempts + 1,
+                            MAX_AUTH_ATTEMPTS
+                        ))?;
+                        current_state = Some(retry_state);
+                    }
+                    Err(err) => {
+                        sp.error("Login code rejected");
+                        return Err(err).context("failed to verify login code");
+                    }
+                }
             }
             AuthorizationState::WaitPassword(_) => {
+                password_attempts += 1;
                 let password: String = cliclack::password("Two-factor password")
                     .mask('•')
                     .interact()?;
-                transport
-                    .submit_password(&password)
-                    .await
-                    .context("failed to verify two-factor password")?;
+                let sp = cliclack::spinner();
+                sp.start("Verifying two-factor password...");
+                match transport.submit_password(&password).await {
+                    Ok(()) => sp.stop("Two-factor password accepted"),
+                    Err(err) if password_attempts < MAX_AUTH_ATTEMPTS => {
+                        sp.error("Password rejected");
+                        cliclack::log::warning(format!(
+                            "Try again ({}/{}): {err}",
+                            password_attempts + 1,
+                            MAX_AUTH_ATTEMPTS
+                        ))?;
+                        current_state = Some(retry_state);
+                    }
+                    Err(err) => {
+                        sp.error("Password rejected");
+                        return Err(err).context("failed to verify two-factor password");
+                    }
+                }
             }
             AuthorizationState::Ready => {
                 let _ = transport.close().await;
-                cliclack::outro("Logged in. Next: run `tgtrunk channel`")?;
+                if in_wizard {
+                    cliclack::log::success(format!(
+                        "Signed in — credentials stored in {}",
+                        os_keychain_name()
+                    ))?;
+                } else {
+                    cliclack::outro(format!(
+                        "Signed in! Stored in {}. Next: run `tgtrunk` or `tgtrunk channel`",
+                        os_keychain_name()
+                    ))?;
+                }
                 return Ok(());
             }
             AuthorizationState::Closed => {
@@ -404,8 +745,37 @@ async fn run_login_command(data_dir: &Path) -> Result<()> {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-async fn run_login_command(_data_dir: &Path) -> Result<()> {
+async fn run_login_command(_data_dir: &Path, _in_wizard: bool) -> Result<()> {
     Err(unsupported_tdlib_error("interactive TDLib login"))
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn prompt_new_private_channel(
+    transport: &TdlibTransport,
+) -> Result<tgtrunk_model::ChannelSummary> {
+    let title: String = cliclack::input("New private channel name")
+        .default_input("TgTrunk Sync")
+        .validate(|raw: &String| {
+            if raw.trim().is_empty() {
+                Err("channel name cannot be empty")
+            } else {
+                Ok(())
+            }
+        })
+        .interact()?;
+    let trimmed = title.trim();
+    let sp = cliclack::spinner();
+    sp.start(format!("Creating private channel '{trimmed}'..."));
+    match transport.create_private_channel(trimmed).await {
+        Ok(channel) => {
+            sp.stop(format!("Created '{trimmed}'"));
+            Ok(channel)
+        }
+        Err(err) => {
+            sp.error("Failed to create channel");
+            Err(err).with_context(|| format!("failed to create private channel '{trimmed}'"))
+        }
+    }
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -413,19 +783,35 @@ async fn run_channel_command(
     data_dir: &Path,
     create: Option<String>,
     select: Option<i64>,
+    in_wizard: bool,
 ) -> Result<()> {
     let secrets = KeyringSecretStore::new(KEYRING_SERVICE);
-    let transport = start_tdlib_transport(&secrets, data_dir).await?;
-    transport
-        .auth_login()
-        .await
-        .context("Telegram session is not authorized; run `tgtrunk login` first")?;
+    if create.is_none()
+        && select.is_none()
+        && is_interactive_tty()
+        && !has_stored_credentials(&secrets)?
+    {
+        cliclack::log::info("Sign in to Telegram before choosing a sync channel.")?;
+        run_login_command(data_dir, in_wizard).await?;
+    }
+    let transport = start_authorized_transport(&secrets, data_dir).await?;
 
     let selected = match (create, select) {
-        (Some(title), None) => transport
-            .create_private_channel(&title)
-            .await
-            .with_context(|| format!("failed to create private channel '{title}'"))?,
+        (Some(title), None) => {
+            let sp = cliclack::spinner();
+            sp.start(format!("Creating private channel '{title}'..."));
+            match transport.create_private_channel(&title).await {
+                Ok(ch) => {
+                    sp.stop(format!("Created '{title}'"));
+                    ch
+                }
+                Err(err) => {
+                    sp.error("Failed to create channel");
+                    return Err(err)
+                        .with_context(|| format!("failed to create private channel '{title}'"));
+                }
+            }
+        }
         (None, Some(raw_id)) => {
             let id = ChannelId::new(raw_id);
             let title = match transport.list_channels().await {
@@ -445,29 +831,45 @@ async fn run_channel_command(
             tgtrunk_model::ChannelSummary { id, title }
         }
         (None, None) => {
-            if !io::stdin().is_terminal() {
+            if !is_interactive_tty() {
                 bail!("specify `--create <name>` or `--select <id>` in non-interactive mode");
             }
-            let channels = transport
-                .list_channels()
-                .await
-                .context("failed to list Telegram channels")?;
+            let sp = cliclack::spinner();
+            sp.start("Loading your Telegram channels...");
+            let channels = match transport.list_channels().await {
+                Ok(channels) => {
+                    sp.stop(format!("Found {} channel(s)", channels.len()));
+                    channels
+                }
+                Err(err) => {
+                    sp.error("Failed to load channels");
+                    return Err(err).context("failed to list Telegram channels");
+                }
+            };
             if channels.is_empty() {
-                bail!("no private Telegram channels found; run `tgtrunk channel --create <name>`");
+                prompt_new_private_channel(&transport).await?
+            } else {
+                let mut picker = cliclack::select("Select or create a private Telegram channel")
+                    .item(
+                        ChannelChoice::CreateNew,
+                        "Create a new private channel...",
+                        "recommended for a fresh sync",
+                    );
+                for channel in &channels {
+                    picker = picker.item(
+                        ChannelChoice::Existing(channel.id),
+                        &channel.title,
+                        format!("id {}", channel.id),
+                    );
+                }
+                match picker.interact()? {
+                    ChannelChoice::CreateNew => prompt_new_private_channel(&transport).await?,
+                    ChannelChoice::Existing(chosen_id) => channels
+                        .into_iter()
+                        .find(|ch| ch.id == chosen_id)
+                        .context("selected channel disappeared from list")?,
+                }
             }
-            let mut picker = cliclack::select("Select a private Telegram channel");
-            for channel in &channels {
-                picker = picker.item(
-                    channel.id.get(),
-                    &channel.title,
-                    format!("id {}", channel.id),
-                );
-            }
-            let chosen_id = ChannelId::new(picker.interact()?);
-            channels
-                .into_iter()
-                .find(|ch| ch.id == chosen_id)
-                .context("selected channel disappeared from list")?
         }
         (Some(_), Some(_)) => bail!("pass either `--create` or `--select`, not both"),
     };
@@ -504,18 +906,23 @@ async fn run_channel_command(
 
     let _ = transport.close().await;
 
-    println!("Selected channel: {} ({})", selected.title, selected.id);
-    if let Some(snapshot) = existing_snapshot {
-        println!(
-            "Detected existing TgTrunk index (checkpoint #{}). Next sync will replay it.",
+    let snapshot_note = match existing_snapshot {
+        Some(snapshot) => format!(
+            "Existing TgTrunk index detected (checkpoint #{}).",
             snapshot.checkpoint_msg_id
-        );
+        ),
+        None => "Fresh channel — first sync will initialize snapshot.loro.".to_owned(),
+    };
+    if in_wizard {
+        cliclack::log::success(format!(
+            "Channel: {} ({}) · {snapshot_note}",
+            selected.title, selected.id
+        ))?;
     } else {
-        println!(
-            "Fresh channel detected (no pinned snapshot.loro). First sync will initialize it."
-        );
+        println!("Selected channel: {} ({})", selected.title, selected.id);
+        println!("{snapshot_note}");
+        println!("Next: run `tgtrunk` or `tgtrunk init <folder>`");
     }
-    println!("Next: run `tgtrunk init <folder>`");
     Ok(())
 }
 
@@ -524,6 +931,7 @@ async fn run_channel_command(
     _data_dir: &Path,
     _create: Option<String>,
     _select: Option<i64>,
+    _in_wizard: bool,
 ) -> Result<()> {
     Err(unsupported_tdlib_error("TDLib channel setup"))
 }
@@ -548,7 +956,7 @@ fn ensure_sync_root_switch_allowed(
     Ok(())
 }
 
-fn run_init_command(data_dir: &Path, folder: &Path) -> Result<()> {
+fn run_init_command(data_dir: &Path, folder: &Path, in_wizard: bool) -> Result<bool> {
     if !folder.exists() {
         bail!("folder '{}' does not exist", folder.display());
     }
@@ -563,20 +971,44 @@ fn run_init_command(data_dir: &Path, folder: &Path) -> Result<()> {
         .with_context(|| format!("failed to scan '{}'", canonical.display()))?;
     let file_count = scan.entries.iter().filter(|entry| !entry.is_dir).count();
     let dir_count = scan.entries.iter().filter(|entry| entry.is_dir).count();
+    let total_bytes: u64 = scan
+        .entries
+        .iter()
+        .filter(|entry| !entry.is_dir)
+        .map(|entry| entry.size)
+        .sum();
+    let over_2gb_count = scan
+        .entries
+        .iter()
+        .filter(|entry| !entry.is_dir && entry.size > FREE_UPLOAD_LIMIT_BYTES)
+        .count();
 
-    println!("Folder: {}", canonical.display());
-    println!(
-        "Preview: {file_count} files, {dir_count} folders, {} skipped symlinks",
+    let mut preview = format!(
+        "Folder:   {}\nContents: {file_count} files ({}) · {dir_count} folders\nSymlinks: {} skipped",
+        canonical.display(),
+        HumanBytes(total_bytes),
         scan.skipped_symlinks.len()
     );
+    if over_2gb_count > 0 {
+        preview.push_str(&format!(
+            "\nWarning:  {over_2gb_count} file(s) exceed 2 GiB free limit (skipped unless Premium)"
+        ));
+    }
+    if in_wizard {
+        cliclack::note("Sync folder preview", preview)?;
+    } else {
+        println!("{preview}");
+    }
 
     if io::stdin().is_terminal() {
         let confirmed = cliclack::confirm("Save this folder as the TgTrunk sync root?")
             .initial_value(true)
             .interact()?;
         if !confirmed {
-            println!("Cancelled; local.db was not modified.");
-            return Ok(());
+            if !in_wizard {
+                println!("Cancelled; local.db was not modified.");
+            }
+            return Ok(false);
         }
     }
 
@@ -597,17 +1029,24 @@ fn run_init_command(data_dir: &Path, folder: &Path) -> Result<()> {
         .save_app_state(&state)
         .context("failed to save sync folder to local.db")?;
 
-    println!("Saved sync folder: {}", canonical.display());
-    if state.channel_id.is_none() {
-        println!("Next: run `tgtrunk channel` and then `tgtrunk sync`");
+    if in_wizard {
+        cliclack::log::success(format!("Saved folder: {}", canonical.display()))?;
     } else {
-        println!("Next: run `tgtrunk sync` or `tgtrunk tui`");
+        println!("Saved sync folder: {}", canonical.display());
+        if state.channel_id.is_none() {
+            println!("Next: run `tgtrunk` or `tgtrunk channel`");
+        } else {
+            println!("Next: run `tgtrunk` or `tgtrunk sync`");
+        }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 async fn run_sync_command(data_dir: &Path) -> Result<()> {
+    if !ensure_setup_ready(data_dir).await? {
+        return Ok(());
+    }
     let engine = build_configured_engine(data_dir).await?;
     if engine
         .status()
@@ -637,6 +1076,9 @@ async fn run_sync_command(_data_dir: &Path) -> Result<()> {
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 async fn run_watch_command(data_dir: &Path) -> Result<()> {
+    if !ensure_setup_ready(data_dir).await? {
+        return Ok(());
+    }
     let engine = build_configured_engine(data_dir).await?;
     let rx = engine.subscribe();
     let cancel = CancellationToken::new();
@@ -666,8 +1108,11 @@ async fn run_watch_command(_data_dir: &Path) -> Result<()> {
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 async fn run_tui_command(data_dir: &Path) -> Result<()> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    if !is_interactive_tty() {
         bail!("interactive dashboard requires a TTY; use `tgtrunk sync`, `watch`, or `status`");
+    }
+    if !ensure_setup_ready(data_dir).await? {
+        return Ok(());
     }
     let engine = build_configured_engine(data_dir).await?;
     let cancel = CancellationToken::new();
@@ -868,6 +1313,76 @@ mod tests {
     use tgtrunk_model::MessageId;
 
     use super::*;
+
+    #[test]
+    fn next_setup_step_guides_missing_requirements_in_order() {
+        let fresh = default_app_state();
+        assert_eq!(next_setup_step(false, None), SetupStep::Login);
+        assert_eq!(next_setup_step(false, Some(&fresh)), SetupStep::Login);
+        assert_eq!(next_setup_step(true, None), SetupStep::Channel);
+        assert_eq!(next_setup_step(true, Some(&fresh)), SetupStep::Channel);
+
+        let mut with_channel = default_app_state();
+        with_channel.channel_id = Some(ChannelId::new(-100_123));
+        assert_eq!(
+            next_setup_step(true, Some(&with_channel)),
+            SetupStep::InitFolder
+        );
+
+        let mut ready = with_channel;
+        ready.sync_root = Some(PathBuf::from("sync-root"));
+        assert_eq!(next_setup_step(true, Some(&ready)), SetupStep::Ready);
+    }
+
+    #[test]
+    fn parse_folder_input_trims_quotes_and_validates_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir_str = temp.path().display().to_string();
+        let quoted = format!("  \"{dir_str}\"  ");
+        assert_eq!(
+            parse_folder_input(&quoted).expect("quoted existing dir must pass"),
+            temp.path()
+        );
+        let single_quoted = format!("'{dir_str}'");
+        assert_eq!(
+            parse_folder_input(&single_quoted).expect("single-quoted dir must pass"),
+            temp.path()
+        );
+
+        assert!(parse_folder_input("   ").is_err());
+        let missing = temp.path().join("does-not-exist");
+        assert!(parse_folder_input(&missing.display().to_string()).is_err());
+
+        let file_path = temp.path().join("plain.txt");
+        fs::write(&file_path, b"hi").expect("write file");
+        assert!(parse_folder_input(&file_path.display().to_string()).is_err());
+    }
+
+    #[test]
+    fn parse_api_credentials_and_phone_validate_user_input() {
+        assert_eq!(parse_api_id(" 12345678 ").expect("valid api id"), 12345678);
+        assert!(parse_api_id("0").is_err());
+        assert!(parse_api_id("-5").is_err());
+        assert!(parse_api_id("abc").is_err());
+
+        let hash = "0123456789abcdef0123456789ABCDEF";
+        assert_eq!(
+            parse_api_hash(&format!("  {hash}  ")).expect("valid api hash"),
+            hash
+        );
+        assert!(parse_api_hash("too-short").is_err());
+        assert!(parse_api_hash(&"z".repeat(32)).is_err());
+
+        assert_eq!(
+            parse_phone_number(" +1 555-123-4567 ").expect("valid phone"),
+            "+15551234567"
+        );
+        assert!(parse_phone_number("15551234567").is_err());
+        assert!(parse_phone_number("+123").is_err());
+        assert!(parse_phone_number("+1555abc4567").is_err());
+
+        assert!(!os_keychain_name().is_empty());
+    }
 
     #[test]
     fn sync_root_switch_guard_allows_safe_and_rejects_paired_changes() {
