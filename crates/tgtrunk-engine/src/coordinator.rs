@@ -472,6 +472,8 @@ where
         sync_mode: SyncMode,
         delete_policy: DeletePolicy,
     ) -> Result<SyncBinding, TgTrunkError> {
+        // Hold `bindings` across DB write and live update so concurrent edits cannot diverge.
+        let runtimes = self.lock_bindings()?;
         let mut binding = self
             .workspace_store
             .get_binding(binding_id)?
@@ -479,7 +481,7 @@ where
         binding.sync_mode = sync_mode;
         binding.delete_policy = delete_policy;
         self.workspace_store.update_binding(&binding)?;
-        if let Some(runtime) = self.lock_bindings()?.get(&binding_id) {
+        if let Some(runtime) = runtimes.get(&binding_id) {
             runtime.engine.set_policy(sync_mode, delete_policy)?;
         }
         Ok(binding)
@@ -695,7 +697,9 @@ where
                 let Some(rt) = runtimes.get_mut(&binding.binding_id) else {
                     continue;
                 };
-                rt.paused = false;
+                if rt.paused {
+                    continue;
+                }
                 rt.watch_cancel = Some(child_cancel.clone());
                 rt.remote_wake_tx = Some(remote_wake_tx);
                 (rt.engine.clone(), Arc::clone(&rt.fs))
@@ -726,16 +730,17 @@ where
         &self,
         binding_id: BindingId,
     ) -> Result<BindingEngine<T, C>, TgTrunkError> {
+        {
+            let mut runtimes = self.lock_bindings()?;
+            if runtimes.contains_key(&binding_id) {
+                return self.sync_runtime_from_store(&mut runtimes, binding_id);
+            }
+        }
+
         let binding = self
             .workspace_store
             .get_binding(binding_id)?
             .ok_or_else(|| TgTrunkError::NotFound(format!("binding '{binding_id}' not found")))?;
-        if let Some(existing) = self.lock_bindings()?.get(&binding_id) {
-            existing
-                .engine
-                .set_policy(binding.sync_mode, binding.delete_policy)?;
-            return Ok(existing.engine.clone());
-        }
 
         let session = self.ensure_channel_session(binding.channel_id)?;
         let filter = SubtreeFilter::new(binding.remote_prefix.clone());
@@ -774,7 +779,7 @@ where
         );
 
         let mut runtimes = self.lock_bindings()?;
-        let runtime = runtimes
+        runtimes
             .entry(binding_id)
             .or_insert_with(|| BindingRuntime {
                 channel_id,
@@ -784,11 +789,24 @@ where
                 watch_cancel: None,
                 remote_wake_tx: None,
             });
-        // Re-read under `bindings` lock so concurrent update_binding_rules/remove_binding cannot lose.
+        self.sync_runtime_from_store(&mut runtimes, binding_id)
+    }
+
+    fn sync_runtime_from_store(
+        &self,
+        runtimes: &mut BindingRuntimeMap<T, C>,
+        binding_id: BindingId,
+    ) -> Result<BindingEngine<T, C>, TgTrunkError> {
+        // Re-read under `bindings` lock so concurrent edits/deletes cannot revert newer state.
         let Some(latest) = self.workspace_store.get_binding(binding_id)? else {
             runtimes.remove(&binding_id);
             return Err(TgTrunkError::NotFound(format!(
                 "binding '{binding_id}' not found"
+            )));
+        };
+        let Some(runtime) = runtimes.get_mut(&binding_id) else {
+            return Err(TgTrunkError::NotFound(format!(
+                "binding '{binding_id}' runtime not found"
             )));
         };
         runtime
@@ -1430,5 +1448,184 @@ mod tests {
         let statuses = coord.list_statuses().expect("list statuses");
         assert_eq!(statuses[0].channel_title, "Untitled channel");
         assert!(!statuses[0].channel_title.contains("6062023612"));
+    }
+
+    struct PauseFirstGetStore {
+        inner: SqliteWorkspaceStore,
+        paused_once: std::sync::atomic::AtomicBool,
+        hit_tx: mpsc::UnboundedSender<()>,
+        release_rx: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl WorkspaceStore for PauseFirstGetStore {
+        fn load_device_id(&self) -> Result<Option<DeviceId>, TgTrunkError> {
+            self.inner.load_device_id()
+        }
+        fn save_device_id(&self, device_id: DeviceId) -> Result<(), TgTrunkError> {
+            self.inner.save_device_id(device_id)
+        }
+        fn upsert_channel(&self, channel: &ChannelRecord) -> Result<(), TgTrunkError> {
+            self.inner.upsert_channel(channel)
+        }
+        fn get_channel(
+            &self,
+            channel_id: ChannelId,
+        ) -> Result<Option<ChannelRecord>, TgTrunkError> {
+            self.inner.get_channel(channel_id)
+        }
+        fn list_channels(&self) -> Result<Vec<ChannelRecord>, TgTrunkError> {
+            self.inner.list_channels()
+        }
+        fn update_channel_title(
+            &self,
+            channel_id: ChannelId,
+            title: &str,
+            seen_at: i64,
+        ) -> Result<(), TgTrunkError> {
+            self.inner.update_channel_title(channel_id, title, seen_at)
+        }
+        fn delete_channel_if_unreferenced(
+            &self,
+            channel_id: ChannelId,
+        ) -> Result<bool, TgTrunkError> {
+            self.inner.delete_channel_if_unreferenced(channel_id)
+        }
+        fn save_channel_pending_meta(
+            &self,
+            channel_id: ChannelId,
+            bytes: &[u8],
+        ) -> Result<(), TgTrunkError> {
+            self.inner.save_channel_pending_meta(channel_id, bytes)
+        }
+        fn load_channel_pending_meta(
+            &self,
+            channel_id: ChannelId,
+        ) -> Result<Option<Vec<u8>>, TgTrunkError> {
+            self.inner.load_channel_pending_meta(channel_id)
+        }
+        fn clear_channel_pending_meta(&self, channel_id: ChannelId) -> Result<(), TgTrunkError> {
+            self.inner.clear_channel_pending_meta(channel_id)
+        }
+        fn create_binding(&self, binding: &SyncBinding) -> Result<(), TgTrunkError> {
+            self.inner.create_binding(binding)
+        }
+        fn update_binding(&self, binding: &SyncBinding) -> Result<(), TgTrunkError> {
+            self.inner.update_binding(binding)
+        }
+        fn get_binding(&self, binding_id: BindingId) -> Result<Option<SyncBinding>, TgTrunkError> {
+            let row = self.inner.get_binding(binding_id)?;
+            if self
+                .paused_once
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                let _ = self.hit_tx.send(());
+                if let Some(rx) = self.release_rx.lock().expect("release lock").take() {
+                    let _ = rx.recv_timeout(Duration::from_millis(150));
+                }
+            }
+            Ok(row)
+        }
+        fn list_bindings(&self) -> Result<Vec<SyncBinding>, TgTrunkError> {
+            self.inner.list_bindings()
+        }
+        fn delete_binding(&self, binding_id: BindingId) -> Result<(), TgTrunkError> {
+            self.inner.delete_binding(binding_id)
+        }
+        fn binding_store(&self, binding_id: BindingId) -> Arc<dyn LocalStore> {
+            self.inner.binding_store(binding_id)
+        }
+        fn load_ui_preferences(&self) -> Result<tgtrunk_model::UiPreferences, TgTrunkError> {
+            self.inner.load_ui_preferences()
+        }
+        fn save_ui_preferences(
+            &self,
+            prefs: &tgtrunk_model::UiPreferences,
+        ) -> Result<(), TgTrunkError> {
+            self.inner.save_ui_preferences(prefs)
+        }
+    }
+
+    #[test]
+    fn ensure_binding_engine_fast_path_does_not_revert_concurrent_rule_update() {
+        let (hit_tx, mut hit_rx) = mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store = Arc::new(PauseFirstGetStore {
+            inner: SqliteWorkspaceStore::open_in_memory().expect("open store"),
+            paused_once: std::sync::atomic::AtomicBool::new(true),
+            hit_tx,
+            release_rx: StdMutex::new(Some(release_rx)),
+        });
+        let coord = Arc::new(MultiBindingCoordinator::new(
+            Arc::new(StubTransport::new()),
+            Arc::clone(&store),
+            Arc::new(StubClock),
+            local_fs_for,
+            || Ok(Arc::new(LoroMetadataStore::new(4)?) as Arc<dyn MetadataStore>),
+            EngineConfig::default(),
+        ));
+        let dir = TempDir::new().expect("dir");
+        let binding = coord
+            .add_binding(
+                dir.path(),
+                ChannelId::new(-100_789),
+                "Notes",
+                None,
+                SyncMode::Mirror,
+                DeletePolicy::KeepRemote,
+            )
+            .expect("add binding");
+
+        // Warm runtime cache so next ensure_binding_engine takes the existing-runtime fast path.
+        let engine = coord
+            .ensure_binding_engine(binding.binding_id)
+            .expect("warm engine");
+        assert_eq!(
+            engine.current_policy().expect("initial policy"),
+            (SyncMode::Mirror, DeletePolicy::KeepRemote)
+        );
+
+        // Arm one pause right after get_binding returns the stale row.
+        store
+            .paused_once
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let coord_ensure = Arc::clone(&coord);
+        let ensure_handle =
+            std::thread::spawn(move || coord_ensure.ensure_binding_engine(binding.binding_id));
+
+        hit_rx.blocking_recv().expect("hit get_binding");
+        let coord_update = Arc::clone(&coord);
+        let update_handle = std::thread::spawn(move || {
+            let res = coord_update.update_binding_rules(
+                binding.binding_id,
+                SyncMode::OnDemand,
+                DeletePolicy::Mirror,
+            );
+            let _ = release_tx.send(());
+            res
+        });
+
+        let ensure_res = ensure_handle.join().expect("join ensure");
+        assert!(ensure_res.is_ok());
+        update_handle
+            .join()
+            .expect("join update")
+            .expect("update ok");
+
+        let db_row = store
+            .inner
+            .get_binding(binding.binding_id)
+            .expect("db read")
+            .expect("db row");
+        assert_eq!(
+            engine.current_policy().expect("final policy"),
+            (db_row.sync_mode, db_row.delete_policy),
+            "live engine policy must stay in sync with persisted DB row"
+        );
     }
 }
