@@ -597,6 +597,8 @@ where
         let Some(mut prepared) = self.prepare_remote_state(&mut active, &mut summary).await? else {
             return Ok(summary);
         };
+        let remote = self.meta.to_tree_snapshot()?;
+        self.revalidate_os_skipped(&remote)?;
 
         let is_premium = self.transport.is_premium().await?;
         let size_limit = if is_premium {
@@ -608,7 +610,6 @@ where
         let local = self
             .build_local_state(&synced, size_limit, &mut summary)
             .await?;
-        let remote = self.meta.to_tree_snapshot()?;
         let plan_opts = PlanOptions {
             mode: self.config.sync_mode,
             delete_policy: self.config.delete_policy,
@@ -632,6 +633,74 @@ where
         self.flush_if_needed(&mut active, &mut prepared, &commits, &mut summary)
             .await?;
         Ok(summary)
+    }
+
+    /// Downloads one remote file by `NodeId` (used for `SyncMode::OnDemand` cloud-only rows).
+    pub async fn fetch_node(&self, node_id: NodeId) -> Result<RelPath, TgTrunkError> {
+        let _guard = self.sync_lock.lock().await;
+        let Some(mut active) = self.load_active_context()? else {
+            return Err(TgTrunkError::InvalidState("binding is paused".to_owned()));
+        };
+        let mut summary = SyncSummary::default();
+        if self
+            .prepare_remote_state(&mut active, &mut summary)
+            .await?
+            .is_none()
+        {
+            let reason = summary
+                .warnings
+                .pop()
+                .unwrap_or_else(|| "remote index unavailable".to_owned());
+            return Err(TgTrunkError::IndexUnavailable(reason));
+        }
+
+        let mut entry = self
+            .meta
+            .to_tree_snapshot()?
+            .files
+            .into_iter()
+            .find(|file| file.node_id == node_id)
+            .ok_or_else(|| TgTrunkError::NotFound(format!("remote node {node_id} not found")))?;
+
+        if let Err(err) = self.fs.validate_rel_path(&entry.rel_path) {
+            self.record_os_skip(entry.node_id, &entry.rel_path, &err.to_string())?;
+            return Err(err);
+        }
+
+        let (size, mtime) = if entry.size == 0 {
+            self.fs.write_empty_file(&entry.rel_path)?;
+            entry.sha256 = empty_sha256()?;
+            file_size_and_mtime(&self.fs.absolute_path(&entry.rel_path))?
+        } else {
+            if entry.msg_id.is_none() {
+                return Err(TgTrunkError::Transport(format!(
+                    "missing msg_id for remote file '{}'",
+                    entry.rel_path
+                )));
+            }
+            download_commit_and_cleanup(
+                Arc::clone(&self.transport),
+                Arc::clone(&self.fs),
+                self.events.clone(),
+                entry.rel_path.clone(),
+                entry.remote_file_id.clone(),
+                entry.sha256.clone(),
+            )
+            .await?
+        };
+
+        entry.size = size;
+        entry.mtime = mtime;
+        self.upsert_synced_file_replacing_path(&entry)?;
+        self.local_store.clear_local_dismissed(&entry.node_id)?;
+        self.local_store.clear_os_skipped(&entry.node_id)?;
+        if let Some(msg_id) = entry.msg_id {
+            self.emit(SyncEvent::Downloaded {
+                rel_path: entry.rel_path.clone(),
+                msg_id,
+            });
+        }
+        Ok(entry.rel_path)
     }
 
     /// Watches local filesystem, matching-channel updates, and compaction timers until cancelled.
@@ -1234,6 +1303,9 @@ where
         }
 
         for (node_id, rel_path) in &buckets.write_zero_byte {
+            if !self.ensure_valid_remote_path(*node_id, rel_path, summary)? {
+                continue;
+            }
             self.fs.write_empty_file(rel_path)?;
             let mtime = file_size_and_mtime(&self.fs.absolute_path(rel_path))?.1;
             let device = remote_by_path
@@ -1252,6 +1324,7 @@ where
                 device_id: device,
             };
             self.upsert_synced_file_replacing_path(&entry)?;
+            self.local_store.clear_os_skipped(node_id)?;
             summary.downloaded += 1;
         }
         Ok(())
@@ -1436,6 +1509,9 @@ where
                 ));
                 continue;
             };
+            if !self.ensure_valid_remote_path(node_id, &rel_path, summary)? {
+                continue;
+            }
             let job_id = pending_jobs.enqueue_if_absent(
                 self.local_store.as_ref(),
                 QueueJobKind::Download,
@@ -1501,6 +1577,7 @@ where
                 synced_entry.mtime = mtime;
                 let rel_path = synced_entry.rel_path.clone();
                 self.upsert_synced_file_replacing_path(&synced_entry)?;
+                self.local_store.clear_os_skipped(&synced_entry.node_id)?;
                 self.local_store.complete_job(item.job_id)?;
                 summary.downloaded += 1;
                 self.emit(SyncEvent::Downloaded {
@@ -2025,6 +2102,63 @@ where
             self.local_store.delete_synced_file(&existing.node_id)?;
         }
         self.local_store.upsert_synced_file(entry)
+    }
+
+    fn record_os_skip(
+        &self,
+        node_id: NodeId,
+        rel_path: &RelPath,
+        reason: &str,
+    ) -> Result<(), TgTrunkError> {
+        self.local_store
+            .mark_os_skipped(&node_id, rel_path, reason)?;
+        self.emit(SyncEvent::Skipped {
+            rel_path: rel_path.clone(),
+            reason: reason.to_owned(),
+        });
+        Ok(())
+    }
+
+    fn ensure_valid_remote_path(
+        &self,
+        node_id: NodeId,
+        rel_path: &RelPath,
+        summary: &mut SyncSummary,
+    ) -> Result<bool, TgTrunkError> {
+        let Err(err) = self.fs.validate_rel_path(rel_path) else {
+            return Ok(true);
+        };
+        let reason = err.to_string();
+        self.record_os_skip(node_id, rel_path, &reason)?;
+        summary.skipped += 1;
+        summary
+            .warnings
+            .push(format!("skipped '{rel_path}': {reason}"));
+        Ok(false)
+    }
+
+    // Clears stale skips once a remote rename makes the path valid on this OS.
+    fn revalidate_os_skipped(&self, remote: &TreeSnapshot) -> Result<(), TgTrunkError> {
+        let skipped = self.local_store.list_os_skipped()?;
+        if skipped.is_empty() {
+            return Ok(());
+        }
+        for (node_id, rel_path) in remote
+            .files
+            .iter()
+            .map(|entry| (entry.node_id, &entry.rel_path))
+            .chain(
+                remote
+                    .dirs
+                    .iter()
+                    .map(|entry| (entry.node_id, &entry.rel_path)),
+            )
+        {
+            if skipped.contains(&node_id) && self.fs.validate_rel_path(rel_path).is_ok() {
+                self.local_store.clear_os_skipped(&node_id)?;
+            }
+        }
+        Ok(())
     }
 
     fn load_initialized_state(&self) -> Result<AppState, TgTrunkError> {

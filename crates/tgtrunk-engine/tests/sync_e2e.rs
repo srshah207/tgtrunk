@@ -13,9 +13,9 @@ use tgtrunk_engine::{EngineConfig, TgTrunkEngine};
 use tgtrunk_fs::{EchoGuard, LocalFs};
 use tgtrunk_meta::LoroMetadataStore;
 use tgtrunk_model::{
-    AppState, ChannelId, Clock, DeletePolicy, DeviceId, FileSystem, LocalStore, MessageId, RelPath,
-    RemoteMessage, RemoteUpdate, ScanResult, Sha256Hex, SyncEvent, SyncMode, TgTrunkError,
-    Transport,
+    AppState, ChannelId, Clock, DeletePolicy, DeviceId, FileEntry, FileSystem, LocalStore,
+    MessageId, NodeId, RelPath, RemoteMessage, RemoteUpdate, ScanResult, Sha256Hex,
+    SnapshotCaptionV1, SyncEvent, SyncMode, TgTrunkError, Transport,
 };
 use tgtrunk_store::SqliteLocalStore;
 use tokio::sync::mpsc;
@@ -1871,4 +1871,591 @@ async fn confirm_blocked_deletes_preserves_pending_list_on_transport_error() {
             .blocked_deletes,
         0
     );
+}
+
+#[derive(Clone)]
+struct RejectPathFs {
+    inner: LocalFs,
+    rejected_rel: RelPath,
+}
+
+impl FileSystem for RejectPathFs {
+    fn scan(&self) -> Result<ScanResult, TgTrunkError> {
+        self.inner.scan()
+    }
+
+    fn sha256_file(&self, rel_path: &RelPath) -> Result<Sha256Hex, TgTrunkError> {
+        self.inner.sha256_file(rel_path)
+    }
+
+    fn commit_staged_file(
+        &self,
+        staged_path: &Path,
+        dest_rel: &RelPath,
+        expected_sha256: &Sha256Hex,
+    ) -> Result<(), TgTrunkError> {
+        self.inner
+            .commit_staged_file(staged_path, dest_rel, expected_sha256)
+    }
+
+    fn watch(&self, debounce: Duration) -> Result<mpsc::Receiver<Vec<RelPath>>, TgTrunkError> {
+        self.inner.watch(debounce)
+    }
+
+    fn create_dir_all(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        self.inner.create_dir_all(rel_path)
+    }
+
+    fn write_empty_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        self.inner.write_empty_file(rel_path)
+    }
+
+    fn rename_file(&self, from: &RelPath, to: &RelPath) -> Result<(), TgTrunkError> {
+        self.inner.rename_file(from, to)
+    }
+
+    fn remove_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        self.inner.remove_file(rel_path)
+    }
+
+    fn validate_rel_path(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        if *rel_path == self.rejected_rel {
+            return Err(TgTrunkError::InvalidPath {
+                path: rel_path.to_string(),
+                reason: "reserved OS filename".to_owned(),
+            });
+        }
+        self.inner.validate_rel_path(rel_path)
+    }
+
+    fn absolute_path(&self, rel_path: &RelPath) -> PathBuf {
+        self.inner.absolute_path(rel_path)
+    }
+}
+
+fn seed_remote_snapshot(
+    transport: &FakeTransport,
+    channel_id: ChannelId,
+    meta: &LoroMetadataStore,
+    device_id: DeviceId,
+    clock: &FakeClock,
+) -> MessageId {
+    use tgtrunk_model::MetadataStore;
+    let snap_bytes = meta.export_snapshot().expect("export snapshot");
+    let caption = SnapshotCaptionV1 {
+        checkpoint_msg_id: MessageId::new(0),
+        device_id,
+        created_unix: clock.now_unix(),
+    }
+    .encode();
+    let rt = tokio::runtime::Handle::current();
+    let msg = tokio::task::block_in_place(|| {
+        rt.block_on(async {
+            let existing = transport
+                .get_pinned_message(channel_id)
+                .await
+                .expect("get pinned");
+            match existing {
+                Some(pinned) => transport
+                    .edit_message_media_bytes(
+                        channel_id,
+                        pinned.msg_id,
+                        &snap_bytes,
+                        "snapshot.loro",
+                        &caption,
+                    )
+                    .await
+                    .expect("edit snapshot"),
+                None => {
+                    let uploaded = transport
+                        .upload_bytes(channel_id, &snap_bytes, "snapshot.loro", &caption)
+                        .await
+                        .expect("upload snapshot");
+                    transport
+                        .pin_message(channel_id, uploaded.msg_id)
+                        .await
+                        .expect("pin snapshot");
+                    uploaded
+                }
+            }
+        })
+    });
+    msg.msg_id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn download_skips_os_invalid_path_without_transfer() {
+    use tgtrunk_model::MetadataStore;
+
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-os-skip")
+        .await
+        .expect("create channel");
+
+    // Seed a remote file named "CON.txt" without touching the host OS filesystem.
+    let seed_meta = LoroMetadataStore::new(1).expect("seed meta");
+    let seed_device = DeviceId::new();
+    let payload = b"reserved device name payload";
+    let uploaded = transport
+        .upload_bytes(channel.id, payload, "CON.txt", "seed")
+        .await
+        .expect("upload payload");
+    let con_rel = RelPath::parse("CON.txt").expect("rel path");
+    let con_node_id = NodeId::new();
+    let sha256 =
+        Sha256Hex::parse("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+            .expect("sha256");
+    seed_meta
+        .upsert_file(&FileEntry {
+            node_id: con_node_id,
+            rel_path: con_rel.clone(),
+            name: "CON.txt".to_owned(),
+            size: payload.len() as u64,
+            mtime: clock.now_unix(),
+            sha256,
+            msg_id: Some(uploaded.msg_id),
+            remote_file_id: uploaded.remote_file_id.clone(),
+            device_id: seed_device,
+        })
+        .expect("upsert CON.txt");
+    seed_remote_snapshot(&transport, channel.id, &seed_meta, seed_device, &clock);
+
+    let db_dir = TempDir::new().expect("db dir");
+    let db_path = db_dir.path().join("local.db");
+    let sync_dir = TempDir::new().expect("sync dir");
+    let store_b = SqliteLocalStore::open(&db_path).expect("open store B");
+    store_b
+        .save_app_state(&AppState {
+            device_id: DeviceId::new(),
+            channel_id: Some(channel.id),
+            sync_root: Some(sync_dir.path().to_path_buf()),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            paused: false,
+        })
+        .expect("seed app_state");
+    let fs_b = RejectPathFs {
+        inner: LocalFs::new(sync_dir.path().to_path_buf(), Arc::new(EchoGuard::new())),
+        rejected_rel: con_rel.clone(),
+    };
+    let engine_b = TgTrunkEngine::new(
+        transport.clone(),
+        LoroMetadataStore::new(2).expect("meta B"),
+        store_b,
+        fs_b,
+        clock,
+        EngineConfig::default(),
+    );
+
+    let mut events_rx = engine_b.subscribe();
+    let summary = engine_b.sync_once().await.expect("sync should skip");
+    let events = collect_events(&mut events_rx);
+
+    assert_eq!(summary.skipped, 1);
+    assert_eq!(summary.downloaded, 0);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, SyncEvent::Skipped { rel_path, .. } if *rel_path == con_rel)),
+        "expected Skipped event for CON.txt, got {events:?}"
+    );
+    let con_file_id = uploaded.remote_file_id.expect("remote_file_id");
+    assert_eq!(
+        transport
+            .download_calls()
+            .iter()
+            .filter(|id| id.as_str() == con_file_id)
+            .count(),
+        0,
+        "OS-invalid file must transfer zero bytes"
+    );
+
+    let inspect = SqliteLocalStore::open(&db_path).expect("reopen local.db");
+    assert!(
+        inspect
+            .list_os_skipped()
+            .expect("list_os_skipped")
+            .contains(&con_node_id),
+        "CON.txt node_id must be recorded in os_skipped_nodes"
+    );
+
+    let second = engine_b.sync_once().await.expect("second sync");
+    assert_eq!(second.deleted_remote, 0);
+    assert_eq!(second.downloaded, 0);
+    assert!(transport.deleted_msg_ids().is_empty());
+    assert_eq!(
+        transport
+            .download_calls()
+            .iter()
+            .filter(|id| id.as_str() == con_file_id)
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn fetch_node_downloads_single_cloud_file_in_on_demand_mode() {
+    use tgtrunk_model::MetadataStore;
+
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-on-demand")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+    dev_a.write_file("one.txt", b"first cloud file");
+    dev_a.write_file("sub/two.txt", b"second cloud file");
+    dev_a.engine.sync_once().await.expect("A uploads two files");
+
+    let db_dir = TempDir::new().expect("db dir");
+    let db_path = db_dir.path().join("local.db");
+    let sync_dir = TempDir::new().expect("sync dir");
+    let store_b = SqliteLocalStore::open(&db_path).expect("open store B");
+    store_b
+        .save_app_state(&AppState {
+            device_id: DeviceId::new(),
+            channel_id: Some(channel.id),
+            sync_root: Some(sync_dir.path().to_path_buf()),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            paused: false,
+        })
+        .expect("seed app_state");
+    let cfg = EngineConfig {
+        sync_mode: SyncMode::OnDemand,
+        ..EngineConfig::default()
+    };
+    let engine_b = TgTrunkEngine::new(
+        transport.clone(),
+        LoroMetadataStore::new(2).expect("meta B"),
+        store_b,
+        LocalFs::new(sync_dir.path().to_path_buf(), Arc::new(EchoGuard::new())),
+        clock,
+        cfg,
+    );
+
+    let initial = engine_b.sync_once().await.expect("B on-demand sync");
+    assert_eq!(initial.downloaded, 0);
+    assert!(!sync_dir.path().join("one.txt").exists());
+    assert!(!sync_dir.path().join("sub/two.txt").exists());
+
+    // Read pinned snapshot bytes to discover node_id of one.txt.
+    let pinned = transport
+        .get_pinned_message(channel.id)
+        .await
+        .expect("get pinned")
+        .expect("pinned snapshot");
+    let staged = transport
+        .download_to_staging(
+            pinned.remote_file_id.as_deref().expect("file id"),
+            None,
+            None,
+        )
+        .await
+        .expect("stage snapshot");
+    let snap_bytes = fs::read(&staged).expect("read snapshot");
+    transport
+        .remove_staged_file(&staged)
+        .await
+        .expect("cleanup staged");
+    let inspect_meta = LoroMetadataStore::new(99).expect("inspect meta");
+    inspect_meta
+        .import_bytes(&snap_bytes)
+        .expect("import snapshot");
+    let id_1 = inspect_meta
+        .to_tree_snapshot()
+        .expect("tree snapshot")
+        .files
+        .into_iter()
+        .find(|f| f.rel_path.as_str() == "one.txt")
+        .expect("one.txt entry")
+        .node_id;
+
+    let mut events_rx = engine_b.subscribe();
+    let fetched = engine_b
+        .fetch_node(id_1)
+        .await
+        .expect("fetch_node should download one.txt");
+    let events = collect_events(&mut events_rx);
+
+    assert_eq!(fetched.as_str(), "one.txt");
+    assert_eq!(
+        fs::read(sync_dir.path().join("one.txt")).expect("read one.txt"),
+        b"first cloud file"
+    );
+    assert!(!sync_dir.path().join("sub/two.txt").exists());
+    assert!(events.iter().any(
+        |e| matches!(e, SyncEvent::Downloaded { rel_path, .. } if rel_path.as_str() == "one.txt")
+    ));
+
+    let inspect_store = SqliteLocalStore::open(&db_path).expect("reopen local.db");
+    let synced = inspect_store.list_synced_files().expect("list synced");
+    assert_eq!(synced.len(), 1);
+    assert_eq!(synced[0].rel_path.as_str(), "one.txt");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fetch_node_handles_zero_byte_missing_and_os_invalid_paths() {
+    use tgtrunk_model::MetadataStore;
+
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-fetch-edges")
+        .await
+        .expect("create channel");
+
+    let seed_meta = LoroMetadataStore::new(1).expect("seed meta");
+    let seed_device = DeviceId::new();
+    let empty_hash =
+        Sha256Hex::parse("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+            .expect("empty sha256");
+    let zero_rel = RelPath::parse("empty.txt").expect("zero rel");
+    let zero_id = NodeId::new();
+    seed_meta
+        .upsert_file(&FileEntry {
+            node_id: zero_id,
+            rel_path: zero_rel.clone(),
+            name: "empty.txt".to_owned(),
+            size: 0,
+            mtime: clock.now_unix(),
+            sha256: empty_hash.clone(),
+            msg_id: None,
+            remote_file_id: None,
+            device_id: seed_device,
+        })
+        .expect("upsert empty.txt");
+
+    let con_rel = RelPath::parse("CON.txt").expect("con rel");
+    let con_id = NodeId::new();
+    let con_msg = transport
+        .upload_bytes(channel.id, b"bad name", "CON.txt", "seed")
+        .await
+        .expect("upload CON.txt");
+    seed_meta
+        .upsert_file(&FileEntry {
+            node_id: con_id,
+            rel_path: con_rel.clone(),
+            name: "CON.txt".to_owned(),
+            size: 8,
+            mtime: clock.now_unix(),
+            sha256: empty_hash,
+            msg_id: Some(con_msg.msg_id),
+            remote_file_id: con_msg.remote_file_id.clone(),
+            device_id: seed_device,
+        })
+        .expect("upsert CON.txt");
+    seed_remote_snapshot(&transport, channel.id, &seed_meta, seed_device, &clock);
+
+    let db_dir = TempDir::new().expect("db dir");
+    let db_path = db_dir.path().join("local.db");
+    let sync_dir = TempDir::new().expect("sync dir");
+    let store_b = SqliteLocalStore::open(&db_path).expect("open store B");
+    store_b
+        .save_app_state(&AppState {
+            device_id: DeviceId::new(),
+            channel_id: Some(channel.id),
+            sync_root: Some(sync_dir.path().to_path_buf()),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            paused: false,
+        })
+        .expect("seed app_state");
+    let engine_b = TgTrunkEngine::new(
+        transport.clone(),
+        LoroMetadataStore::new(2).expect("meta B"),
+        store_b,
+        RejectPathFs {
+            inner: LocalFs::new(sync_dir.path().to_path_buf(), Arc::new(EchoGuard::new())),
+            rejected_rel: con_rel.clone(),
+        },
+        clock,
+        EngineConfig {
+            sync_mode: SyncMode::OnDemand,
+            ..EngineConfig::default()
+        },
+    );
+
+    // Unknown node returns NotFound.
+    assert!(matches!(
+        engine_b.fetch_node(NodeId::new()).await,
+        Err(TgTrunkError::NotFound(_))
+    ));
+
+    // 0-byte node writes empty file and records synced_files.
+    let zero_path = engine_b
+        .fetch_node(zero_id)
+        .await
+        .expect("fetch 0-byte file");
+    assert_eq!(zero_path, zero_rel);
+    assert_eq!(
+        fs::metadata(sync_dir.path().join("empty.txt"))
+            .expect("empty meta")
+            .len(),
+        0
+    );
+
+    // OS-invalid path returns InvalidPath, marks os_skipped, emits Skipped, and downloads 0 bytes.
+    let mut events_rx = engine_b.subscribe();
+    assert!(matches!(
+        engine_b.fetch_node(con_id).await,
+        Err(TgTrunkError::InvalidPath { .. })
+    ));
+    let events = collect_events(&mut events_rx);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, SyncEvent::Skipped { rel_path, .. } if *rel_path == con_rel))
+    );
+    let con_file_id = con_msg.remote_file_id.expect("con remote_file_id");
+    assert_eq!(
+        transport
+            .download_calls()
+            .iter()
+            .filter(|id| id.as_str() == con_file_id)
+            .count(),
+        0
+    );
+    let inspect = SqliteLocalStore::open(&db_path).expect("reopen local.db");
+    assert!(
+        inspect
+            .list_os_skipped()
+            .expect("list_os_skipped")
+            .contains(&con_id)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_zero_byte_skips_os_invalid_path_and_confirm_clears_os_skipped_on_rename() {
+    use tgtrunk_model::MetadataStore;
+
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-zero-skip-rename")
+        .await
+        .expect("create channel");
+
+    let seed_meta = LoroMetadataStore::new(1).expect("seed meta");
+    let seed_device = DeviceId::new();
+    let empty_hash =
+        Sha256Hex::parse("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+            .expect("empty sha256");
+    let con_rel = RelPath::parse("CON.txt").expect("con rel");
+    let node_id = NodeId::new();
+    seed_meta
+        .upsert_file(&FileEntry {
+            node_id,
+            rel_path: con_rel.clone(),
+            name: "CON.txt".to_owned(),
+            size: 0,
+            mtime: clock.now_unix(),
+            sha256: empty_hash,
+            msg_id: None,
+            remote_file_id: None,
+            device_id: seed_device,
+        })
+        .expect("upsert 0-byte CON.txt");
+    seed_remote_snapshot(&transport, channel.id, &seed_meta, seed_device, &clock);
+
+    let db_dir = TempDir::new().expect("db dir");
+    let db_path = db_dir.path().join("local.db");
+    let sync_dir = TempDir::new().expect("sync dir");
+    let store_b = SqliteLocalStore::open(&db_path).expect("open store B");
+    store_b
+        .save_app_state(&AppState {
+            device_id: DeviceId::new(),
+            channel_id: Some(channel.id),
+            sync_root: Some(sync_dir.path().to_path_buf()),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            paused: false,
+        })
+        .expect("seed app_state");
+    let engine_b = TgTrunkEngine::new(
+        transport.clone(),
+        LoroMetadataStore::new(2).expect("meta B"),
+        store_b,
+        RejectPathFs {
+            inner: LocalFs::new(sync_dir.path().to_path_buf(), Arc::new(EchoGuard::new())),
+            rejected_rel: con_rel.clone(),
+        },
+        clock.clone(),
+        EngineConfig::default(),
+    );
+
+    let skipped_pass = engine_b.sync_once().await.expect("skip 0-byte CON.txt");
+    assert_eq!(skipped_pass.skipped, 1);
+    assert_eq!(skipped_pass.downloaded, 0);
+    let inspect = SqliteLocalStore::open(&db_path).expect("reopen db");
+    assert!(
+        inspect
+            .list_os_skipped()
+            .expect("list_os_skipped")
+            .contains(&node_id)
+    );
+
+    // Seed two valid local files to trigger the mass-delete guard for confirm_blocked_deletes.
+    fs::write(sync_dir.path().join("a.txt"), b"alpha").expect("write a.txt");
+    fs::write(sync_dir.path().join("b.txt"), b"beta").expect("write b.txt");
+    engine_b.sync_once().await.expect("upload a and b");
+    fs::remove_file(sync_dir.path().join("a.txt")).expect("remove a.txt");
+    fs::remove_file(sync_dir.path().join("b.txt")).expect("remove b.txt");
+    let paused = engine_b.sync_once().await.expect("guard pause");
+    assert_eq!(paused.blocked_deletes, 2);
+
+    // Rename remote node_id from CON.txt -> safe.txt in a new snapshot.
+    let renamed_meta = LoroMetadataStore::new(3).expect("renamed meta");
+    let snap_msg = transport
+        .get_pinned_message(channel.id)
+        .await
+        .expect("get pinned")
+        .expect("pinned");
+    let staged = transport
+        .download_to_staging(snap_msg.remote_file_id.as_deref().expect("id"), None, None)
+        .await
+        .expect("stage snap");
+    renamed_meta
+        .import_bytes(&fs::read(&staged).expect("read snap"))
+        .expect("import snap");
+    transport
+        .remove_staged_file(&staged)
+        .await
+        .expect("cleanup snap");
+    renamed_meta
+        .move_node(&node_id, None, "safe.txt")
+        .expect("rename node");
+    clock.advance(5);
+    seed_remote_snapshot(&transport, channel.id, &renamed_meta, seed_device, &clock);
+
+    // confirm_blocked_deletes re-validates os_skipped and clears the renamed node.
+    engine_b
+        .confirm_blocked_deletes()
+        .await
+        .expect("confirm deletes");
+    assert!(
+        !inspect
+            .list_os_skipped()
+            .expect("list_os_skipped after confirm")
+            .contains(&node_id),
+        "renamed valid remote node must be cleared from os_skipped_nodes"
+    );
+
+    let after = engine_b.sync_once().await.expect("sync renamed safe.txt");
+    assert_eq!(after.downloaded, 1);
+    assert!(sync_dir.path().join("safe.txt").exists());
 }
