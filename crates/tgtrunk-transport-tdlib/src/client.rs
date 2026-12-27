@@ -73,6 +73,9 @@ const TDLIB_NOT_FOUND_CODE: i32 = 404;
 const TDLIB_LOG_MAX_BYTES: i64 = 10 * 1024 * 1024;
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
+// `tdlib-rs` deserializes 15 KiB `Update`/`Chat` enums with ~225 KiB debug frames; match Unix 8 MiB stack.
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+const TDLIB_RECV_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Configuration needed to start a TDLib client session without embedding secrets in code.
 #[derive(Clone, PartialEq, Eq)]
@@ -975,6 +978,7 @@ fn spawn_receive_thread(
 ) -> Result<thread::JoinHandle<()>, TgTrunkError> {
     thread::Builder::new()
         .name("tgtrunk-tdlib-recv".to_owned())
+        .stack_size(TDLIB_RECV_THREAD_STACK_BYTES)
         .spawn(move || {
             let close_pending = ClosePendingOnExit(pending_sends);
             while run_flag.load(Ordering::Acquire) {
@@ -1699,6 +1703,23 @@ mod tests {
             tdlib_log_path(Path::new("db")),
             PathBuf::from("db/tdlib.log")
         );
+    }
+
+    #[test]
+    fn tdlib_recv_thread_stack_size_handles_large_types() {
+        const { assert!(TDLIB_RECV_THREAD_STACK_BYTES >= 8 * 1024 * 1024) };
+        const { assert!(std::mem::size_of::<tdlib_rs::enums::Chat>() > 8 * 1024) };
+        let handle = thread::Builder::new()
+            .name("tgtrunk-tdlib-stack-check".to_owned())
+            .stack_size(TDLIB_RECV_THREAD_STACK_BYTES)
+            .spawn(|| {
+                std::mem::size_of::<tdlib_rs::types::Chat>()
+                    + std::mem::size_of::<tdlib_rs::types::Message>()
+                    + std::mem::size_of::<tdlib_rs::enums::Update>()
+            })
+            .expect("spawn stack check thread");
+        let combined = handle.join().expect("8 MiB thread must not overflow stack");
+        assert!(combined > 16 * 1024);
     }
 
     #[cfg(target_os = "windows")]

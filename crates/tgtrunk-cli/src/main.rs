@@ -36,6 +36,8 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
+// Match Linux/macOS 8 MiB default stack for `tdlib-rs` `Chat`/`Message`/`Update` deserializers.
+const TOKIO_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 const KEYRING_SERVICE: &str = "tgtrunk";
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -100,8 +102,16 @@ impl Clock for SystemClock {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(TOKIO_WORKER_STACK_BYTES)
+        .build()
+        .context("failed to start async runtime")?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let cli = Cli::parse();
     let command = match cli.command {
         Some(cmd) => cmd,
