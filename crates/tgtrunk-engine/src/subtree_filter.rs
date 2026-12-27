@@ -120,16 +120,51 @@ impl<M: MetadataStore + ?Sized> MetadataStore for SubtreeMetadataStore<M> {
         new_parent: Option<&NodeId>,
         new_name: &str,
     ) -> Result<(), TgTrunkError> {
-        self.inner.move_node(node_id, new_parent, new_name)
+        let Some(ref prefix) = self.filter.prefix else {
+            return self.inner.move_node(node_id, new_parent, new_name);
+        };
+        let scoped = self.to_tree_snapshot()?;
+        if !snapshot_contains_node(&scoped, node_id) {
+            return Err(TgTrunkError::NotFound(format!(
+                "node '{node_id}' is outside subtree '{prefix}'"
+            )));
+        }
+        let resolved_parent = match new_parent {
+            Some(parent_id) => {
+                if !snapshot_contains_node(&scoped, parent_id) {
+                    return Err(TgTrunkError::NotFound(format!(
+                        "parent node '{parent_id}' is outside subtree '{prefix}'"
+                    )));
+                }
+                *parent_id
+            }
+            // Pin root moves to `prefix/` so nodes cannot escape into the channel root.
+            None => self.inner.upsert_dir(prefix)?,
+        };
+        self.inner
+            .move_node(node_id, Some(&resolved_parent), new_name)
     }
 
     fn delete_node(&self, node_id: &NodeId) -> Result<(), TgTrunkError> {
+        if let Some(ref prefix) = self.filter.prefix {
+            let scoped = self.to_tree_snapshot()?;
+            if !snapshot_contains_node(&scoped, node_id) {
+                return Err(TgTrunkError::NotFound(format!(
+                    "node '{node_id}' is outside subtree '{prefix}'"
+                )));
+            }
+        }
         self.inner.delete_node(node_id)
     }
 
     fn to_tree_snapshot(&self) -> Result<TreeSnapshot, TgTrunkError> {
         Ok(self.filter.filter_snapshot(&self.inner.to_tree_snapshot()?))
     }
+}
+
+fn snapshot_contains_node(snap: &TreeSnapshot, node_id: &NodeId) -> bool {
+    snap.dirs.iter().any(|dir| dir.node_id == *node_id)
+        || snap.files.iter().any(|file| file.node_id == *node_id)
 }
 
 #[cfg(test)]
@@ -245,5 +280,122 @@ mod tests {
             rel("Math2/doc.txt")
         );
         assert_eq!(identity.filter_snapshot(&snap), snap);
+    }
+
+    #[test]
+    fn subtree_metadata_store_blocks_out_of_prefix_mutations_and_pins_move_root() {
+        use std::sync::Mutex;
+
+        struct RecordingMeta {
+            dirs: Mutex<Vec<(NodeId, RelPath)>>,
+            files: Mutex<Vec<FileEntry>>,
+            moves: Mutex<Vec<(NodeId, Option<NodeId>, String)>>,
+            deletes: Mutex<Vec<NodeId>>,
+        }
+
+        impl MetadataStore for RecordingMeta {
+            fn export_snapshot(&self) -> Result<Vec<u8>, TgTrunkError> {
+                Ok(Vec::new())
+            }
+            fn export_delta_since(&self, _vv: &[u8]) -> Result<Vec<u8>, TgTrunkError> {
+                Ok(Vec::new())
+            }
+            fn version_vector(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn import_bytes(&self, _bytes: &[u8]) -> Result<(), TgTrunkError> {
+                Ok(())
+            }
+            fn upsert_dir(&self, rel_path: &RelPath) -> Result<NodeId, TgTrunkError> {
+                let mut dirs = self.dirs.lock().expect("dirs lock");
+                if let Some((id, _)) = dirs.iter().find(|(_, p)| p == rel_path) {
+                    return Ok(*id);
+                }
+                let id = NodeId::new();
+                dirs.push((id, rel_path.clone()));
+                Ok(id)
+            }
+            fn upsert_file(&self, entry: &FileEntry) -> Result<NodeId, TgTrunkError> {
+                self.files.lock().expect("files lock").push(entry.clone());
+                Ok(entry.node_id)
+            }
+            fn move_node(
+                &self,
+                node_id: &NodeId,
+                new_parent: Option<&NodeId>,
+                new_name: &str,
+            ) -> Result<(), TgTrunkError> {
+                self.moves.lock().expect("moves lock").push((
+                    *node_id,
+                    new_parent.copied(),
+                    new_name.to_owned(),
+                ));
+                Ok(())
+            }
+            fn delete_node(&self, node_id: &NodeId) -> Result<(), TgTrunkError> {
+                self.deletes.lock().expect("deletes lock").push(*node_id);
+                Ok(())
+            }
+            fn to_tree_snapshot(&self) -> Result<TreeSnapshot, TgTrunkError> {
+                let dirs = self
+                    .dirs
+                    .lock()
+                    .expect("dirs lock")
+                    .iter()
+                    .map(|(node_id, rel_path)| DirEntry {
+                        node_id: *node_id,
+                        rel_path: rel_path.clone(),
+                        name: rel_path.file_name().unwrap_or(rel_path.as_str()).to_owned(),
+                    })
+                    .collect();
+                let files = self.files.lock().expect("files lock").clone();
+                Ok(TreeSnapshot { dirs, files })
+            }
+        }
+
+        let math_file = file_entry("Math/algebra.pdf");
+        let math_file_id = math_file.node_id;
+        let sibling_file = file_entry("Notes/todo.md");
+        let sibling_file_id = sibling_file.node_id;
+        let sibling_dir_id = NodeId::new();
+        let inner = Arc::new(RecordingMeta {
+            dirs: Mutex::new(vec![(sibling_dir_id, rel("Notes"))]),
+            files: Mutex::new(vec![math_file, sibling_file]),
+            moves: Mutex::new(Vec::new()),
+            deletes: Mutex::new(Vec::new()),
+        });
+        let scoped =
+            SubtreeMetadataStore::new(Arc::clone(&inner), SubtreeFilter::new(Some(rel("Math"))));
+
+        assert!(scoped.delete_node(&sibling_file_id).is_err());
+        assert!(
+            scoped
+                .move_node(&sibling_file_id, None, "stolen.md")
+                .is_err()
+        );
+        assert!(
+            scoped
+                .move_node(&math_file_id, Some(&sibling_dir_id), "escaped.pdf")
+                .is_err()
+        );
+        assert!(inner.deletes.lock().expect("deletes").is_empty());
+        assert!(inner.moves.lock().expect("moves").is_empty());
+
+        // Moving to `None` inside a prefixed store pins the parent to `Math/`.
+        scoped
+            .move_node(&math_file_id, None, "renamed.pdf")
+            .expect("in-prefix move");
+        let math_dir_id = inner
+            .dirs
+            .lock()
+            .expect("dirs")
+            .iter()
+            .find(|(_, p)| p == &rel("Math"))
+            .map(|(id, _)| *id)
+            .expect("Math dir created");
+        assert_eq!(
+            *inner.moves.lock().expect("moves"),
+            vec![(math_file_id, Some(math_dir_id), "renamed.pdf".to_owned())]
+        );
     }
 }

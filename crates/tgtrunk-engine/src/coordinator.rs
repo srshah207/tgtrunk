@@ -422,45 +422,50 @@ where
         delete_policy: DeletePolicy,
     ) -> Result<SyncBinding, TgTrunkError> {
         let now = self.clock.now_unix();
-        if self.workspace_store.load_device_id()?.is_none() {
-            self.workspace_store.save_device_id(DeviceId::new())?;
-        }
-        match self.workspace_store.get_channel(channel_id)? {
-            None => {
-                let title = if channel_title.trim().is_empty() {
-                    UNTITLED_CHANNEL_TITLE.to_owned()
-                } else {
-                    channel_title.to_owned()
-                };
-                self.workspace_store.upsert_channel(&ChannelRecord {
-                    channel_id,
-                    title,
-                    checkpoint_msg_id: None,
-                    last_loro_vv: None,
-                    last_snapshot_edit_date: 0,
-                    last_seen_at: Some(now),
-                })?;
+        // Hold `bindings` across channel check/upsert and insert so remove_binding cannot race FK.
+        let binding = {
+            let _bindings_guard = self.lock_bindings()?;
+            if self.workspace_store.load_device_id()?.is_none() {
+                self.workspace_store.save_device_id(DeviceId::new())?;
             }
-            Some(existing)
-                if !channel_title.trim().is_empty() && existing.title != channel_title =>
-            {
-                self.workspace_store
-                    .update_channel_title(channel_id, channel_title, now)?;
+            match self.workspace_store.get_channel(channel_id)? {
+                None => {
+                    let title = if channel_title.trim().is_empty() {
+                        UNTITLED_CHANNEL_TITLE.to_owned()
+                    } else {
+                        channel_title.to_owned()
+                    };
+                    self.workspace_store.upsert_channel(&ChannelRecord {
+                        channel_id,
+                        title,
+                        checkpoint_msg_id: None,
+                        last_loro_vv: None,
+                        last_snapshot_edit_date: 0,
+                        last_seen_at: Some(now),
+                    })?;
+                }
+                Some(existing)
+                    if !channel_title.trim().is_empty() && existing.title != channel_title =>
+                {
+                    self.workspace_store
+                        .update_channel_title(channel_id, channel_title, now)?;
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
-        }
 
-        let binding = SyncBinding {
-            binding_id: BindingId::new(),
-            channel_id,
-            local_root: strip_verbatim_prefix(local_root.to_path_buf()),
-            remote_prefix,
-            sync_mode,
-            delete_policy,
-            paused: false,
-            created_at: now,
+            let binding = SyncBinding {
+                binding_id: BindingId::new(),
+                channel_id,
+                local_root: strip_verbatim_prefix(local_root.to_path_buf()),
+                remote_prefix,
+                sync_mode,
+                delete_policy,
+                paused: false,
+                created_at: now,
+            };
+            self.workspace_store.create_binding(&binding)?;
+            binding
         };
-        self.workspace_store.create_binding(&binding)?;
         self.watch_reload.notify_one();
         Ok(binding)
     }
@@ -504,17 +509,23 @@ where
     }
 
     pub fn set_paused(&self, binding_id: BindingId, paused: bool) -> Result<(), TgTrunkError> {
-        let mut binding = self
-            .workspace_store
-            .get_binding(binding_id)?
-            .ok_or_else(|| TgTrunkError::NotFound(format!("binding '{binding_id}' not found")))?;
-        binding.paused = paused;
-        self.workspace_store.update_binding(&binding)?;
-        if let Some(runtime) = self.lock_bindings()?.get_mut(&binding_id) {
-            runtime.paused = paused;
-            if paused && let Some(cancel) = runtime.watch_cancel.take() {
-                cancel.cancel();
-                runtime.remote_wake_tx = None;
+        {
+            // Hold `bindings` across DB write and runtime update (lock order: bindings -> store).
+            let mut runtimes = self.lock_bindings()?;
+            let mut binding = self
+                .workspace_store
+                .get_binding(binding_id)?
+                .ok_or_else(|| {
+                    TgTrunkError::NotFound(format!("binding '{binding_id}' not found"))
+                })?;
+            binding.paused = paused;
+            self.workspace_store.update_binding(&binding)?;
+            if let Some(runtime) = runtimes.get_mut(&binding_id) {
+                runtime.paused = paused;
+                if paused && let Some(cancel) = runtime.watch_cancel.take() {
+                    cancel.cancel();
+                    runtime.remote_wake_tx = None;
+                }
             }
         }
         self.watch_reload.notify_one();
@@ -523,21 +534,27 @@ where
 
     /// Removes a binding without touching local files or Telegram; drops unreferenced channel row.
     pub fn remove_binding(&self, binding_id: BindingId) -> Result<(), TgTrunkError> {
-        let binding = self
-            .workspace_store
-            .get_binding(binding_id)?
-            .ok_or_else(|| TgTrunkError::NotFound(format!("binding '{binding_id}' not found")))?;
-        if let Some(mut runtime) = self.lock_bindings()?.remove(&binding_id)
-            && let Some(cancel) = runtime.watch_cancel.take()
         {
-            cancel.cancel();
-        }
-        self.workspace_store.delete_binding(binding_id)?;
-        if self
-            .workspace_store
-            .delete_channel_if_unreferenced(binding.channel_id)?
-        {
-            self.lock_channels()?.remove(&binding.channel_id);
+            // Hold `bindings` across delete and channel cleanup so add_binding cannot race FK.
+            let mut runtimes = self.lock_bindings()?;
+            let binding = self
+                .workspace_store
+                .get_binding(binding_id)?
+                .ok_or_else(|| {
+                    TgTrunkError::NotFound(format!("binding '{binding_id}' not found"))
+                })?;
+            if let Some(mut runtime) = runtimes.remove(&binding_id)
+                && let Some(cancel) = runtime.watch_cancel.take()
+            {
+                cancel.cancel();
+            }
+            self.workspace_store.delete_binding(binding_id)?;
+            if self
+                .workspace_store
+                .delete_channel_if_unreferenced(binding.channel_id)?
+            {
+                self.lock_channels()?.remove(&binding.channel_id);
+            }
         }
         self.watch_reload.notify_one();
         Ok(())
@@ -643,23 +660,32 @@ where
         let mut watcher_tokens: HashMap<BindingId, CancellationToken> = HashMap::new();
         let mut watcher_tasks = JoinSet::new();
 
-        self.reconcile_watchers(&cancel, &mut watcher_tokens, &mut watcher_tasks)?;
-        loop {
-            tokio::select! {
-                () = cancel.cancelled() => break,
-                () = self.watch_reload.notified() => {
-                    self.reconcile_watchers(&cancel, &mut watcher_tokens, &mut watcher_tasks)?;
+        let mut loop_res =
+            self.reconcile_watchers(&cancel, &mut watcher_tokens, &mut watcher_tasks);
+        if loop_res.is_ok() {
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = self.watch_reload.notified() => {
+                        if let Err(err) =
+                            self.reconcile_watchers(&cancel, &mut watcher_tokens, &mut watcher_tasks)
+                        {
+                            loop_res = Err(err);
+                            break;
+                        }
+                    }
                 }
             }
         }
 
+        // Always tear down router and per-binding watchers even when reconcile_watchers fails.
         router_cancel.cancel();
         for token in watcher_tokens.values() {
             token.cancel();
         }
         let _ = router_task.await;
         while watcher_tasks.join_next().await.is_some() {}
-        Ok(())
+        loop_res
     }
 
     fn reconcile_watchers(
@@ -668,6 +694,7 @@ where
         watcher_tokens: &mut HashMap<BindingId, CancellationToken>,
         watcher_tasks: &mut JoinSet<()>,
     ) -> Result<(), TgTrunkError> {
+        while watcher_tasks.try_join_next().is_some() {}
         let bindings = self.workspace_store.list_bindings()?;
         let active_ids: HashSet<BindingId> = bindings
             .iter()
@@ -689,7 +716,12 @@ where
             if binding.paused || watcher_tokens.contains_key(&binding.binding_id) {
                 continue;
             }
-            self.ensure_binding_engine(binding.binding_id)?;
+            if let Err(err) = self.ensure_binding_engine(binding.binding_id) {
+                if matches!(err, TgTrunkError::NotFound(_)) {
+                    continue;
+                }
+                return Err(err);
+            }
             let (remote_wake_tx, remote_wake_rx) = mpsc::channel(REMOTE_WAKE_CAPACITY);
             let child_cancel = parent_cancel.child_token();
             let (engine, fs) = {
@@ -1627,5 +1659,312 @@ mod tests {
             (db_row.sync_mode, db_row.delete_policy),
             "live engine policy must stay in sync with persisted DB row"
         );
+    }
+
+    struct HookWorkspaceStore {
+        inner: SqliteWorkspaceStore,
+        after_delete_binding: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+        after_update_binding: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+        skip_get_binding: StdMutex<Option<BindingId>>,
+    }
+
+    impl HookWorkspaceStore {
+        fn new(inner: SqliteWorkspaceStore) -> Self {
+            Self {
+                inner,
+                after_delete_binding: StdMutex::new(None),
+                after_update_binding: StdMutex::new(None),
+                skip_get_binding: StdMutex::new(None),
+            }
+        }
+    }
+
+    impl WorkspaceStore for HookWorkspaceStore {
+        fn load_device_id(&self) -> Result<Option<DeviceId>, TgTrunkError> {
+            self.inner.load_device_id()
+        }
+        fn save_device_id(&self, device_id: DeviceId) -> Result<(), TgTrunkError> {
+            self.inner.save_device_id(device_id)
+        }
+        fn upsert_channel(&self, channel: &ChannelRecord) -> Result<(), TgTrunkError> {
+            self.inner.upsert_channel(channel)
+        }
+        fn get_channel(
+            &self,
+            channel_id: ChannelId,
+        ) -> Result<Option<ChannelRecord>, TgTrunkError> {
+            self.inner.get_channel(channel_id)
+        }
+        fn list_channels(&self) -> Result<Vec<ChannelRecord>, TgTrunkError> {
+            self.inner.list_channels()
+        }
+        fn update_channel_title(
+            &self,
+            channel_id: ChannelId,
+            title: &str,
+            seen_at: i64,
+        ) -> Result<(), TgTrunkError> {
+            self.inner.update_channel_title(channel_id, title, seen_at)
+        }
+        fn delete_channel_if_unreferenced(
+            &self,
+            channel_id: ChannelId,
+        ) -> Result<bool, TgTrunkError> {
+            self.inner.delete_channel_if_unreferenced(channel_id)
+        }
+        fn save_channel_pending_meta(
+            &self,
+            channel_id: ChannelId,
+            bytes: &[u8],
+        ) -> Result<(), TgTrunkError> {
+            self.inner.save_channel_pending_meta(channel_id, bytes)
+        }
+        fn load_channel_pending_meta(
+            &self,
+            channel_id: ChannelId,
+        ) -> Result<Option<Vec<u8>>, TgTrunkError> {
+            self.inner.load_channel_pending_meta(channel_id)
+        }
+        fn clear_channel_pending_meta(&self, channel_id: ChannelId) -> Result<(), TgTrunkError> {
+            self.inner.clear_channel_pending_meta(channel_id)
+        }
+        fn create_binding(&self, binding: &SyncBinding) -> Result<(), TgTrunkError> {
+            self.inner.create_binding(binding)
+        }
+        fn update_binding(&self, binding: &SyncBinding) -> Result<(), TgTrunkError> {
+            self.inner.update_binding(binding)?;
+            if let Some(hook) = self
+                .after_update_binding
+                .lock()
+                .expect("update hook")
+                .take()
+            {
+                hook();
+            }
+            Ok(())
+        }
+        fn get_binding(&self, binding_id: BindingId) -> Result<Option<SyncBinding>, TgTrunkError> {
+            if self.skip_get_binding.lock().expect("skip lock").as_ref() == Some(&binding_id) {
+                return Ok(None);
+            }
+            self.inner.get_binding(binding_id)
+        }
+        fn list_bindings(&self) -> Result<Vec<SyncBinding>, TgTrunkError> {
+            self.inner.list_bindings()
+        }
+        fn delete_binding(&self, binding_id: BindingId) -> Result<(), TgTrunkError> {
+            self.inner.delete_binding(binding_id)?;
+            if let Some(hook) = self
+                .after_delete_binding
+                .lock()
+                .expect("delete hook")
+                .take()
+            {
+                hook();
+            }
+            Ok(())
+        }
+        fn binding_store(&self, binding_id: BindingId) -> Arc<dyn LocalStore> {
+            self.inner.binding_store(binding_id)
+        }
+        fn load_ui_preferences(&self) -> Result<tgtrunk_model::UiPreferences, TgTrunkError> {
+            self.inner.load_ui_preferences()
+        }
+        fn save_ui_preferences(
+            &self,
+            prefs: &tgtrunk_model::UiPreferences,
+        ) -> Result<(), TgTrunkError> {
+            self.inner.save_ui_preferences(prefs)
+        }
+    }
+
+    #[test]
+    fn set_paused_is_serialized_with_update_binding_rules() {
+        let store = Arc::new(HookWorkspaceStore::new(
+            SqliteWorkspaceStore::open_in_memory().expect("open store"),
+        ));
+        let coord = Arc::new(MultiBindingCoordinator::new(
+            Arc::new(StubTransport::new()),
+            Arc::clone(&store),
+            Arc::new(StubClock),
+            local_fs_for,
+            || Ok(Arc::new(LoroMetadataStore::new(5)?) as Arc<dyn MetadataStore>),
+            EngineConfig::default(),
+        ));
+        let dir = TempDir::new().expect("dir");
+        let binding = coord
+            .add_binding(
+                dir.path(),
+                ChannelId::new(-100_321),
+                "Work",
+                None,
+                SyncMode::Mirror,
+                DeletePolicy::KeepRemote,
+            )
+            .expect("add binding");
+        let _ = coord
+            .ensure_binding_engine(binding.binding_id)
+            .expect("warm engine");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *store.after_update_binding.lock().expect("hook lock") = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_millis(300));
+        }));
+
+        let coord_pause = Arc::clone(&coord);
+        let pause_handle =
+            std::thread::spawn(move || coord_pause.set_paused(binding.binding_id, true));
+        entered_rx.recv().expect("entered after_update_binding");
+
+        let (rules_started_tx, rules_started_rx) = std::sync::mpsc::channel();
+        let (rules_done_tx, rules_done_rx) = std::sync::mpsc::channel();
+        let coord_rules = Arc::clone(&coord);
+        let rules_handle = std::thread::spawn(move || {
+            let _ = rules_started_tx.send(());
+            let res = coord_rules.update_binding_rules(
+                binding.binding_id,
+                SyncMode::OnDemand,
+                DeletePolicy::Mirror,
+            );
+            let _ = rules_done_tx.send(());
+            res
+        });
+
+        rules_started_rx.recv().expect("rules thread started");
+        assert!(
+            rules_done_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "update_binding_rules must block until set_paused releases bindings lock"
+        );
+        let _ = release_tx.send(());
+
+        pause_handle.join().expect("join pause").expect("pause ok");
+        rules_handle.join().expect("join rules").expect("rules ok");
+    }
+
+    #[tokio::test]
+    async fn reconcile_watchers_ignores_not_found_without_aborting() {
+        let store = Arc::new(HookWorkspaceStore::new(
+            SqliteWorkspaceStore::open_in_memory().expect("open store"),
+        ));
+        let coord = MultiBindingCoordinator::new(
+            Arc::new(StubTransport::new()),
+            Arc::clone(&store),
+            Arc::new(StubClock),
+            local_fs_for,
+            || Ok(Arc::new(LoroMetadataStore::new(6)?) as Arc<dyn MetadataStore>),
+            EngineConfig::default(),
+        );
+        let dir_gone = TempDir::new().expect("dir_gone");
+        let dir_live = TempDir::new().expect("dir_live");
+        let gone = coord
+            .add_binding(
+                dir_gone.path(),
+                ChannelId::new(-100_501),
+                "Gone",
+                None,
+                SyncMode::Mirror,
+                DeletePolicy::KeepRemote,
+            )
+            .expect("add gone");
+        let live = coord
+            .add_binding(
+                dir_live.path(),
+                ChannelId::new(-100_502),
+                "Live",
+                None,
+                SyncMode::Mirror,
+                DeletePolicy::KeepRemote,
+            )
+            .expect("add live");
+        *store.skip_get_binding.lock().expect("skip lock") = Some(gone.binding_id);
+
+        let parent_cancel = CancellationToken::new();
+        let mut tokens = HashMap::new();
+        let mut tasks = JoinSet::new();
+        coord
+            .reconcile_watchers(&parent_cancel, &mut tokens, &mut tasks)
+            .expect("NotFound must not abort reconcile_watchers");
+        assert!(!tokens.contains_key(&gone.binding_id));
+        assert!(tokens.contains_key(&live.binding_id));
+
+        parent_cancel.cancel();
+        while tasks.join_next().await.is_some() {}
+    }
+
+    #[test]
+    fn add_binding_is_serialized_with_remove_binding_on_last_binding() {
+        let store = Arc::new(HookWorkspaceStore::new(
+            SqliteWorkspaceStore::open_in_memory().expect("open store"),
+        ));
+        let coord = Arc::new(MultiBindingCoordinator::new(
+            Arc::new(StubTransport::new()),
+            Arc::clone(&store),
+            Arc::new(StubClock),
+            local_fs_for,
+            || Ok(Arc::new(LoroMetadataStore::new(7)?) as Arc<dyn MetadataStore>),
+            EngineConfig::default(),
+        ));
+        let dir_1 = TempDir::new().expect("dir_1");
+        let dir_2 = TempDir::new().expect("dir_2");
+        let ch_id = ChannelId::new(-100_654);
+        let b1 = coord
+            .add_binding(
+                dir_1.path(),
+                ch_id,
+                "Solo",
+                None,
+                SyncMode::Mirror,
+                DeletePolicy::KeepRemote,
+            )
+            .expect("add b1");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *store.after_delete_binding.lock().expect("hook lock") = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_millis(300));
+        }));
+
+        let coord_remove = Arc::clone(&coord);
+        let remove_handle = std::thread::spawn(move || coord_remove.remove_binding(b1.binding_id));
+        entered_rx.recv().expect("entered after_delete_binding");
+
+        let (add_started_tx, add_started_rx) = std::sync::mpsc::channel();
+        let (add_done_tx, add_done_rx) = std::sync::mpsc::channel();
+        let coord_add = Arc::clone(&coord);
+        let dir_2_path = dir_2.path().to_path_buf();
+        let add_handle = std::thread::spawn(move || {
+            let _ = add_started_tx.send(());
+            let res = coord_add.add_binding(
+                &dir_2_path,
+                ch_id,
+                "Solo",
+                None,
+                SyncMode::Mirror,
+                DeletePolicy::KeepRemote,
+            );
+            let _ = add_done_tx.send(());
+            res
+        });
+
+        add_started_rx.recv().expect("add thread started");
+        assert!(
+            add_done_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "add_binding must block until remove_binding finishes channel cleanup"
+        );
+        let _ = release_tx.send(());
+
+        remove_handle
+            .join()
+            .expect("join remove")
+            .expect("remove ok");
+        add_handle.join().expect("join add").expect("add ok");
+        assert!(store.get_channel(ch_id).expect("get ch").is_some());
     }
 }
