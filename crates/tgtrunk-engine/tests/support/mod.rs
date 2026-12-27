@@ -50,9 +50,8 @@ struct FakeState {
     pinned: HashMap<ChannelId, MessageId>,
     staging_dir: TempDir,
     upload_document_calls: Vec<(ChannelId, String)>,
-    upload_bytes_calls: Vec<(ChannelId, String)>,
-    edit_media_calls: Vec<(ChannelId, MessageId, String)>,
     deleted_msg_ids: Vec<(ChannelId, MessageId)>,
+    fail_next_upload_bytes_count: usize,
     get_pinned_calls: usize,
     list_messages_calls: usize,
     is_premium: bool,
@@ -80,9 +79,8 @@ impl FakeTransport {
                 pinned: HashMap::new(),
                 staging_dir,
                 upload_document_calls: Vec::new(),
-                upload_bytes_calls: Vec::new(),
-                edit_media_calls: Vec::new(),
                 deleted_msg_ids: Vec::new(),
+                fail_next_upload_bytes_count: 0,
                 get_pinned_calls: 0,
                 list_messages_calls: 0,
                 is_premium: false,
@@ -112,14 +110,8 @@ impl FakeTransport {
         self.lock_state().upload_document_calls.clone()
     }
 
-    #[allow(dead_code)]
-    pub fn upload_bytes_calls(&self) -> Vec<(ChannelId, String)> {
-        self.lock_state().upload_bytes_calls.clone()
-    }
-
-    #[allow(dead_code)]
-    pub fn edit_media_calls(&self) -> Vec<(ChannelId, MessageId, String)> {
-        self.lock_state().edit_media_calls.clone()
+    pub fn fail_next_upload_bytes(&self, count: usize) {
+        self.lock_state().fail_next_upload_bytes_count = count;
     }
 
     pub fn deleted_msg_ids(&self) -> Vec<(ChannelId, MessageId)> {
@@ -287,9 +279,12 @@ impl Transport for FakeTransport {
         caption: &str,
     ) -> Result<RemoteMessage, TgTrunkError> {
         let mut state = self.lock_state();
-        state
-            .upload_bytes_calls
-            .push((channel_id, file_name.to_owned()));
+        if state.fail_next_upload_bytes_count > 0 {
+            state.fail_next_upload_bytes_count -= 1;
+            return Err(TgTrunkError::Transport(
+                "injected upload_bytes failure".to_owned(),
+            ));
+        }
         let msg = alloc_message(
             &mut state,
             channel_id,
@@ -318,9 +313,6 @@ impl Transport for FakeTransport {
         let file_id = format!("fake-file-{}", state.next_file_id);
         state.next_file_id += 1;
         state.files.insert(file_id.clone(), bytes.to_vec());
-        state
-            .edit_media_calls
-            .push((channel_id, msg_id, file_name.to_owned()));
 
         let stored = state
             .messages

@@ -147,16 +147,9 @@ struct PendingDownload {
     sha256: Sha256Hex,
 }
 
-struct SupersededRemote {
-    job_id: QueueJobId,
-    rel_path: RelPath,
-    msg_id: MessageId,
-}
-
 struct CommitState {
     meta_dirty: bool,
     dirty_uploads: usize,
-    superseded: Vec<SupersededRemote>,
 }
 
 impl CommitState {
@@ -164,7 +157,6 @@ impl CommitState {
         Self {
             meta_dirty: false,
             dirty_uploads: 0,
-            superseded: Vec::new(),
         }
     }
 }
@@ -322,6 +314,13 @@ where
         let mut summary = SyncSummary::default();
         self.emit(SyncEvent::Started);
 
+        let pre_replay_vv = self.meta.version_vector();
+        let has_stranded_local_vv = active
+            .state
+            .last_loro_vv
+            .as_deref()
+            .is_some_and(|saved| saved != pre_replay_vv.as_slice());
+
         let (mut pinned_msg_id, mut last_snapshot_edit_date, replayed_high_water) = match self
             .replay_remote_state(active.channel_id, &active.state)
             .await?
@@ -346,15 +345,18 @@ where
             runtime.replayed_high_water = replayed_high_water;
         }
         let pre_mutation_vv = self.meta.version_vector();
-        // Persist newly observed pinned snapshot id and baseline VV so retries and missing-snapshot checks stay exact.
-        if pinned_msg_id.is_some()
+        // Advance baseline VV after clean remote replays, but never mask stranded local ops.
+        let snapshot_changed = pinned_msg_id.is_some()
             && (active.state.checkpoint_msg_id != pinned_msg_id
-                || active.state.last_snapshot_edit_date != last_snapshot_edit_date
-                || active.state.last_loro_vv.is_none())
-        {
+                || active.state.last_snapshot_edit_date != last_snapshot_edit_date);
+        let baseline_missing = pinned_msg_id.is_some() && active.state.last_loro_vv.is_none();
+        let replayed_remote_only = pinned_msg_id.is_some()
+            && !has_stranded_local_vv
+            && active.state.last_loro_vv.as_deref() != Some(pre_mutation_vv.as_slice());
+        if snapshot_changed || baseline_missing || replayed_remote_only {
             active.state.checkpoint_msg_id = pinned_msg_id;
             active.state.last_snapshot_edit_date = last_snapshot_edit_date;
-            if active.state.last_loro_vv.is_none() {
+            if baseline_missing || replayed_remote_only {
                 active.state.last_loro_vv = Some(pre_mutation_vv.clone());
             }
             self.local_store.save_app_state(&active.state)?;
@@ -427,7 +429,8 @@ where
 
         self.record_blocked_deletes(plan.blocked_deletes, synced.len(), &mut summary)?;
 
-        if commits.meta_dirty {
+        let has_unsent_metadata = self.has_unsent_metadata(&active.state, commits.meta_dirty);
+        if has_unsent_metadata || self.has_pending_superseded_deletes()? {
             self.flush_metadata_and_superseded(
                 &mut active.state,
                 active.channel_id,
@@ -435,6 +438,7 @@ where
                 &mut pinned_msg_id,
                 &mut last_snapshot_edit_date,
                 replayed_high_water,
+                has_unsent_metadata,
                 &commits,
                 &mut summary,
             )
@@ -476,7 +480,8 @@ where
         let mut commits = CommitState::new();
         self.execute_deletes(blocked, &mut commits, &mut summary)?;
 
-        if commits.meta_dirty {
+        let has_unsent_metadata = self.has_unsent_metadata(&active.state, commits.meta_dirty);
+        if has_unsent_metadata || self.has_pending_superseded_deletes()? {
             self.flush_metadata_and_superseded(
                 &mut active.state,
                 active.channel_id,
@@ -484,6 +489,7 @@ where
                 &mut pinned_msg_id,
                 &mut last_snapshot_edit_date,
                 replayed_high_water,
+                has_unsent_metadata,
                 &commits,
                 &mut summary,
             )
@@ -597,14 +603,22 @@ where
                 runtime.replayed_high_water,
             )
         };
-        self.write_snapshot_checkpoint(
-            active.channel_id,
-            &mut active.state,
-            &mut pinned_msg_id,
-            &mut last_snapshot_edit_date,
-            replayed_high_water,
-        )
-        .await?;
+        if let Err(err) = self
+            .write_snapshot_checkpoint(
+                active.channel_id,
+                &mut active.state,
+                &mut pinned_msg_id,
+                &mut last_snapshot_edit_date,
+                replayed_high_water,
+            )
+            .await
+        {
+            // Push retry deadline forward so watch() backs off instead of spinning on editMessageMedia.
+            let mut runtime = self.lock_runtime()?;
+            runtime.checkpoint_dirty = true;
+            runtime.last_checkpoint_flush_request = Some(Instant::now());
+            return Err(err);
+        }
         self.local_store.save_app_state(&active.state)
     }
 
@@ -942,17 +956,12 @@ where
             commits.meta_dirty = true;
             summary.uploaded += 1;
             if let Some(old_id) = *old_msg_id {
-                let job_id = self.local_store.enqueue_job(
+                self.enqueue_job_if_absent(
                     QueueJobKind::DeleteSupersededMsg,
                     Some(node_id),
                     rel_path,
                     Some(old_id),
                 )?;
-                commits.superseded.push(SupersededRemote {
-                    job_id,
-                    rel_path: rel_path.clone(),
-                    msg_id: old_id,
-                });
             }
         }
 
@@ -1007,7 +1016,7 @@ where
                 } => (node_id, rel_path, old_msg_id, size, mtime, sha256),
                 _ => continue,
             };
-            let job_id = self.local_store.enqueue_job(
+            let job_id = self.enqueue_job_if_absent(
                 QueueJobKind::Upload,
                 Some(node_id),
                 &rel_path,
@@ -1084,17 +1093,12 @@ where
                     if let Some(old_id) = item.old_msg_id
                         && old_id != remote_msg.msg_id
                     {
-                        let del_job_id = self.local_store.enqueue_job(
+                        self.enqueue_job_if_absent(
                             QueueJobKind::DeleteSupersededMsg,
                             Some(item.node_id),
                             &item.rel_path,
                             Some(old_id),
                         )?;
-                        commits.superseded.push(SupersededRemote {
-                            job_id: del_job_id,
-                            rel_path: item.rel_path,
-                            msg_id: old_id,
-                        });
                     }
                 }
                 Err(err) => {
@@ -1132,7 +1136,7 @@ where
                 ));
                 continue;
             };
-            let job_id = self.local_store.enqueue_job(
+            let job_id = self.enqueue_job_if_absent(
                 QueueJobKind::Download,
                 Some(node_id),
                 &rel_path,
@@ -1346,7 +1350,7 @@ where
         for action in actions {
             match action {
                 SyncAction::DeleteLocal { node_id, rel_path } => {
-                    let job_id = self.local_store.enqueue_job(
+                    let job_id = self.enqueue_job_if_absent(
                         QueueJobKind::DeleteLocal,
                         Some(node_id),
                         &rel_path,
@@ -1366,7 +1370,7 @@ where
                     rel_path,
                     msg_id,
                 } => {
-                    let job_id = self.local_store.enqueue_job(
+                    let job_id = self.enqueue_job_if_absent(
                         QueueJobKind::DeleteRemote,
                         Some(node_id),
                         &rel_path,
@@ -1375,17 +1379,12 @@ where
                     self.meta.delete_node(&node_id)?;
                     commits.meta_dirty = true;
                     if let Some(old_msg_id) = msg_id {
-                        let del_job_id = self.local_store.enqueue_job(
+                        self.enqueue_job_if_absent(
                             QueueJobKind::DeleteSupersededMsg,
                             Some(node_id),
                             &rel_path,
                             Some(old_msg_id),
                         )?;
-                        commits.superseded.push(SupersededRemote {
-                            job_id: del_job_id,
-                            rel_path: rel_path.clone(),
-                            msg_id: old_msg_id,
-                        });
                     }
                     self.local_store.delete_synced_file(&node_id)?;
                     self.local_store.complete_job(job_id)?;
@@ -1428,52 +1427,13 @@ where
         pinned_msg_id: &mut Option<MessageId>,
         last_snapshot_edit_date: &mut i64,
         replayed_high_water: MessageId,
+        has_unsent_metadata: bool,
         commits: &CommitState,
         summary: &mut SyncSummary,
     ) -> Result<(), TgTrunkError> {
-        if pinned_msg_id.is_none() {
-            // Fresh channel: write and pin snapshot.loro immediately so peers can join on sync #1.
-            self.write_snapshot_checkpoint(
-                channel_id,
-                state,
-                pinned_msg_id,
-                last_snapshot_edit_date,
-                replayed_high_water,
-            )
-            .await?;
-        } else {
-            let base_vv = state.last_loro_vv.as_deref().unwrap_or(pre_mutation_vv);
-            let delta_bytes = self.meta.export_delta_since(base_vv)?;
-            if !delta_bytes.is_empty() {
-                let device_hex = state.device_id.to_string();
-                let delta_name = format!(
-                    "{DELTA_PREFIX}{}-{}{DELTA_SUFFIX}",
-                    &device_hex[..8],
-                    self.clock.now_unix()
-                );
-                let delta_caption = format!(
-                    "tgtrunk-delta: 1\ndevice: {}\ncreated: {}",
-                    state.device_id,
-                    self.clock.now_unix()
-                );
-                self.transport
-                    .upload_bytes(channel_id, &delta_bytes, &delta_name, &delta_caption)
-                    .await?;
-            }
-            state.last_loro_vv = Some(self.meta.version_vector());
-            let should_compact = {
-                let mut runtime = self.lock_runtime()?;
-                runtime.dirty_uploads_since_checkpoint += commits.dirty_uploads;
-                runtime.checkpoint_dirty = true;
-                runtime.last_checkpoint_flush_request = Some(Instant::now());
-                let count_reached =
-                    runtime.dirty_uploads_since_checkpoint >= self.config.bulk_flush_count;
-                let interval_reached = runtime
-                    .last_checkpoint_at
-                    .is_some_and(|at| at.elapsed() >= self.config.bulk_flush_interval);
-                count_reached || interval_reached
-            };
-            if should_compact {
+        if has_unsent_metadata {
+            if pinned_msg_id.is_none() {
+                // Fresh channel: write and pin snapshot.loro immediately so peers can join on sync #1.
                 self.write_snapshot_checkpoint(
                     channel_id,
                     state,
@@ -1482,33 +1442,127 @@ where
                     replayed_high_water,
                 )
                 .await?;
+            } else {
+                let base_vv = state.last_loro_vv.as_deref().unwrap_or(pre_mutation_vv);
+                let delta_bytes = self.meta.export_delta_since(base_vv)?;
+                if !delta_bytes.is_empty() {
+                    let device_hex = state.device_id.to_string();
+                    let delta_name = format!(
+                        "{DELTA_PREFIX}{}-{}{DELTA_SUFFIX}",
+                        &device_hex[..8],
+                        self.clock.now_unix()
+                    );
+                    let delta_caption = format!(
+                        "tgtrunk-delta: 1\ndevice: {}\ncreated: {}",
+                        state.device_id,
+                        self.clock.now_unix()
+                    );
+                    self.transport
+                        .upload_bytes(channel_id, &delta_bytes, &delta_name, &delta_caption)
+                        .await?;
+                }
+                state.last_loro_vv = Some(self.meta.version_vector());
+                let should_compact = {
+                    let mut runtime = self.lock_runtime()?;
+                    runtime.dirty_uploads_since_checkpoint += commits.dirty_uploads;
+                    runtime.checkpoint_dirty = true;
+                    runtime.last_checkpoint_flush_request = Some(Instant::now());
+                    let count_reached =
+                        runtime.dirty_uploads_since_checkpoint >= self.config.bulk_flush_count;
+                    let interval_reached = runtime
+                        .last_checkpoint_at
+                        .is_some_and(|at| at.elapsed() >= self.config.bulk_flush_interval);
+                    count_reached || interval_reached
+                };
+                if should_compact {
+                    self.write_snapshot_checkpoint(
+                        channel_id,
+                        state,
+                        pinned_msg_id,
+                        last_snapshot_edit_date,
+                        replayed_high_water,
+                    )
+                    .await?;
+                }
             }
+
+            self.local_store.save_app_state(state)?;
         }
 
-        self.local_store.save_app_state(state)?;
-
-        // Delete superseded remote messages only after metadata delta/checkpoint persisted cleanly.
-        if !commits.superseded.is_empty() {
-            let ids: Vec<MessageId> = commits.superseded.iter().map(|s| s.msg_id).collect();
+        // Drain persisted superseded deletes only after metadata delta/checkpoint persisted cleanly.
+        let pending_superseded: Vec<_> = self
+            .local_store
+            .list_pending_jobs()?
+            .into_iter()
+            .filter(|job| job.kind == QueueJobKind::DeleteSupersededMsg)
+            .collect();
+        let ids: Vec<MessageId> = pending_superseded
+            .iter()
+            .filter_map(|job| job.target_msg_id)
+            .collect();
+        if !ids.is_empty() {
             match self.transport.delete_messages(channel_id, &ids).await {
                 Ok(()) => {
-                    for item in &commits.superseded {
-                        self.local_store.complete_job(item.job_id)?;
+                    for job in &pending_superseded {
+                        self.local_store.complete_job(job.id)?;
                     }
                 }
                 Err(err) => {
                     let message = format!("failed to delete superseded messages: {err}");
-                    for item in &commits.superseded {
-                        let msg =
-                            format!("superseded delete failed for '{}': {err}", item.rel_path);
-                        self.local_store.record_job_failure(item.job_id, &msg)?;
+                    for job in &pending_superseded {
+                        let msg = format!("superseded delete failed for '{}': {err}", job.rel_path);
+                        self.local_store.record_job_failure(job.id, &msg)?;
                     }
                     summary.warnings.push(message.clone());
                     self.emit(SyncEvent::Error { message });
                 }
             }
+        } else {
+            for job in &pending_superseded {
+                self.local_store.complete_job(job.id)?;
+            }
         }
         Ok(())
+    }
+
+    fn has_unsent_metadata(&self, state: &AppState, meta_dirty: bool) -> bool {
+        if meta_dirty {
+            return true;
+        }
+        let current_vv = self.meta.version_vector();
+        state
+            .last_loro_vv
+            .as_deref()
+            .is_some_and(|saved| saved != current_vv.as_slice())
+    }
+
+    fn has_pending_superseded_deletes(&self) -> Result<bool, TgTrunkError> {
+        Ok(self
+            .local_store
+            .list_pending_jobs()?
+            .into_iter()
+            .any(|job| job.kind == QueueJobKind::DeleteSupersededMsg))
+    }
+
+    fn enqueue_job_if_absent(
+        &self,
+        kind: QueueJobKind,
+        node_id: Option<NodeId>,
+        rel_path: &RelPath,
+        target_msg_id: Option<MessageId>,
+    ) -> Result<QueueJobId, TgTrunkError> {
+        if let Some(existing) = self
+            .local_store
+            .list_pending_jobs()?
+            .into_iter()
+            .find(|job| {
+                job.kind == kind && job.rel_path == *rel_path && job.target_msg_id == target_msg_id
+            })
+        {
+            return Ok(existing.id);
+        }
+        self.local_store
+            .enqueue_job(kind, node_id, rel_path, target_msg_id)
     }
 
     async fn write_snapshot_checkpoint(

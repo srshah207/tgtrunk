@@ -670,6 +670,150 @@ async fn conflict_keep_both_renames_local_downloads_remote_and_uploads_conflict_
 }
 
 #[tokio::test]
+async fn conflict_keep_both_with_zero_byte_remote_keeps_both_versions() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-conflict-zero")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+    let dev_b = DeviceFixture::new(
+        2,
+        transport.clone(),
+        clock,
+        channel.id,
+        EngineConfig::default(),
+    );
+
+    dev_a.write_file("notes.txt", b"");
+    dev_a
+        .engine
+        .sync_once()
+        .await
+        .expect("A uploads 0-byte meta");
+
+    dev_b.write_file("notes.txt", b"local conflict bytes");
+    let mut events_rx = dev_b.engine.subscribe();
+    let summary = dev_b.engine.sync_once().await.expect("B conflict sync");
+    let events = collect_events(&mut events_rx);
+
+    assert_eq!(summary.conflicts, 1);
+    assert_eq!(
+        fs::metadata(dev_b.path("notes.txt")).expect("meta").len(),
+        0,
+        "0-byte remote winner must be written as an empty file"
+    );
+
+    let conflict_rel = events
+        .into_iter()
+        .find_map(|event| match event {
+            SyncEvent::Conflict {
+                rel_path,
+                conflict_path,
+            } if rel_path.as_str() == "notes.txt" => Some(conflict_path),
+            _ => None,
+        })
+        .expect("expected Conflict event");
+    assert_eq!(
+        dev_b.read_file(conflict_rel.as_str()),
+        b"local conflict bytes"
+    );
+
+    dev_a
+        .engine
+        .sync_once()
+        .await
+        .expect("A pulls conflict copy");
+    assert_eq!(
+        dev_a.read_file(conflict_rel.as_str()),
+        b"local conflict bytes"
+    );
+}
+
+#[tokio::test]
+async fn failed_delta_upload_retains_superseded_delete_and_retries_both() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-delta-retry")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+    let dev_b = DeviceFixture::new(
+        2,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+
+    dev_a.write_file("notes.txt", b"v1");
+    dev_a.engine.sync_once().await.expect("initial upload");
+    let first_msg_id = transport
+        .messages_in_channel(channel.id)
+        .into_iter()
+        .find(|m| m.file_name.as_deref() == Some("notes.txt"))
+        .expect("first uploaded notes.txt")
+        .msg_id;
+
+    clock.advance(5);
+    dev_a.write_file("notes.txt", b"version two");
+    transport.fail_next_upload_bytes(1);
+
+    assert!(
+        dev_a.engine.sync_once().await.is_err(),
+        "delta upload failure must return Err"
+    );
+    assert!(
+        !transport
+            .deleted_msg_ids()
+            .contains(&(channel.id, first_msg_id)),
+        "old msg_id must not be deleted while delta upload failed"
+    );
+    assert_eq!(
+        dev_a.engine.status().expect("status").pending_jobs,
+        1,
+        "DeleteSupersededMsg job must remain queued in transfer_queue"
+    );
+
+    // Retry with no new local edits: both stranded delta and superseded delete must complete.
+    dev_a
+        .engine
+        .sync_once()
+        .await
+        .expect("retry sync should succeed");
+    assert!(
+        transport
+            .deleted_msg_ids()
+            .contains(&(channel.id, first_msg_id)),
+        "old msg_id must be deleted after stranded delta commits"
+    );
+    assert_eq!(dev_a.engine.status().expect("status").pending_jobs, 0);
+
+    dev_b
+        .engine
+        .sync_once()
+        .await
+        .expect("B syncs retried delta");
+    assert_eq!(dev_b.read_file("notes.txt"), b"version two");
+}
+
+#[tokio::test]
 async fn watch_filters_unrelated_channel_updates_and_shuts_down_on_cancel() {
     let clock = FakeClock::new(1_766_780_000);
     let transport = FakeTransport::new(clock.clone());
