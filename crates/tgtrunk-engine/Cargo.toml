@@ -1,0 +1,26 @@
+[package]
+name = "tgtrunk-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tgtrunk-model = { path = "../tgtrunk-model" }
+tgtrunk-sync = { path = "../tgtrunk-sync" }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tempfile.workspace = true
+tgtrunk-fs = { path = "../tgtrunk-fs" }
+tgtrunk-meta = { path = "../tgtrunk-meta" }
+tgtrunk-store = { path = "../tgtrunk-store" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

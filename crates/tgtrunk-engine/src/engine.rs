@@ -1,0 +1,1709 @@
+//! Core sync orchestrator wiring `tgtrunk-model` ports and `tgtrunk-sync` planner.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::time::{Duration, UNIX_EPOCH};
+
+use tgtrunk_model::{
+    AppState, CaptionV1, ChannelId, Clock, DeletePolicy, DeviceId, FileEntry, FileSystem,
+    LocalStore, MessageId, MetadataStore, NodeId, QueueJobId, QueueJobKind, RelPath, RemoteMessage,
+    Sha256Hex, SnapshotCaptionV1, SyncEvent, SyncMode, SyncSide, TgTrunkError, Transport,
+    TreeSnapshot,
+};
+use tgtrunk_sync::{
+    LocalFileInput, LocalState, MAX_FILE_BYTES_FREE, MAX_FILE_BYTES_PREMIUM, PlanOptions,
+    SyncAction, plan_sync,
+};
+use tokio::sync::{Mutex, Semaphore, broadcast};
+use tokio::task::JoinSet;
+use tokio::time::{self, Instant, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
+
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const SNAPSHOT_FILE_NAME: &str = "snapshot.loro";
+const SNAPSHOT_HEADER: &str = "tgtrunk-snapshot: 1";
+const DELTA_PREFIX: &str = "delta-";
+const DELTA_SUFFIX: &str = ".loro";
+const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Scheduling, policy, and bounded-concurrency settings for `TgTrunkEngine`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineConfig {
+    pub sync_mode: SyncMode,
+    pub delete_policy: DeletePolicy,
+    pub upload_debounce: Duration,
+    pub checkpoint_debounce: Duration,
+    pub bulk_flush_interval: Duration,
+    pub bulk_flush_count: usize,
+    pub remote_poll_interval: Duration,
+    pub full_hash_audit_interval: Duration,
+    pub max_concurrent_uploads: usize,
+    pub max_concurrent_downloads: usize,
+    pub max_concurrent_hashes: usize,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            sync_mode: SyncMode::Mirror,
+            delete_policy: DeletePolicy::Mirror,
+            upload_debounce: Duration::from_secs(2),
+            checkpoint_debounce: Duration::from_secs(5),
+            bulk_flush_interval: Duration::from_secs(60),
+            bulk_flush_count: 25,
+            remote_poll_interval: Duration::from_secs(60),
+            full_hash_audit_interval: Duration::from_secs(6 * 60 * 60),
+            max_concurrent_uploads: 4,
+            max_concurrent_downloads: 4,
+            max_concurrent_hashes: 4,
+        }
+    }
+}
+
+/// Counts and warnings produced by one `sync_once()` or `confirm_blocked_deletes()` pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncSummary {
+    pub uploaded: usize,
+    pub downloaded: usize,
+    pub deleted_local: usize,
+    pub deleted_remote: usize,
+    pub conflicts: usize,
+    pub skipped: usize,
+    pub blocked_deletes: usize,
+    pub warnings: Vec<String>,
+}
+
+/// Read-only snapshot of engine configuration and safety state for UI/CLI frontends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineStatus {
+    pub channel_id: Option<ChannelId>,
+    pub sync_root: Option<PathBuf>,
+    pub checkpoint_msg_id: Option<MessageId>,
+    pub pending_jobs: usize,
+    pub blocked_deletes: usize,
+    pub paused: bool,
+    pub index_unavailable: bool,
+}
+
+struct RuntimeState {
+    blocked_deletes: Vec<SyncAction>,
+    index_unavailable: bool,
+    last_full_hash_audit: Instant,
+    dirty_uploads_since_checkpoint: usize,
+    checkpoint_dirty: bool,
+    last_checkpoint_flush_request: Option<Instant>,
+    last_checkpoint_at: Option<Instant>,
+    replayed_high_water: MessageId,
+}
+
+impl RuntimeState {
+    fn new() -> Self {
+        Self {
+            blocked_deletes: Vec::new(),
+            index_unavailable: false,
+            last_full_hash_audit: Instant::now(),
+            dirty_uploads_since_checkpoint: 0,
+            checkpoint_dirty: false,
+            last_checkpoint_flush_request: None,
+            last_checkpoint_at: None,
+            replayed_high_water: MessageId::new(0),
+        }
+    }
+}
+
+enum ReplayOutcome {
+    Ready {
+        pinned_msg_id: Option<MessageId>,
+        last_snapshot_edit_date: i64,
+        replayed_high_water: MessageId,
+    },
+    IndexUnavailable {
+        reason: String,
+    },
+}
+
+struct ActiveContext {
+    state: AppState,
+    channel_id: ChannelId,
+}
+
+struct PendingUpload {
+    job_id: QueueJobId,
+    node_id: NodeId,
+    rel_path: RelPath,
+    old_msg_id: Option<MessageId>,
+    size: u64,
+    mtime: i64,
+    sha256: Sha256Hex,
+}
+
+struct PendingDownload {
+    job_id: QueueJobId,
+    remote_entry: FileEntry,
+    msg_id: MessageId,
+    remote_file_id: Option<String>,
+    sha256: Sha256Hex,
+}
+
+struct SupersededRemote {
+    job_id: QueueJobId,
+    rel_path: RelPath,
+    msg_id: MessageId,
+}
+
+struct CommitState {
+    meta_dirty: bool,
+    dirty_uploads: usize,
+    superseded: Vec<SupersededRemote>,
+}
+
+impl CommitState {
+    fn new() -> Self {
+        Self {
+            meta_dirty: false,
+            dirty_uploads: 0,
+            superseded: Vec::new(),
+        }
+    }
+}
+
+struct ExecutionBuckets {
+    create_local_dirs: Vec<RelPath>,
+    create_remote_dirs: Vec<RelPath>,
+    skip_too_large: Vec<(RelPath, u64, u64)>,
+    upload_zero_byte: Vec<(Option<NodeId>, RelPath, Option<MessageId>, i64)>,
+    write_zero_byte: Vec<(NodeId, RelPath)>,
+    uploads: Vec<SyncAction>,
+    downloads: Vec<SyncAction>,
+    conflicts: Vec<SyncAction>,
+    deletes: Vec<SyncAction>,
+}
+
+impl ExecutionBuckets {
+    fn partition(actions: Vec<SyncAction>) -> Self {
+        let mut out = Self {
+            create_local_dirs: Vec::new(),
+            create_remote_dirs: Vec::new(),
+            skip_too_large: Vec::new(),
+            upload_zero_byte: Vec::new(),
+            write_zero_byte: Vec::new(),
+            uploads: Vec::new(),
+            downloads: Vec::new(),
+            conflicts: Vec::new(),
+            deletes: Vec::new(),
+        };
+        for action in actions {
+            match action {
+                SyncAction::CreateLocalDir(rel) => out.create_local_dirs.push(rel),
+                SyncAction::CreateRemoteDir(rel) => out.create_remote_dirs.push(rel),
+                SyncAction::SkipTooLarge {
+                    rel_path,
+                    size,
+                    limit,
+                } => out.skip_too_large.push((rel_path, size, limit)),
+                SyncAction::UploadZeroByteMeta {
+                    node_id,
+                    rel_path,
+                    old_msg_id,
+                    mtime,
+                } => out
+                    .upload_zero_byte
+                    .push((node_id, rel_path, old_msg_id, mtime)),
+                SyncAction::WriteZeroByteLocal { node_id, rel_path } => {
+                    out.write_zero_byte.push((node_id, rel_path))
+                }
+                action @ (SyncAction::UploadNew { .. } | SyncAction::UploadEdit { .. }) => {
+                    out.uploads.push(action)
+                }
+                action @ SyncAction::Download { .. } => out.downloads.push(action),
+                action @ SyncAction::ConflictKeepBoth { .. } => out.conflicts.push(action),
+                action @ (SyncAction::DeleteLocal { .. } | SyncAction::DeleteRemote { .. }) => {
+                    out.deletes.push(action)
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Facade coordinating replay, planning, bounded concurrent transfers, and checkpointing.
+pub struct TgTrunkEngine<T, M, L, F, C> {
+    transport: Arc<T>,
+    meta: Arc<M>,
+    local_store: Arc<L>,
+    fs: Arc<F>,
+    clock: Arc<C>,
+    config: EngineConfig,
+    events: broadcast::Sender<SyncEvent>,
+    sync_lock: Arc<Mutex<()>>,
+    runtime: Arc<StdMutex<RuntimeState>>,
+}
+
+impl<T, M, L, F, C> Clone for TgTrunkEngine<T, M, L, F, C> {
+    fn clone(&self) -> Self {
+        Self {
+            transport: Arc::clone(&self.transport),
+            meta: Arc::clone(&self.meta),
+            local_store: Arc::clone(&self.local_store),
+            fs: Arc::clone(&self.fs),
+            clock: Arc::clone(&self.clock),
+            config: self.config.clone(),
+            events: self.events.clone(),
+            sync_lock: Arc::clone(&self.sync_lock),
+            runtime: Arc::clone(&self.runtime),
+        }
+    }
+}
+
+impl<T, M, L, F, C> TgTrunkEngine<T, M, L, F, C>
+where
+    T: Transport + 'static,
+    M: MetadataStore + 'static,
+    L: LocalStore + 'static,
+    F: FileSystem + 'static,
+    C: Clock + 'static,
+{
+    pub fn new(
+        transport: T,
+        meta: M,
+        local_store: L,
+        fs: F,
+        clock: C,
+        config: EngineConfig,
+    ) -> Self {
+        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        Self {
+            transport: Arc::new(transport),
+            meta: Arc::new(meta),
+            local_store: Arc::new(local_store),
+            fs: Arc::new(fs),
+            clock: Arc::new(clock),
+            config,
+            events,
+            sync_lock: Arc::new(Mutex::new(())),
+            runtime: Arc::new(StdMutex::new(RuntimeState::new())),
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<SyncEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn status(&self) -> Result<EngineStatus, TgTrunkError> {
+        let app_state = self.local_store.load_app_state()?;
+        let pending_jobs = self.local_store.list_pending_jobs()?.len();
+        let runtime = self.lock_runtime()?;
+        Ok(EngineStatus {
+            channel_id: app_state.as_ref().and_then(|s| s.channel_id),
+            sync_root: app_state.as_ref().and_then(|s| s.sync_root.clone()),
+            checkpoint_msg_id: app_state.as_ref().and_then(|s| s.checkpoint_msg_id),
+            pending_jobs,
+            blocked_deletes: runtime.blocked_deletes.len(),
+            paused: app_state.is_some_and(|s| s.paused),
+            index_unavailable: runtime.index_unavailable,
+        })
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<(), TgTrunkError> {
+        let mut state = self.load_initialized_state()?;
+        state.paused = paused;
+        self.local_store.save_app_state(&state)
+    }
+
+    /// Runs one replay -> scan -> plan -> transfer -> delta/checkpoint pass.
+    /// Guard-blocked deletes are stored in memory and never executed automatically.
+    pub async fn sync_once(&self) -> Result<SyncSummary, TgTrunkError> {
+        let _guard = self.sync_lock.lock().await;
+        let Some(mut active) = self.load_active_context()? else {
+            return Ok(SyncSummary::default());
+        };
+        let mut summary = SyncSummary::default();
+        self.emit(SyncEvent::Started);
+
+        let (mut pinned_msg_id, mut last_snapshot_edit_date, replayed_high_water) = match self
+            .replay_remote_state(active.channel_id, &active.state)
+            .await?
+        {
+            ReplayOutcome::Ready {
+                pinned_msg_id,
+                last_snapshot_edit_date,
+                replayed_high_water,
+            } => {
+                self.set_index_unavailable(false)?;
+                (pinned_msg_id, last_snapshot_edit_date, replayed_high_water)
+            }
+            ReplayOutcome::IndexUnavailable { reason } => {
+                self.set_index_unavailable(true)?;
+                summary.warnings.push(reason.clone());
+                self.emit(SyncEvent::IndexUnavailable { reason });
+                return Ok(summary);
+            }
+        };
+        {
+            let mut runtime = self.lock_runtime()?;
+            runtime.replayed_high_water = replayed_high_water;
+        }
+        let pre_mutation_vv = self.meta.version_vector();
+        // Persist newly observed pinned snapshot id and baseline VV so retries and missing-snapshot checks stay exact.
+        if pinned_msg_id.is_some()
+            && (active.state.checkpoint_msg_id != pinned_msg_id
+                || active.state.last_snapshot_edit_date != last_snapshot_edit_date
+                || active.state.last_loro_vv.is_none())
+        {
+            active.state.checkpoint_msg_id = pinned_msg_id;
+            active.state.last_snapshot_edit_date = last_snapshot_edit_date;
+            if active.state.last_loro_vv.is_none() {
+                active.state.last_loro_vv = Some(pre_mutation_vv.clone());
+            }
+            self.local_store.save_app_state(&active.state)?;
+        }
+
+        let is_premium = self.transport.is_premium().await?;
+        let size_limit = if is_premium {
+            MAX_FILE_BYTES_PREMIUM
+        } else {
+            MAX_FILE_BYTES_FREE
+        };
+        let synced = self.local_store.list_synced_files()?;
+        let mut local = self
+            .build_local_state(&synced, size_limit, &mut summary)
+            .await?;
+        let remote = self.meta.to_tree_snapshot()?;
+
+        if self.config.sync_mode == SyncMode::Mirror
+            && self.config.delete_policy == DeletePolicy::KeepRemote
+        {
+            self.mark_keep_remote_dismissed(&mut local, &remote, &synced)?;
+        }
+
+        let plan_opts = PlanOptions {
+            mode: self.config.sync_mode,
+            delete_policy: self.config.delete_policy,
+            device_id: active.state.device_id,
+            is_premium,
+            now_unix: self.clock.now_unix(),
+        };
+        let plan = plan_sync(&local, &remote, &synced, &plan_opts);
+        summary.warnings.extend(plan.warnings);
+
+        let remote_by_path: HashMap<RelPath, FileEntry> = remote
+            .files
+            .iter()
+            .map(|entry| (entry.rel_path.clone(), entry.clone()))
+            .collect();
+        let mut commits = CommitState::new();
+        let buckets = ExecutionBuckets::partition(plan.actions);
+
+        self.execute_dir_and_skip_actions(&buckets, &mut commits, &mut summary)?;
+        self.execute_zero_byte_actions(
+            &buckets,
+            active.state.device_id,
+            &remote_by_path,
+            &mut commits,
+            &mut summary,
+        )?;
+        self.execute_concurrent_uploads(
+            active.channel_id,
+            active.state.device_id,
+            buckets.uploads,
+            &mut commits,
+            &mut summary,
+        )
+        .await?;
+        self.execute_concurrent_downloads(buckets.downloads, &remote_by_path, &mut summary)
+            .await?;
+        self.execute_conflicts(
+            active.channel_id,
+            active.state.device_id,
+            buckets.conflicts,
+            &remote_by_path,
+            &mut commits,
+            &mut summary,
+        )
+        .await?;
+        self.execute_deletes(buckets.deletes, &mut commits, &mut summary)?;
+
+        self.record_blocked_deletes(plan.blocked_deletes, synced.len(), &mut summary)?;
+
+        if commits.meta_dirty {
+            self.flush_metadata_and_superseded(
+                &mut active.state,
+                active.channel_id,
+                &pre_mutation_vv,
+                &mut pinned_msg_id,
+                &mut last_snapshot_edit_date,
+                replayed_high_water,
+                &commits,
+                &mut summary,
+            )
+            .await?;
+        }
+
+        Ok(summary)
+    }
+
+    /// Explicit confirmation gate executing only guard-blocked deletes from the prior sync.
+    pub async fn confirm_blocked_deletes(&self) -> Result<SyncSummary, TgTrunkError> {
+        let _guard = self.sync_lock.lock().await;
+        let Some(mut active) = self.load_active_context()? else {
+            return Ok(SyncSummary::default());
+        };
+        let blocked = {
+            let mut runtime = self.lock_runtime()?;
+            if runtime.index_unavailable {
+                return Err(TgTrunkError::IndexUnavailable(
+                    "cannot confirm deletes while remote index is unavailable".to_owned(),
+                ));
+            }
+            std::mem::take(&mut runtime.blocked_deletes)
+        };
+        if blocked.is_empty() {
+            return Ok(SyncSummary::default());
+        }
+
+        let mut summary = SyncSummary::default();
+        let pre_mutation_vv = self.meta.version_vector();
+        let (mut pinned_msg_id, mut last_snapshot_edit_date, replayed_high_water) = {
+            let runtime = self.lock_runtime()?;
+            (
+                active.state.checkpoint_msg_id,
+                active.state.last_snapshot_edit_date,
+                runtime.replayed_high_water,
+            )
+        };
+        let mut commits = CommitState::new();
+        self.execute_deletes(blocked, &mut commits, &mut summary)?;
+
+        if commits.meta_dirty {
+            self.flush_metadata_and_superseded(
+                &mut active.state,
+                active.channel_id,
+                &pre_mutation_vv,
+                &mut pinned_msg_id,
+                &mut last_snapshot_edit_date,
+                replayed_high_water,
+                &commits,
+                &mut summary,
+            )
+            .await?;
+        }
+
+        Ok(summary)
+    }
+
+    /// Watches local filesystem, matching-channel updates, and compaction timers until cancelled.
+    pub async fn watch(&self, cancel: CancellationToken) -> Result<(), TgTrunkError> {
+        let state = self.load_initialized_state()?;
+        let channel_id = state.channel_id.ok_or_else(|| {
+            TgTrunkError::InvalidState("no channel configured; run channel/init first".to_owned())
+        })?;
+
+        let mut fs_rx = Some(self.fs.watch(self.config.upload_debounce)?);
+        let mut remote_rx = self.transport.subscribe_updates();
+        let mut remote_open = true;
+
+        let mut poll_timer = time::interval(self.config.remote_poll_interval);
+        poll_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        poll_timer.tick().await;
+
+        let mut bulk_timer = time::interval(self.config.bulk_flush_interval);
+        bulk_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        bulk_timer.tick().await;
+
+        let mut pending_fs_deadline: Option<Instant> = None;
+
+        loop {
+            let checkpoint_deadline = self.next_checkpoint_deadline()?;
+
+            tokio::select! {
+                () = cancel.cancelled() => return Ok(()),
+                maybe_paths = recv_fs_event(&mut fs_rx), if fs_rx.is_some() => {
+                    if maybe_paths.is_some() {
+                        pending_fs_deadline = Some(Instant::now() + self.config.upload_debounce);
+                    } else {
+                        fs_rx = None;
+                    }
+                }
+                update_res = remote_rx.recv(), if remote_open => {
+                    match update_res {
+                        Ok(update) => {
+                            // Ignore unrelated Telegram chats so noise never triggers sync or deletes.
+                            if update.channel_id() == channel_id {
+                                self.run_watch_sync().await;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            self.run_watch_sync().await;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            remote_open = false;
+                        }
+                    }
+                }
+                () = sleep_until_opt(pending_fs_deadline), if pending_fs_deadline.is_some() => {
+                    pending_fs_deadline = None;
+                    self.run_watch_sync().await;
+                }
+                () = sleep_until_opt(checkpoint_deadline), if checkpoint_deadline.is_some() => {
+                    self.run_watch_checkpoint_flush().await;
+                }
+                _ = poll_timer.tick() => {
+                    self.run_watch_sync().await;
+                }
+                _ = bulk_timer.tick() => {
+                    self.run_watch_checkpoint_flush().await;
+                }
+            }
+        }
+    }
+
+    async fn run_watch_sync(&self) {
+        if let Err(err) = self.sync_once().await {
+            tracing::warn!(error = %err, "watch sync pass failed");
+            self.emit(SyncEvent::Error {
+                message: err.to_string(),
+            });
+        }
+    }
+
+    async fn run_watch_checkpoint_flush(&self) {
+        if let Err(err) = self.flush_checkpoint_if_dirty().await {
+            tracing::warn!(error = %err, "watch checkpoint flush failed");
+            self.emit(SyncEvent::Error {
+                message: err.to_string(),
+            });
+        }
+    }
+
+    async fn flush_checkpoint_if_dirty(&self) -> Result<(), TgTrunkError> {
+        let _guard = self.sync_lock.lock().await;
+        let should_flush = {
+            let runtime = self.lock_runtime()?;
+            runtime.checkpoint_dirty && !runtime.index_unavailable
+        };
+        if !should_flush {
+            return Ok(());
+        }
+        let Some(mut active) = self.load_active_context()? else {
+            return Ok(());
+        };
+        let (mut pinned_msg_id, mut last_snapshot_edit_date, replayed_high_water) = {
+            let runtime = self.lock_runtime()?;
+            (
+                active.state.checkpoint_msg_id,
+                active.state.last_snapshot_edit_date,
+                runtime.replayed_high_water,
+            )
+        };
+        self.write_snapshot_checkpoint(
+            active.channel_id,
+            &mut active.state,
+            &mut pinned_msg_id,
+            &mut last_snapshot_edit_date,
+            replayed_high_water,
+        )
+        .await?;
+        self.local_store.save_app_state(&active.state)
+    }
+
+    async fn replay_remote_state(
+        &self,
+        channel_id: ChannelId,
+        state: &AppState,
+    ) -> Result<ReplayOutcome, TgTrunkError> {
+        let pinned = self.transport.get_pinned_message(channel_id).await?;
+        let (pinned_msg_id, last_snapshot_edit_date, replay_after_msg_id) = match pinned {
+            None => {
+                if state.checkpoint_msg_id.is_some() {
+                    return Ok(ReplayOutcome::IndexUnavailable {
+                        reason: "pinned snapshot.loro is missing from channel; deletes paused"
+                            .to_owned(),
+                    });
+                }
+                (None, 0, MessageId::new(0))
+            }
+            Some(msg) => {
+                let raw_caption = msg.caption.as_deref().unwrap_or("");
+                let looks_like_snapshot = raw_caption.starts_with(SNAPSHOT_HEADER);
+                let Some(snap_caption) = SnapshotCaptionV1::decode(raw_caption) else {
+                    if state.checkpoint_msg_id.is_some() || looks_like_snapshot {
+                        return Ok(ReplayOutcome::IndexUnavailable {
+                            reason: "pinned snapshot.loro caption is invalid; deletes paused"
+                                .to_owned(),
+                        });
+                    }
+                    // Ignore an unrelated pinned message only on an uninitialized channel.
+                    return self
+                        .replay_deltas_after(channel_id, None, 0, MessageId::new(0))
+                        .await;
+                };
+                let Some(remote_file_id) = msg.remote_file_id.as_deref() else {
+                    return Ok(ReplayOutcome::IndexUnavailable {
+                        reason: "pinned snapshot.loro has no downloadable file_id; deletes paused"
+                            .to_owned(),
+                    });
+                };
+                let bytes = match self.read_and_remove_staged(remote_file_id).await {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        return Ok(ReplayOutcome::IndexUnavailable {
+                            reason: format!(
+                                "failed to download pinned snapshot.loro ({err}); deletes paused"
+                            ),
+                        });
+                    }
+                };
+                if let Err(err) = self.meta.import_bytes(&bytes) {
+                    return Ok(ReplayOutcome::IndexUnavailable {
+                        reason: format!(
+                            "failed to decode pinned snapshot.loro ({err}); deletes paused"
+                        ),
+                    });
+                }
+                (
+                    Some(msg.msg_id),
+                    msg.edit_date,
+                    snap_caption.checkpoint_msg_id,
+                )
+            }
+        };
+
+        self.replay_deltas_after(
+            channel_id,
+            pinned_msg_id,
+            last_snapshot_edit_date,
+            replay_after_msg_id,
+        )
+        .await
+    }
+
+    async fn replay_deltas_after(
+        &self,
+        channel_id: ChannelId,
+        pinned_msg_id: Option<MessageId>,
+        last_snapshot_edit_date: i64,
+        after_msg_id: MessageId,
+    ) -> Result<ReplayOutcome, TgTrunkError> {
+        let mut high_water = after_msg_id;
+        let messages = self
+            .transport
+            .list_messages_after(channel_id, after_msg_id)
+            .await?;
+        for msg in messages {
+            if !is_delta_message(&msg) {
+                continue;
+            }
+            let Some(remote_file_id) = msg.remote_file_id.as_deref() else {
+                return Err(TgTrunkError::Transport(format!(
+                    "delta message {} has no downloadable file_id",
+                    msg.msg_id
+                )));
+            };
+            let bytes = self.read_and_remove_staged(remote_file_id).await?;
+            self.meta.import_bytes(&bytes)?;
+            if msg.msg_id > high_water {
+                high_water = msg.msg_id;
+            }
+        }
+        Ok(ReplayOutcome::Ready {
+            pinned_msg_id,
+            last_snapshot_edit_date,
+            replayed_high_water: high_water,
+        })
+    }
+
+    async fn read_and_remove_staged(&self, remote_file_id: &str) -> Result<Vec<u8>, TgTrunkError> {
+        let staged_path = self
+            .transport
+            .download_to_staging(remote_file_id, None)
+            .await?;
+        let read_res = fs::read(&staged_path).map_err(|err| {
+            TgTrunkError::Filesystem(format!(
+                "failed to read staged metadata '{}': {err}",
+                staged_path.display()
+            ))
+        });
+        let remove_res = self.transport.remove_staged_file(&staged_path).await;
+        if let Err(ref err) = remove_res {
+            tracing::warn!(
+                path = %staged_path.display(),
+                error = %err,
+                "failed to remove staged metadata file"
+            );
+        }
+        let bytes = read_res?;
+        remove_res?;
+        Ok(bytes)
+    }
+
+    async fn build_local_state(
+        &self,
+        synced: &[FileEntry],
+        size_limit: u64,
+        summary: &mut SyncSummary,
+    ) -> Result<LocalState, TgTrunkError> {
+        let scan = self.fs.scan()?;
+        for symlink in scan.skipped_symlinks {
+            let reason = format!("skipped symlink '{}'", symlink.display());
+            summary.warnings.push(reason.clone());
+            if let Some(raw) = symlink.to_str()
+                && let Ok(rel_path) = RelPath::parse(raw)
+            {
+                self.emit(SyncEvent::Skipped { rel_path, reason });
+            }
+        }
+
+        let full_hash_audit_due = {
+            let runtime = self.lock_runtime()?;
+            runtime.last_full_hash_audit.elapsed() >= self.config.full_hash_audit_interval
+        };
+        let synced_by_path: HashMap<&RelPath, &FileEntry> = synced
+            .iter()
+            .map(|entry| (&entry.rel_path, entry))
+            .collect();
+
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        let mut to_hash = Vec::new();
+        let zero_hash = empty_sha256()?;
+
+        for entry in scan.entries {
+            if entry.is_dir {
+                dirs.push(entry.rel_path);
+                continue;
+            }
+            if entry.size == 0 {
+                files.push(LocalFileInput {
+                    rel_path: entry.rel_path,
+                    size: 0,
+                    mtime: entry.mtime,
+                    sha256: Some(zero_hash.clone()),
+                });
+                continue;
+            }
+            if entry.size > size_limit {
+                // Skip hashing oversized files; planner emits SkipTooLarge directly from size.
+                files.push(LocalFileInput {
+                    rel_path: entry.rel_path,
+                    size: entry.size,
+                    mtime: entry.mtime,
+                    sha256: None,
+                });
+                continue;
+            }
+            if !full_hash_audit_due
+                && let Some(prev) = synced_by_path.get(&entry.rel_path)
+                && prev.size == entry.size
+                && prev.mtime == entry.mtime
+            {
+                files.push(LocalFileInput {
+                    rel_path: entry.rel_path,
+                    size: entry.size,
+                    mtime: entry.mtime,
+                    sha256: Some(prev.sha256.clone()),
+                });
+                continue;
+            }
+            to_hash.push((entry.rel_path, entry.size, entry.mtime));
+        }
+
+        let semaphore = Arc::new(Semaphore::new(self.config.max_concurrent_hashes.max(1)));
+        let mut hash_tasks = JoinSet::new();
+        for (rel_path, size, mtime) in to_hash {
+            let permit = Arc::clone(&semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|_| TgTrunkError::InvalidState("hash semaphore closed".to_owned()))?;
+            let fs_adapter = Arc::clone(&self.fs);
+            hash_tasks.spawn(async move {
+                let _permit = permit;
+                let rel_for_task = rel_path.clone();
+                let digest =
+                    tokio::task::spawn_blocking(move || fs_adapter.sha256_file(&rel_for_task))
+                        .await
+                        .map_err(|err| {
+                            TgTrunkError::Filesystem(format!("hash task panicked: {err}"))
+                        })??;
+                Ok::<LocalFileInput, TgTrunkError>(LocalFileInput {
+                    rel_path,
+                    size,
+                    mtime,
+                    sha256: Some(digest),
+                })
+            });
+        }
+        while let Some(joined) = hash_tasks.join_next().await {
+            let hashed = joined.map_err(|err| {
+                TgTrunkError::Filesystem(format!("hash task join failed: {err}"))
+            })??;
+            files.push(hashed);
+        }
+        if full_hash_audit_due {
+            self.lock_runtime()?.last_full_hash_audit = Instant::now();
+        }
+
+        Ok(LocalState {
+            dirs,
+            files,
+            os_skipped_nodes: self.local_store.list_os_skipped()?,
+            local_dismissed_nodes: self.local_store.list_local_dismissed()?,
+        })
+    }
+
+    fn mark_keep_remote_dismissed(
+        &self,
+        local: &mut LocalState,
+        remote: &TreeSnapshot,
+        synced: &[FileEntry],
+    ) -> Result<(), TgTrunkError> {
+        let local_paths: std::collections::HashSet<&RelPath> =
+            local.files.iter().map(|entry| &entry.rel_path).collect();
+        let remote_by_path: HashMap<&RelPath, &FileEntry> = remote
+            .files
+            .iter()
+            .map(|entry| (&entry.rel_path, entry))
+            .collect();
+
+        for syn in synced {
+            if local_paths.contains(&syn.rel_path) {
+                continue;
+            }
+            let Some(rem) = remote_by_path.get(&syn.rel_path) else {
+                continue;
+            };
+            if local.os_skipped_nodes.contains(&rem.node_id)
+                || local.local_dismissed_nodes.contains(&rem.node_id)
+            {
+                continue;
+            }
+            // Only dismiss unchanged remote files; remote edits still win over local deletes.
+            if rem.sha256 == syn.sha256 && rem.size == syn.size {
+                self.local_store
+                    .mark_local_dismissed(&rem.node_id, &rem.rel_path)?;
+                local.local_dismissed_nodes.insert(rem.node_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_dir_and_skip_actions(
+        &self,
+        buckets: &ExecutionBuckets,
+        commits: &mut CommitState,
+        summary: &mut SyncSummary,
+    ) -> Result<(), TgTrunkError> {
+        for rel_path in &buckets.create_local_dirs {
+            self.fs.create_dir_all(rel_path)?;
+        }
+        for rel_path in &buckets.create_remote_dirs {
+            self.meta.upsert_dir(rel_path)?;
+            commits.meta_dirty = true;
+        }
+        for (rel_path, size, limit) in &buckets.skip_too_large {
+            summary.skipped += 1;
+            self.emit(SyncEvent::Skipped {
+                rel_path: rel_path.clone(),
+                reason: format!("file size {size} bytes exceeds {limit}-byte Telegram limit"),
+            });
+        }
+        Ok(())
+    }
+
+    fn execute_zero_byte_actions(
+        &self,
+        buckets: &ExecutionBuckets,
+        device_id: DeviceId,
+        remote_by_path: &HashMap<RelPath, FileEntry>,
+        commits: &mut CommitState,
+        summary: &mut SyncSummary,
+    ) -> Result<(), TgTrunkError> {
+        let zero_hash = empty_sha256()?;
+        for (opt_node_id, rel_path, old_msg_id, mtime) in &buckets.upload_zero_byte {
+            let node_id = opt_node_id.unwrap_or_else(NodeId::new);
+            let name = file_name_of(rel_path);
+            let entry = FileEntry {
+                node_id,
+                rel_path: rel_path.clone(),
+                name,
+                size: 0,
+                mtime: *mtime,
+                sha256: zero_hash.clone(),
+                msg_id: None,
+                remote_file_id: None,
+                device_id,
+            };
+            self.meta.upsert_file(&entry)?;
+            self.upsert_synced_file_replacing_path(&entry)?;
+            if opt_node_id.is_some() {
+                self.local_store.clear_local_dismissed(&node_id)?;
+            }
+            commits.meta_dirty = true;
+            summary.uploaded += 1;
+            if let Some(old_id) = *old_msg_id {
+                let job_id = self.local_store.enqueue_job(
+                    QueueJobKind::DeleteSupersededMsg,
+                    Some(node_id),
+                    rel_path,
+                    Some(old_id),
+                )?;
+                commits.superseded.push(SupersededRemote {
+                    job_id,
+                    rel_path: rel_path.clone(),
+                    msg_id: old_id,
+                });
+            }
+        }
+
+        for (node_id, rel_path) in &buckets.write_zero_byte {
+            self.fs.write_empty_file(rel_path)?;
+            let mtime = file_size_and_mtime(&self.fs.absolute_path(rel_path))?.1;
+            let device = remote_by_path
+                .get(rel_path)
+                .map(|entry| entry.device_id)
+                .unwrap_or(device_id);
+            let entry = FileEntry {
+                node_id: *node_id,
+                rel_path: rel_path.clone(),
+                name: file_name_of(rel_path),
+                size: 0,
+                mtime,
+                sha256: zero_hash.clone(),
+                msg_id: None,
+                remote_file_id: None,
+                device_id: device,
+            };
+            self.upsert_synced_file_replacing_path(&entry)?;
+            summary.downloaded += 1;
+        }
+        Ok(())
+    }
+
+    async fn execute_concurrent_uploads(
+        &self,
+        channel_id: ChannelId,
+        device_id: DeviceId,
+        actions: Vec<SyncAction>,
+        commits: &mut CommitState,
+        summary: &mut SyncSummary,
+    ) -> Result<(), TgTrunkError> {
+        let mut pending = Vec::with_capacity(actions.len());
+        for action in actions {
+            let (node_id, rel_path, old_msg_id, size, mtime, sha256) = match action {
+                SyncAction::UploadNew {
+                    rel_path,
+                    size,
+                    mtime,
+                    sha256,
+                } => (NodeId::new(), rel_path, None, size, mtime, sha256),
+                SyncAction::UploadEdit {
+                    node_id,
+                    rel_path,
+                    old_msg_id,
+                    size,
+                    mtime,
+                    sha256,
+                } => (node_id, rel_path, old_msg_id, size, mtime, sha256),
+                _ => continue,
+            };
+            let job_id = self.local_store.enqueue_job(
+                QueueJobKind::Upload,
+                Some(node_id),
+                &rel_path,
+                old_msg_id,
+            )?;
+            pending.push(PendingUpload {
+                job_id,
+                node_id,
+                rel_path,
+                old_msg_id,
+                size,
+                mtime,
+                sha256,
+            });
+        }
+
+        let semaphore = Arc::new(Semaphore::new(self.config.max_concurrent_uploads.max(1)));
+        let mut join_set = JoinSet::new();
+        for item in pending {
+            let permit = Arc::clone(&semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|_| TgTrunkError::InvalidState("upload semaphore closed".to_owned()))?;
+            let transport = Arc::clone(&self.transport);
+            let fs_adapter = Arc::clone(&self.fs);
+            join_set.spawn(async move {
+                let _permit = permit;
+                let file_name = file_name_of(&item.rel_path);
+                let caption = CaptionV1 {
+                    node_id: item.node_id,
+                    name: file_name.clone(),
+                    size: item.size,
+                    sha256: item.sha256.clone(),
+                    mtime: item.mtime,
+                    device_id,
+                    path: Some(item.rel_path.clone()),
+                }
+                .encode();
+                let abs_path = fs_adapter.absolute_path(&item.rel_path);
+                let result = transport
+                    .upload_document(channel_id, &abs_path, &file_name, &caption)
+                    .await;
+                (item, file_name, result)
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            let (item, file_name, result) = joined
+                .map_err(|err| TgTrunkError::Transport(format!("upload task panicked: {err}")))?;
+            match result {
+                Ok(remote_msg) => {
+                    let entry = FileEntry {
+                        node_id: item.node_id,
+                        rel_path: item.rel_path.clone(),
+                        name: file_name,
+                        size: item.size,
+                        mtime: item.mtime,
+                        sha256: item.sha256,
+                        msg_id: Some(remote_msg.msg_id),
+                        remote_file_id: remote_msg.remote_file_id,
+                        device_id,
+                    };
+                    self.meta.upsert_file(&entry)?;
+                    self.upsert_synced_file_replacing_path(&entry)?;
+                    self.local_store.clear_local_dismissed(&item.node_id)?;
+                    self.local_store.complete_job(item.job_id)?;
+                    commits.meta_dirty = true;
+                    commits.dirty_uploads += 1;
+                    summary.uploaded += 1;
+                    self.emit(SyncEvent::Uploaded {
+                        rel_path: item.rel_path.clone(),
+                        msg_id: remote_msg.msg_id,
+                    });
+                    if let Some(old_id) = item.old_msg_id
+                        && old_id != remote_msg.msg_id
+                    {
+                        let del_job_id = self.local_store.enqueue_job(
+                            QueueJobKind::DeleteSupersededMsg,
+                            Some(item.node_id),
+                            &item.rel_path,
+                            Some(old_id),
+                        )?;
+                        commits.superseded.push(SupersededRemote {
+                            job_id: del_job_id,
+                            rel_path: item.rel_path,
+                            msg_id: old_id,
+                        });
+                    }
+                }
+                Err(err) => {
+                    let message = format!("upload failed for '{}': {err}", item.rel_path);
+                    self.local_store.record_job_failure(item.job_id, &message)?;
+                    summary.warnings.push(message.clone());
+                    self.emit(SyncEvent::Error { message });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute_concurrent_downloads(
+        &self,
+        actions: Vec<SyncAction>,
+        remote_by_path: &HashMap<RelPath, FileEntry>,
+        summary: &mut SyncSummary,
+    ) -> Result<(), TgTrunkError> {
+        let mut pending = Vec::with_capacity(actions.len());
+        for action in actions {
+            let SyncAction::Download {
+                node_id,
+                rel_path,
+                msg_id,
+                remote_file_id,
+                sha256,
+            } = action
+            else {
+                continue;
+            };
+            let Some(remote_entry) = remote_by_path.get(&rel_path).cloned() else {
+                summary.warnings.push(format!(
+                    "skipped download for '{rel_path}': missing remote metadata entry"
+                ));
+                continue;
+            };
+            let job_id = self.local_store.enqueue_job(
+                QueueJobKind::Download,
+                Some(node_id),
+                &rel_path,
+                Some(msg_id),
+            )?;
+            pending.push(PendingDownload {
+                job_id,
+                remote_entry,
+                msg_id,
+                remote_file_id,
+                sha256,
+            });
+        }
+
+        let semaphore = Arc::new(Semaphore::new(self.config.max_concurrent_downloads.max(1)));
+        let mut join_set = JoinSet::new();
+        for item in pending {
+            let permit = Arc::clone(&semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|_| TgTrunkError::InvalidState("download semaphore closed".to_owned()))?;
+            let transport = Arc::clone(&self.transport);
+            let fs_adapter = Arc::clone(&self.fs);
+            join_set.spawn(async move {
+                let _permit = permit;
+                let res = download_commit_and_cleanup(
+                    transport,
+                    fs_adapter,
+                    item.remote_entry.rel_path.clone(),
+                    item.remote_file_id.clone(),
+                    item.sha256.clone(),
+                )
+                .await;
+                (item, res)
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            let (item, result) = joined
+                .map_err(|err| TgTrunkError::Transport(format!("download task panicked: {err}")))?;
+            match result {
+                Ok((size, mtime)) => {
+                    let mut synced_entry = item.remote_entry;
+                    synced_entry.size = size;
+                    synced_entry.mtime = mtime;
+                    let rel_path = synced_entry.rel_path.clone();
+                    self.upsert_synced_file_replacing_path(&synced_entry)?;
+                    self.local_store.complete_job(item.job_id)?;
+                    summary.downloaded += 1;
+                    self.emit(SyncEvent::Downloaded {
+                        rel_path,
+                        msg_id: item.msg_id,
+                    });
+                }
+                Err(err) => {
+                    let message = format!(
+                        "download failed for '{}': {err}",
+                        item.remote_entry.rel_path
+                    );
+                    self.local_store.record_job_failure(item.job_id, &message)?;
+                    summary.warnings.push(message.clone());
+                    self.emit(SyncEvent::Error { message });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_conflicts(
+        &self,
+        channel_id: ChannelId,
+        device_id: DeviceId,
+        actions: Vec<SyncAction>,
+        remote_by_path: &HashMap<RelPath, FileEntry>,
+        commits: &mut CommitState,
+        summary: &mut SyncSummary,
+    ) -> Result<(), TgTrunkError> {
+        let zero_hash = empty_sha256()?;
+        for action in actions {
+            let SyncAction::ConflictKeepBoth {
+                node_id,
+                rel_path,
+                conflict_path,
+                remote_msg_id,
+                remote_file_id,
+                remote_sha256,
+            } = action
+            else {
+                continue;
+            };
+
+            self.fs.rename_file(&rel_path, &conflict_path)?;
+            let remote_fetch = match remote_msg_id {
+                Some(_) => {
+                    download_commit_and_cleanup(
+                        Arc::clone(&self.transport),
+                        Arc::clone(&self.fs),
+                        rel_path.clone(),
+                        remote_file_id.clone(),
+                        remote_sha256.clone(),
+                    )
+                    .await
+                }
+                None => self
+                    .fs
+                    .write_empty_file(&rel_path)
+                    .and_then(|()| file_size_and_mtime(&self.fs.absolute_path(&rel_path))),
+            };
+            let (remote_size, remote_mtime) = match remote_fetch {
+                Ok(meta) => meta,
+                Err(err) => {
+                    // Roll back rename so local bytes stay at the original path on fetch failure.
+                    let _ = self.fs.rename_file(&conflict_path, &rel_path);
+                    return Err(err);
+                }
+            };
+
+            let remote_entry = FileEntry {
+                node_id,
+                rel_path: rel_path.clone(),
+                name: file_name_of(&rel_path),
+                size: remote_size,
+                mtime: remote_mtime,
+                sha256: remote_sha256,
+                msg_id: remote_msg_id,
+                remote_file_id,
+                device_id: remote_by_path
+                    .get(&rel_path)
+                    .map(|entry| entry.device_id)
+                    .unwrap_or(device_id),
+            };
+            self.upsert_synced_file_replacing_path(&remote_entry)?;
+
+            let conflict_abs = self.fs.absolute_path(&conflict_path);
+            let (conflict_size, conflict_mtime) = file_size_and_mtime(&conflict_abs)?;
+            let conflict_node_id = NodeId::new();
+            let conflict_name = file_name_of(&conflict_path);
+
+            let conflict_entry = if conflict_size == 0 {
+                FileEntry {
+                    node_id: conflict_node_id,
+                    rel_path: conflict_path.clone(),
+                    name: conflict_name,
+                    size: 0,
+                    mtime: conflict_mtime,
+                    sha256: zero_hash.clone(),
+                    msg_id: None,
+                    remote_file_id: None,
+                    device_id,
+                }
+            } else {
+                let fs_adapter = Arc::clone(&self.fs);
+                let rel_for_hash = conflict_path.clone();
+                let sha256 =
+                    tokio::task::spawn_blocking(move || fs_adapter.sha256_file(&rel_for_hash))
+                        .await
+                        .map_err(|err| {
+                            TgTrunkError::Filesystem(format!("conflict hash panicked: {err}"))
+                        })??;
+                let caption = CaptionV1 {
+                    node_id: conflict_node_id,
+                    name: conflict_name.clone(),
+                    size: conflict_size,
+                    sha256: sha256.clone(),
+                    mtime: conflict_mtime,
+                    device_id,
+                    path: Some(conflict_path.clone()),
+                }
+                .encode();
+                let uploaded = self
+                    .transport
+                    .upload_document(channel_id, &conflict_abs, &conflict_name, &caption)
+                    .await?;
+                self.emit(SyncEvent::Uploaded {
+                    rel_path: conflict_path.clone(),
+                    msg_id: uploaded.msg_id,
+                });
+                commits.dirty_uploads += 1;
+                FileEntry {
+                    node_id: conflict_node_id,
+                    rel_path: conflict_path.clone(),
+                    name: conflict_name,
+                    size: conflict_size,
+                    mtime: conflict_mtime,
+                    sha256,
+                    msg_id: Some(uploaded.msg_id),
+                    remote_file_id: uploaded.remote_file_id,
+                    device_id,
+                }
+            };
+
+            self.meta.upsert_file(&conflict_entry)?;
+            self.upsert_synced_file_replacing_path(&conflict_entry)?;
+            commits.meta_dirty = true;
+            summary.conflicts += 1;
+            self.emit(SyncEvent::Conflict {
+                rel_path,
+                conflict_path,
+            });
+        }
+        Ok(())
+    }
+
+    fn execute_deletes(
+        &self,
+        actions: Vec<SyncAction>,
+        commits: &mut CommitState,
+        summary: &mut SyncSummary,
+    ) -> Result<(), TgTrunkError> {
+        for action in actions {
+            match action {
+                SyncAction::DeleteLocal { node_id, rel_path } => {
+                    let job_id = self.local_store.enqueue_job(
+                        QueueJobKind::DeleteLocal,
+                        Some(node_id),
+                        &rel_path,
+                        None,
+                    )?;
+                    self.fs.remove_file(&rel_path)?;
+                    self.local_store.delete_synced_file(&node_id)?;
+                    self.local_store.complete_job(job_id)?;
+                    summary.deleted_local += 1;
+                    self.emit(SyncEvent::Deleted {
+                        rel_path,
+                        side: SyncSide::Local,
+                    });
+                }
+                SyncAction::DeleteRemote {
+                    node_id,
+                    rel_path,
+                    msg_id,
+                } => {
+                    let job_id = self.local_store.enqueue_job(
+                        QueueJobKind::DeleteRemote,
+                        Some(node_id),
+                        &rel_path,
+                        msg_id,
+                    )?;
+                    self.meta.delete_node(&node_id)?;
+                    commits.meta_dirty = true;
+                    if let Some(old_msg_id) = msg_id {
+                        let del_job_id = self.local_store.enqueue_job(
+                            QueueJobKind::DeleteSupersededMsg,
+                            Some(node_id),
+                            &rel_path,
+                            Some(old_msg_id),
+                        )?;
+                        commits.superseded.push(SupersededRemote {
+                            job_id: del_job_id,
+                            rel_path: rel_path.clone(),
+                            msg_id: old_msg_id,
+                        });
+                    }
+                    self.local_store.delete_synced_file(&node_id)?;
+                    self.local_store.complete_job(job_id)?;
+                    summary.deleted_remote += 1;
+                    self.emit(SyncEvent::Deleted {
+                        rel_path,
+                        side: SyncSide::Remote,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn record_blocked_deletes(
+        &self,
+        blocked_deletes: Vec<SyncAction>,
+        total_synced: usize,
+        summary: &mut SyncSummary,
+    ) -> Result<(), TgTrunkError> {
+        let count = blocked_deletes.len();
+        self.lock_runtime()?.blocked_deletes = blocked_deletes;
+        summary.blocked_deletes = count;
+        if count > 0 {
+            self.emit(SyncEvent::DeleteGuardPaused {
+                count,
+                total_synced,
+            });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn flush_metadata_and_superseded(
+        &self,
+        state: &mut AppState,
+        channel_id: ChannelId,
+        pre_mutation_vv: &[u8],
+        pinned_msg_id: &mut Option<MessageId>,
+        last_snapshot_edit_date: &mut i64,
+        replayed_high_water: MessageId,
+        commits: &CommitState,
+        summary: &mut SyncSummary,
+    ) -> Result<(), TgTrunkError> {
+        if pinned_msg_id.is_none() {
+            // Fresh channel: write and pin snapshot.loro immediately so peers can join on sync #1.
+            self.write_snapshot_checkpoint(
+                channel_id,
+                state,
+                pinned_msg_id,
+                last_snapshot_edit_date,
+                replayed_high_water,
+            )
+            .await?;
+        } else {
+            let base_vv = state.last_loro_vv.as_deref().unwrap_or(pre_mutation_vv);
+            let delta_bytes = self.meta.export_delta_since(base_vv)?;
+            if !delta_bytes.is_empty() {
+                let device_hex = state.device_id.to_string();
+                let delta_name = format!(
+                    "{DELTA_PREFIX}{}-{}{DELTA_SUFFIX}",
+                    &device_hex[..8],
+                    self.clock.now_unix()
+                );
+                let delta_caption = format!(
+                    "tgtrunk-delta: 1\ndevice: {}\ncreated: {}",
+                    state.device_id,
+                    self.clock.now_unix()
+                );
+                self.transport
+                    .upload_bytes(channel_id, &delta_bytes, &delta_name, &delta_caption)
+                    .await?;
+            }
+            state.last_loro_vv = Some(self.meta.version_vector());
+            let should_compact = {
+                let mut runtime = self.lock_runtime()?;
+                runtime.dirty_uploads_since_checkpoint += commits.dirty_uploads;
+                runtime.checkpoint_dirty = true;
+                runtime.last_checkpoint_flush_request = Some(Instant::now());
+                let count_reached =
+                    runtime.dirty_uploads_since_checkpoint >= self.config.bulk_flush_count;
+                let interval_reached = runtime
+                    .last_checkpoint_at
+                    .is_some_and(|at| at.elapsed() >= self.config.bulk_flush_interval);
+                count_reached || interval_reached
+            };
+            if should_compact {
+                self.write_snapshot_checkpoint(
+                    channel_id,
+                    state,
+                    pinned_msg_id,
+                    last_snapshot_edit_date,
+                    replayed_high_water,
+                )
+                .await?;
+            }
+        }
+
+        self.local_store.save_app_state(state)?;
+
+        // Delete superseded remote messages only after metadata delta/checkpoint persisted cleanly.
+        if !commits.superseded.is_empty() {
+            let ids: Vec<MessageId> = commits.superseded.iter().map(|s| s.msg_id).collect();
+            match self.transport.delete_messages(channel_id, &ids).await {
+                Ok(()) => {
+                    for item in &commits.superseded {
+                        self.local_store.complete_job(item.job_id)?;
+                    }
+                }
+                Err(err) => {
+                    let message = format!("failed to delete superseded messages: {err}");
+                    for item in &commits.superseded {
+                        let msg =
+                            format!("superseded delete failed for '{}': {err}", item.rel_path);
+                        self.local_store.record_job_failure(item.job_id, &msg)?;
+                    }
+                    summary.warnings.push(message.clone());
+                    self.emit(SyncEvent::Error { message });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn write_snapshot_checkpoint(
+        &self,
+        channel_id: ChannelId,
+        state: &mut AppState,
+        pinned_msg_id: &mut Option<MessageId>,
+        last_snapshot_edit_date: &mut i64,
+        replayed_high_water: MessageId,
+    ) -> Result<(), TgTrunkError> {
+        let snapshot_bytes = self.meta.export_snapshot()?;
+        // Use the pre-mutation replayed high-water mark so concurrent peer deltas stay > checkpoint.
+        let caption = SnapshotCaptionV1 {
+            checkpoint_msg_id: replayed_high_water,
+            device_id: state.device_id,
+            created_unix: self.clock.now_unix(),
+        }
+        .encode();
+        let snap_msg = match *pinned_msg_id {
+            Some(existing_id) => {
+                self.transport
+                    .edit_message_media_bytes(
+                        channel_id,
+                        existing_id,
+                        &snapshot_bytes,
+                        SNAPSHOT_FILE_NAME,
+                        &caption,
+                    )
+                    .await?
+            }
+            None => {
+                let uploaded = self
+                    .transport
+                    .upload_bytes(channel_id, &snapshot_bytes, SNAPSHOT_FILE_NAME, &caption)
+                    .await?;
+                self.transport
+                    .pin_message(channel_id, uploaded.msg_id)
+                    .await?;
+                uploaded
+            }
+        };
+
+        *pinned_msg_id = Some(snap_msg.msg_id);
+        *last_snapshot_edit_date = snap_msg.edit_date;
+        state.checkpoint_msg_id = Some(snap_msg.msg_id);
+        state.last_snapshot_edit_date = snap_msg.edit_date;
+        state.last_loro_vv = Some(self.meta.version_vector());
+
+        {
+            let mut runtime = self.lock_runtime()?;
+            runtime.dirty_uploads_since_checkpoint = 0;
+            runtime.checkpoint_dirty = false;
+            runtime.last_checkpoint_flush_request = None;
+            runtime.last_checkpoint_at = Some(Instant::now());
+        }
+        self.emit(SyncEvent::CheckpointWritten {
+            msg_id: snap_msg.msg_id,
+            checkpoint_msg_id: replayed_high_water,
+        });
+        Ok(())
+    }
+
+    fn upsert_synced_file_replacing_path(&self, entry: &FileEntry) -> Result<(), TgTrunkError> {
+        if let Some(existing) = self.local_store.get_synced_file_by_path(&entry.rel_path)?
+            && existing.node_id != entry.node_id
+        {
+            self.local_store.delete_synced_file(&existing.node_id)?;
+        }
+        self.local_store.upsert_synced_file(entry)
+    }
+
+    fn load_initialized_state(&self) -> Result<AppState, TgTrunkError> {
+        self.local_store.load_app_state()?.ok_or_else(|| {
+            TgTrunkError::InvalidState("device is not initialized; run init first".to_owned())
+        })
+    }
+
+    fn load_active_context(&self) -> Result<Option<ActiveContext>, TgTrunkError> {
+        let state = self.load_initialized_state()?;
+        let channel_id = state.channel_id.ok_or_else(|| {
+            TgTrunkError::InvalidState("no channel configured; run channel/init first".to_owned())
+        })?;
+        if state.paused {
+            return Ok(None);
+        }
+        Ok(Some(ActiveContext { state, channel_id }))
+    }
+
+    fn next_checkpoint_deadline(&self) -> Result<Option<Instant>, TgTrunkError> {
+        let runtime = self.lock_runtime()?;
+        Ok(if runtime.checkpoint_dirty {
+            runtime
+                .last_checkpoint_flush_request
+                .map(|at| at + self.config.checkpoint_debounce)
+        } else {
+            None
+        })
+    }
+
+    fn set_index_unavailable(&self, unavailable: bool) -> Result<(), TgTrunkError> {
+        self.lock_runtime()?.index_unavailable = unavailable;
+        Ok(())
+    }
+
+    fn lock_runtime(&self) -> Result<MutexGuard<'_, RuntimeState>, TgTrunkError> {
+        self.runtime.lock().map_err(|err| {
+            TgTrunkError::InvalidState(format!("engine runtime mutex poisoned: {err}"))
+        })
+    }
+
+    fn emit(&self, event: SyncEvent) {
+        let _ = self.events.send(event);
+    }
+}
+
+async fn download_commit_and_cleanup<T: Transport, F: FileSystem + 'static>(
+    transport: Arc<T>,
+    fs_adapter: Arc<F>,
+    rel_path: RelPath,
+    remote_file_id: Option<String>,
+    expected_sha256: Sha256Hex,
+) -> Result<(u64, i64), TgTrunkError> {
+    let remote_file_id = remote_file_id.ok_or_else(|| {
+        TgTrunkError::Transport(format!("missing remote_file_id for '{rel_path}'"))
+    })?;
+    let staged_path = transport.download_to_staging(&remote_file_id, None).await?;
+    let staged_for_commit = staged_path.clone();
+    let rel_for_commit = rel_path.clone();
+    let fs_for_commit = Arc::clone(&fs_adapter);
+    let commit_res = tokio::task::spawn_blocking(move || {
+        fs_for_commit.commit_staged_file(&staged_for_commit, &rel_for_commit, &expected_sha256)
+    })
+    .await
+    .map_err(|err| TgTrunkError::Filesystem(format!("commit task panicked: {err}")))
+    .and_then(|res| res);
+
+    // Always delete the staged copy even if commit_staged_file failed to prevent cache leaks.
+    let remove_res = transport.remove_staged_file(&staged_path).await;
+    if let Err(ref err) = remove_res {
+        tracing::warn!(
+            path = %staged_path.display(),
+            error = %err,
+            "failed to remove staged file"
+        );
+    }
+    commit_res?;
+    remove_res?;
+    file_size_and_mtime(&fs_adapter.absolute_path(&rel_path))
+}
+
+async fn recv_fs_event(
+    rx: &mut Option<tokio::sync::mpsc::Receiver<Vec<RelPath>>>,
+) -> Option<Vec<RelPath>> {
+    match rx {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn sleep_until_opt(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn is_delta_message(msg: &RemoteMessage) -> bool {
+    msg.file_name
+        .as_deref()
+        .is_some_and(|name| name.starts_with(DELTA_PREFIX) && name.ends_with(DELTA_SUFFIX))
+}
+
+fn empty_sha256() -> Result<Sha256Hex, TgTrunkError> {
+    Sha256Hex::parse(EMPTY_SHA256)
+}
+
+fn file_name_of(rel_path: &RelPath) -> String {
+    rel_path
+        .file_name()
+        .unwrap_or_else(|| rel_path.as_str())
+        .to_owned()
+}
+
+fn file_size_and_mtime(path: &Path) -> Result<(u64, i64), TgTrunkError> {
+    let meta = fs::metadata(path).map_err(|err| {
+        TgTrunkError::Filesystem(format!(
+            "failed to read metadata for '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|dur| i64::try_from(dur.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    Ok((meta.len(), mtime))
+}

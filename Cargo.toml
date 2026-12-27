@@ -8,6 +8,7 @@ members = [
   "crates/tgtrunk-secrets",
   "crates/tgtrunk-sync",
   "crates/tgtrunk-transport-tdlib",
+  "crates/tgtrunk-engine",
 ]
 
 [workspace.package]
@@ -48,6 +49,7 @@ tdlib-rs = { version = "1.4", features = ["download-tdlib"] }
 tempfile = "3.27"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["sync"] }
+tokio-util = { version = "0.7", default-features = false }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "3.1"

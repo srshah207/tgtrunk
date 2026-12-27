@@ -1,0 +1,756 @@
+//! End-to-end multi-device tests for `tgtrunk-engine` over offline `FakeTransport`.
+
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use support::{FakeClock, FakeTransport};
+use tempfile::TempDir;
+use tgtrunk_engine::{EngineConfig, TgTrunkEngine};
+use tgtrunk_fs::{EchoGuard, LocalFs};
+use tgtrunk_meta::LoroMetadataStore;
+use tgtrunk_model::{
+    AppState, ChannelId, DeletePolicy, DeviceId, FileSystem, LocalStore, MessageId, RelPath,
+    RemoteMessage, RemoteUpdate, ScanResult, Sha256Hex, SyncEvent, SyncMode, TgTrunkError,
+    Transport,
+};
+use tgtrunk_store::SqliteLocalStore;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+type TestEngine =
+    TgTrunkEngine<FakeTransport, LoroMetadataStore, SqliteLocalStore, LocalFs, FakeClock>;
+
+struct DeviceFixture {
+    dir: TempDir,
+    engine: TestEngine,
+    channel_id: ChannelId,
+}
+
+impl DeviceFixture {
+    fn new(
+        peer_id: u64,
+        transport: FakeTransport,
+        clock: FakeClock,
+        channel_id: ChannelId,
+        config: EngineConfig,
+    ) -> Self {
+        let dir = TempDir::new().expect("create device sync root");
+        let meta = LoroMetadataStore::new(peer_id).expect("create loro meta store");
+        let store = SqliteLocalStore::open_in_memory().expect("open in-memory local.db");
+        store
+            .save_app_state(&AppState {
+                device_id: DeviceId::new(),
+                channel_id: Some(channel_id),
+                sync_root: Some(dir.path().to_path_buf()),
+                checkpoint_msg_id: None,
+                last_loro_vv: None,
+                last_snapshot_edit_date: 0,
+                paused: false,
+            })
+            .expect("seed app_state");
+        let fs_adapter = LocalFs::new(dir.path().to_path_buf(), Arc::new(EchoGuard::new()));
+        let engine = TgTrunkEngine::new(transport, meta, store, fs_adapter, clock, config);
+        Self {
+            dir,
+            engine,
+            channel_id,
+        }
+    }
+
+    fn write_file(&self, rel: &str, bytes: &[u8]) {
+        let full = self.dir.path().join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent dir");
+        }
+        fs::write(full, bytes).expect("write test file");
+    }
+
+    fn read_file(&self, rel: &str) -> Vec<u8> {
+        fs::read(self.dir.path().join(rel)).expect("read test file")
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.dir.path().join(rel)
+    }
+}
+
+fn collect_events(rx: &mut tokio::sync::broadcast::Receiver<SyncEvent>) -> Vec<SyncEvent> {
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    events
+}
+
+#[derive(Clone)]
+struct VirtualSizeFs {
+    inner: LocalFs,
+    target_rel: RelPath,
+    virtual_size: u64,
+}
+
+impl FileSystem for VirtualSizeFs {
+    fn scan(&self) -> Result<ScanResult, TgTrunkError> {
+        let mut scan = self.inner.scan()?;
+        for entry in &mut scan.entries {
+            if entry.rel_path == self.target_rel {
+                entry.size = self.virtual_size;
+            }
+        }
+        Ok(scan)
+    }
+
+    fn sha256_file(&self, rel_path: &RelPath) -> Result<Sha256Hex, TgTrunkError> {
+        self.inner.sha256_file(rel_path)
+    }
+
+    fn commit_staged_file(
+        &self,
+        staged_path: &Path,
+        dest_rel: &RelPath,
+        expected_sha256: &Sha256Hex,
+    ) -> Result<(), TgTrunkError> {
+        self.inner
+            .commit_staged_file(staged_path, dest_rel, expected_sha256)
+    }
+
+    fn watch(&self, debounce: Duration) -> Result<mpsc::Receiver<Vec<RelPath>>, TgTrunkError> {
+        self.inner.watch(debounce)
+    }
+
+    fn create_dir_all(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        self.inner.create_dir_all(rel_path)
+    }
+
+    fn write_empty_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        self.inner.write_empty_file(rel_path)
+    }
+
+    fn rename_file(&self, from: &RelPath, to: &RelPath) -> Result<(), TgTrunkError> {
+        self.inner.rename_file(from, to)
+    }
+
+    fn remove_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        self.inner.remove_file(rel_path)
+    }
+
+    fn absolute_path(&self, rel_path: &RelPath) -> PathBuf {
+        self.inner.absolute_path(rel_path)
+    }
+}
+
+#[tokio::test]
+async fn uploads_raw_file_and_downloads_byte_for_byte_on_second_engine() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-test")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+    let dev_b = DeviceFixture::new(2, transport, clock, channel.id, EngineConfig::default());
+
+    let raw_bytes: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+    dev_a.write_file("sub/photo.bin", &raw_bytes);
+
+    let summary_a = dev_a.engine.sync_once().await.expect("device A sync");
+    assert_eq!(summary_a.uploaded, 1);
+    assert!(
+        dev_a
+            .engine
+            .status()
+            .expect("status A")
+            .checkpoint_msg_id
+            .is_some()
+    );
+
+    let summary_b = dev_b.engine.sync_once().await.expect("device B sync");
+    assert_eq!(summary_b.downloaded, 1);
+    assert_eq!(dev_b.read_file("sub/photo.bin"), raw_bytes);
+}
+
+#[tokio::test]
+async fn content_edit_uploads_new_msg_then_deletes_old() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-edit")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+    let dev_b = DeviceFixture::new(
+        2,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+
+    dev_a.write_file("notes.txt", b"version one");
+    dev_a.engine.sync_once().await.expect("initial upload");
+    let first_msg_id = transport
+        .messages_in_channel(channel.id)
+        .into_iter()
+        .find(|m| m.file_name.as_deref() == Some("notes.txt"))
+        .expect("first uploaded notes.txt")
+        .msg_id;
+
+    clock.advance(5);
+    dev_a.write_file("notes.txt", b"version two with more bytes");
+    dev_a.engine.sync_once().await.expect("edit upload");
+
+    let deleted = transport.deleted_msg_ids();
+    assert!(
+        deleted.contains(&(channel.id, first_msg_id)),
+        "old msg_id must be deleted after new metadata commits"
+    );
+    let remaining_notes: Vec<_> = transport
+        .messages_in_channel(channel.id)
+        .into_iter()
+        .filter(|m| m.file_name.as_deref() == Some("notes.txt"))
+        .collect();
+    assert_eq!(remaining_notes.len(), 1);
+    assert_ne!(remaining_notes[0].msg_id, first_msg_id);
+
+    dev_b.engine.sync_once().await.expect("device B sync");
+    assert_eq!(dev_b.read_file("notes.txt"), b"version two with more bytes");
+}
+
+#[tokio::test]
+async fn zero_byte_file_syncs_without_calling_upload_document() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-zero")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+    let dev_b = DeviceFixture::new(
+        2,
+        transport.clone(),
+        clock,
+        channel.id,
+        EngineConfig::default(),
+    );
+
+    dev_a.write_file(".gitkeep", b"");
+    dev_a.engine.sync_once().await.expect("device A sync");
+
+    assert!(
+        !transport
+            .upload_document_calls()
+            .iter()
+            .any(|(_, name)| name == ".gitkeep"),
+        "0-byte file must never call upload_document"
+    );
+
+    dev_b.engine.sync_once().await.expect("device B sync");
+    assert!(dev_b.path(".gitkeep").exists());
+    assert_eq!(fs::metadata(dev_b.path(".gitkeep")).expect("meta").len(), 0);
+}
+
+#[tokio::test]
+async fn missing_pinned_snapshot_pauses_deletes_and_emits_event() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-missing-snap")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock,
+        channel.id,
+        EngineConfig::default(),
+    );
+    dev_a.write_file("important.txt", b"do not lose me");
+    dev_a.engine.sync_once().await.expect("initial sync");
+
+    transport.delete_pinned_message(dev_a.channel_id);
+
+    let mut events_rx = dev_a.engine.subscribe();
+    let summary = dev_a
+        .engine
+        .sync_once()
+        .await
+        .expect("sync with missing snap");
+    let events = collect_events(&mut events_rx);
+
+    assert_eq!(summary.deleted_local, 0);
+    assert_eq!(summary.deleted_remote, 0);
+    assert!(dev_a.path("important.txt").exists());
+    assert!(dev_a.engine.status().expect("status").index_unavailable);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, SyncEvent::IndexUnavailable { .. })),
+        "expected IndexUnavailable event, got {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn corrupt_pinned_snapshot_pauses_deletes_and_emits_event() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-corrupt-snap")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock,
+        channel.id,
+        EngineConfig::default(),
+    );
+    dev_a.write_file("keep.txt", b"safe bytes");
+    dev_a.engine.sync_once().await.expect("initial sync");
+
+    transport.corrupt_pinned_snapshot(dev_a.channel_id);
+
+    let mut events_rx = dev_a.engine.subscribe();
+    let summary = dev_a
+        .engine
+        .sync_once()
+        .await
+        .expect("sync with corrupt snap");
+    let events = collect_events(&mut events_rx);
+
+    assert_eq!(summary.deleted_local, 0);
+    assert!(dev_a.path("keep.txt").exists());
+    assert!(dev_a.engine.status().expect("status").index_unavailable);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, SyncEvent::IndexUnavailable { .. })),
+        "expected IndexUnavailable event, got {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn download_removes_staged_file_and_suppresses_echo_upload() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-echo")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+    let dev_b = DeviceFixture::new(
+        2,
+        transport.clone(),
+        clock,
+        channel.id,
+        EngineConfig::default(),
+    );
+
+    dev_a.write_file("archive.bin", b"binary payload");
+    dev_a.engine.sync_once().await.expect("device A sync");
+
+    let uploads_before = transport.upload_document_calls().len();
+    let first_b = dev_b.engine.sync_once().await.expect("device B download");
+    assert_eq!(first_b.downloaded, 1);
+    assert!(
+        transport.staging_is_empty(),
+        "staging dir must be empty after download completes"
+    );
+
+    let second_b = dev_b
+        .engine
+        .sync_once()
+        .await
+        .expect("device B second sync");
+    assert_eq!(second_b.uploaded, 0);
+    assert_eq!(transport.upload_document_calls().len(), uploads_before);
+}
+
+#[tokio::test]
+async fn mass_delete_guard_never_deletes_without_confirm() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-guard")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock,
+        channel.id,
+        EngineConfig::default(),
+    );
+    for i in 1..=5 {
+        dev_a.write_file(&format!("file-{i}.txt"), format!("content-{i}").as_bytes());
+    }
+    let initial = dev_a.engine.sync_once().await.expect("initial upload");
+    assert_eq!(initial.uploaded, 5);
+
+    for i in 1..=3 {
+        fs::remove_file(dev_a.path(&format!("file-{i}.txt"))).expect("delete local file");
+    }
+
+    let mut events_rx = dev_a.engine.subscribe();
+    let guarded = dev_a.engine.sync_once().await.expect("guarded sync");
+    let events = collect_events(&mut events_rx);
+
+    assert_eq!(guarded.deleted_remote, 0);
+    assert_eq!(guarded.blocked_deletes, 3);
+    assert_eq!(dev_a.engine.status().expect("status").blocked_deletes, 3);
+    assert!(transport.deleted_msg_ids().is_empty());
+    assert!(events.iter().any(|e| matches!(
+        e,
+        SyncEvent::DeleteGuardPaused {
+            count: 3,
+            total_synced: 5
+        }
+    )));
+
+    let confirmed = dev_a
+        .engine
+        .confirm_blocked_deletes()
+        .await
+        .expect("confirm deletes");
+    assert_eq!(confirmed.deleted_remote, 3);
+    assert_eq!(dev_a.engine.status().expect("status").blocked_deletes, 0);
+    assert_eq!(transport.deleted_msg_ids().len(), 3);
+}
+
+#[tokio::test]
+async fn skips_file_over_2gb_limit_without_uploading() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-2gb")
+        .await
+        .expect("create channel");
+
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(dir.path().join("huge.iso"), b"stub").expect("write stub");
+
+    let meta = LoroMetadataStore::new(1).expect("meta");
+    let store = SqliteLocalStore::open_in_memory().expect("store");
+    store
+        .save_app_state(&AppState {
+            device_id: DeviceId::new(),
+            channel_id: Some(channel.id),
+            sync_root: Some(dir.path().to_path_buf()),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            paused: false,
+        })
+        .expect("app_state");
+    let virtual_fs = VirtualSizeFs {
+        inner: LocalFs::new(dir.path().to_path_buf(), Arc::new(EchoGuard::new())),
+        target_rel: RelPath::parse("huge.iso").expect("rel path"),
+        virtual_size: 2_000_000_001,
+    };
+
+    let engine = TgTrunkEngine::new(
+        transport.clone(),
+        meta,
+        store,
+        virtual_fs,
+        clock,
+        EngineConfig::default(),
+    );
+    let mut events_rx = engine.subscribe();
+    let summary = engine.sync_once().await.expect("sync");
+    let events = collect_events(&mut events_rx);
+
+    assert_eq!(summary.uploaded, 0);
+    assert_eq!(summary.skipped, 1);
+    assert!(transport.upload_document_calls().is_empty());
+    assert!(
+        events.iter().any(
+            |e| matches!(e, SyncEvent::Skipped { rel_path, .. } if rel_path.as_str() == "huge.iso")
+        ),
+        "expected Skipped event for huge.iso, got {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn keep_remote_marks_dismissed_and_never_re_downloads_or_deletes_remote() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-keep-remote")
+        .await
+        .expect("create channel");
+
+    let keep_remote_cfg = EngineConfig {
+        sync_mode: SyncMode::Mirror,
+        delete_policy: DeletePolicy::KeepRemote,
+        ..EngineConfig::default()
+    };
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        keep_remote_cfg,
+    );
+    let dev_b = DeviceFixture::new(
+        2,
+        transport.clone(),
+        clock,
+        channel.id,
+        EngineConfig::default(),
+    );
+
+    dev_a.write_file("photo.jpg", b"original photo");
+    dev_a.engine.sync_once().await.expect("upload photo");
+
+    fs::remove_file(dev_a.path("photo.jpg")).expect("delete local copy on A");
+    let after_delete = dev_a.engine.sync_once().await.expect("sync after delete");
+    assert_eq!(after_delete.deleted_remote, 0);
+    assert_eq!(after_delete.downloaded, 0);
+    assert!(!dev_a.path("photo.jpg").exists());
+    assert!(transport.deleted_msg_ids().is_empty());
+
+    // Subsequent syncs still keep the dismissed node absent locally and alive remotely.
+    let second_sync = dev_a.engine.sync_once().await.expect("second sync on A");
+    assert_eq!(second_sync.downloaded, 0);
+    assert!(!dev_a.path("photo.jpg").exists());
+
+    dev_b.engine.sync_once().await.expect("device B sync");
+    assert_eq!(dev_b.read_file("photo.jpg"), b"original photo");
+}
+
+#[tokio::test]
+async fn truncate_to_zero_deletes_superseded_msg_id() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-truncate")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+    let dev_b = DeviceFixture::new(
+        2,
+        transport.clone(),
+        clock,
+        channel.id,
+        EngineConfig::default(),
+    );
+
+    dev_a.write_file("log.txt", b"non-empty content");
+    dev_a.engine.sync_once().await.expect("initial sync");
+    let old_msg_id = transport
+        .messages_in_channel(channel.id)
+        .into_iter()
+        .find(|m| m.file_name.as_deref() == Some("log.txt"))
+        .expect("uploaded log.txt")
+        .msg_id;
+    let uploads_before = transport.upload_document_calls().len();
+
+    dev_a.write_file("log.txt", b"");
+    dev_a.engine.sync_once().await.expect("truncate sync");
+
+    assert_eq!(
+        transport.upload_document_calls().len(),
+        uploads_before,
+        "truncating to 0 bytes must not call upload_document"
+    );
+    assert!(
+        transport
+            .deleted_msg_ids()
+            .contains(&(channel.id, old_msg_id)),
+        "superseded msg_id must be deleted after 0-byte metadata commits"
+    );
+
+    dev_b.engine.sync_once().await.expect("device B sync");
+    assert_eq!(fs::metadata(dev_b.path("log.txt")).expect("meta").len(), 0);
+}
+
+#[tokio::test]
+async fn conflict_keep_both_renames_local_downloads_remote_and_uploads_conflict_copy() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-conflict")
+        .await
+        .expect("create channel");
+
+    let dev_a = DeviceFixture::new(
+        1,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+    let dev_b = DeviceFixture::new(
+        2,
+        transport.clone(),
+        clock.clone(),
+        channel.id,
+        EngineConfig::default(),
+    );
+
+    dev_a.write_file("report.txt", b"remote winner");
+    dev_a.engine.sync_once().await.expect("A initial upload");
+
+    // Device B independently creates different bytes at the same path before syncing.
+    dev_b.write_file("report.txt", b"local conflict copy");
+    let mut events_rx = dev_b.engine.subscribe();
+    let summary = dev_b.engine.sync_once().await.expect("B conflict sync");
+    let events = collect_events(&mut events_rx);
+
+    assert_eq!(summary.conflicts, 1);
+    assert!(transport.staging_is_empty());
+    assert_eq!(dev_b.read_file("report.txt"), b"remote winner");
+
+    let conflict_rel = events
+        .into_iter()
+        .find_map(|event| match event {
+            SyncEvent::Conflict {
+                rel_path,
+                conflict_path,
+            } if rel_path.as_str() == "report.txt" => Some(conflict_path),
+            _ => None,
+        })
+        .expect("expected Conflict event");
+    assert_eq!(
+        dev_b.read_file(conflict_rel.as_str()),
+        b"local conflict copy"
+    );
+
+    dev_a
+        .engine
+        .sync_once()
+        .await
+        .expect("A pulls conflict copy");
+    assert_eq!(
+        dev_a.read_file(conflict_rel.as_str()),
+        b"local conflict copy"
+    );
+}
+
+#[tokio::test]
+async fn watch_filters_unrelated_channel_updates_and_shuts_down_on_cancel() {
+    let clock = FakeClock::new(1_766_780_000);
+    let transport = FakeTransport::new(clock.clone());
+    let channel = transport
+        .create_private_channel("tgtrunk-watch")
+        .await
+        .expect("create channel");
+    let unrelated = transport
+        .create_private_channel("unrelated-chat")
+        .await
+        .expect("create unrelated channel");
+
+    let cfg = EngineConfig {
+        upload_debounce: Duration::from_millis(50),
+        checkpoint_debounce: Duration::from_millis(50),
+        bulk_flush_interval: Duration::from_secs(60),
+        remote_poll_interval: Duration::from_secs(60),
+        ..EngineConfig::default()
+    };
+    let dev = DeviceFixture::new(1, transport.clone(), clock, channel.id, cfg);
+
+    let cancel = CancellationToken::new();
+    let watch_cancel = cancel.clone();
+    let engine = dev.engine.clone();
+    let handle = tokio::spawn(async move { engine.watch(watch_cancel).await });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let pinned_before = transport.get_pinned_calls();
+    let list_before = transport.list_messages_calls();
+
+    transport.inject_remote_update(RemoteUpdate::NewMessage {
+        channel_id: unrelated.id,
+        message: RemoteMessage {
+            msg_id: MessageId::new(999),
+            caption: Some("chat noise".to_owned()),
+            file_name: None,
+            file_size: 0,
+            remote_file_id: None,
+            edit_date: 0,
+            is_pinned: false,
+        },
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    assert_eq!(
+        transport.get_pinned_calls(),
+        pinned_before,
+        "unrelated channel update must not trigger sync"
+    );
+    assert_eq!(
+        transport.list_messages_calls(),
+        list_before,
+        "unrelated channel update must not poll messages"
+    );
+
+    // Matching channel updates still wake watch() and trigger a sync pass.
+    transport.inject_remote_update(RemoteUpdate::NewMessage {
+        channel_id: channel.id,
+        message: RemoteMessage {
+            msg_id: MessageId::new(1000),
+            caption: None,
+            file_name: None,
+            file_size: 0,
+            remote_file_id: None,
+            edit_date: 0,
+            is_pinned: false,
+        },
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while transport.get_pinned_calls() == pinned_before && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        transport.get_pinned_calls() > pinned_before,
+        "matching channel update must trigger sync"
+    );
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("watch must shut down promptly on cancel")
+        .expect("watch task join")
+        .expect("watch returns Ok(())");
+}
