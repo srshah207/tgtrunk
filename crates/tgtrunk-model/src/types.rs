@@ -434,9 +434,28 @@ pub struct RemoteMessage {
 /// Live channel mutation emitted by `Transport::subscribe_updates`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemoteUpdate {
-    NewMessage(RemoteMessage),
-    MessageEdited(RemoteMessage),
-    MessagesDeleted { msg_ids: Vec<MessageId> },
+    NewMessage {
+        channel_id: ChannelId,
+        message: RemoteMessage,
+    },
+    MessageEdited {
+        channel_id: ChannelId,
+        message: RemoteMessage,
+    },
+    MessagesDeleted {
+        channel_id: ChannelId,
+        msg_ids: Vec<MessageId>,
+    },
+}
+
+impl RemoteUpdate {
+    pub fn channel_id(&self) -> ChannelId {
+        match self {
+            Self::NewMessage { channel_id, .. }
+            | Self::MessageEdited { channel_id, .. }
+            | Self::MessagesDeleted { channel_id, .. } => *channel_id,
+        }
+    }
 }
 
 /// Kind of durable operation tracked in `local.db`'s `transfer_queue`.
@@ -604,5 +623,43 @@ mod tests {
         );
         assert!(Sha256Hex::parse("abcd").is_err());
         assert!(Sha256Hex::parse(&"z".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn remote_update_exposes_channel_id_for_all_variants() {
+        let channel_id = ChannelId::new(-100_123_456);
+        let msg = RemoteMessage {
+            msg_id: MessageId::new(1),
+            caption: None,
+            file_name: None,
+            file_size: 0,
+            remote_file_id: None,
+            edit_date: 0,
+            is_pinned: false,
+        };
+        assert_eq!(
+            RemoteUpdate::NewMessage {
+                channel_id,
+                message: msg.clone(),
+            }
+            .channel_id(),
+            channel_id
+        );
+        assert_eq!(
+            RemoteUpdate::MessageEdited {
+                channel_id,
+                message: msg,
+            }
+            .channel_id(),
+            channel_id
+        );
+        assert_eq!(
+            RemoteUpdate::MessagesDeleted {
+                channel_id,
+                msg_ids: vec![MessageId::new(2)],
+            }
+            .channel_id(),
+            channel_id
+        );
     }
 }

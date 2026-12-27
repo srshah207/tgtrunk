@@ -245,6 +245,61 @@ fn deleted_send_error(key: SendKey) -> TgTrunkError {
     ))
 }
 
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseAction {
+    StillInUse,
+    Remove { file_id: Option<i32> },
+}
+
+/// Refcounts concurrent staging handles per canonical path so one release never unlinks another.
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[derive(Default)]
+struct StagedFileRegistry {
+    entries: Mutex<HashMap<PathBuf, (i32, usize)>>,
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+impl StagedFileRegistry {
+    fn register(&self, path: PathBuf, file_id: i32) {
+        let Ok(mut guard) = self.entries.lock() else {
+            tracing::warn!("TDLib staged file registry lock poisoned");
+            return;
+        };
+        guard
+            .entry(path)
+            .and_modify(|(id, count)| {
+                *id = file_id;
+                *count += 1;
+            })
+            .or_insert((file_id, 1));
+    }
+
+    fn release(&self, path: &Path) -> ReleaseAction {
+        let Ok(mut guard) = self.entries.lock() else {
+            tracing::warn!("TDLib staged file registry lock poisoned");
+            return ReleaseAction::Remove { file_id: None };
+        };
+        match guard.get_mut(path) {
+            Some((_, count)) if *count > 1 => {
+                *count -= 1;
+                ReleaseAction::StillInUse
+            }
+            Some(_) => {
+                let file_id = guard.remove(path).map(|(id, _)| id);
+                ReleaseAction::Remove { file_id }
+            }
+            None => ReleaseAction::Remove { file_id: None },
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+type ActiveRecvThread = (Arc<AtomicBool>, thread::JoinHandle<()>);
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+static ACTIVE_RECV_THREAD: Mutex<Option<ActiveRecvThread>> = Mutex::new(None);
+
 /// TDLib-backed [`Transport`] adapter; run at most one instance per process because `tdlib_rs::receive` is global.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub struct TdlibTransport {
@@ -255,7 +310,7 @@ pub struct TdlibTransport {
     auth_tx: broadcast::Sender<AuthorizationState>,
     pending_sends: Arc<PendingSends>,
     current_auth: Arc<Mutex<Option<AuthorizationState>>>,
-    staged_file_ids: Mutex<HashMap<PathBuf, i32>>,
+    staged_files: StagedFileRegistry,
 }
 
 /// Unsupported-OS placeholder for targets without a prebuilt `libtdjson` yet.
@@ -320,6 +375,9 @@ impl TdlibTransport {
             ))
         })?;
 
+        // Stop and join any prior receive thread so two threads never race on global `tdlib_rs::receive()`.
+        stop_active_recv_thread();
+
         let client_id = tdlib_rs::create_client();
         let run_flag = Arc::new(AtomicBool::new(true));
         let (updates_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
@@ -327,14 +385,22 @@ impl TdlibTransport {
         let pending_sends = Arc::new(PendingSends::default());
         let current_auth = Arc::new(Mutex::new(None));
 
-        spawn_receive_thread(
+        let recv_handle = match spawn_receive_thread(
             client_id,
             Arc::clone(&run_flag),
             updates_tx.clone(),
             auth_tx.clone(),
             Arc::clone(&pending_sends),
             Arc::clone(&current_auth),
-        )?;
+        ) {
+            Ok(handle) => handle,
+            Err(err) => {
+                // Do not call `functions::close(...).await`: without a receive thread it cannot complete.
+                tracing::warn!(client_id, error = %err, "TDLib receive thread spawn failed; skipping close await");
+                return Err(err);
+            }
+        };
+        store_active_recv_thread(Arc::clone(&run_flag), recv_handle);
 
         let transport = Self {
             client_id,
@@ -344,39 +410,22 @@ impl TdlibTransport {
             auth_tx,
             pending_sends,
             current_auth,
-            staged_file_ids: Mutex::new(HashMap::new()),
+            staged_files: StagedFileRegistry::default(),
         };
 
-        // TDLib requires at least one request before emitting updates for a new client.
-        functions::set_log_verbosity_level(1, client_id)
-            .await
-            .map_err(|err| map_tdlib_error("set_log_verbosity_level", err))?;
-
-        let state = functions::get_authorization_state(client_id)
-            .await
-            .map_err(|err| map_tdlib_error("get_authorization_state", err))?;
-        update_cached_auth(&transport.current_auth, state.clone());
-
-        if matches!(state, AuthorizationState::WaitTdlibParameters) {
-            functions::set_tdlib_parameters(
-                false,
-                cfg.db_dir.to_string_lossy().into_owned(),
-                cfg.files_dir.to_string_lossy().into_owned(),
-                db_encryption_key_b64,
-                true,
-                true,
-                true,
-                false,
-                cfg.api_id,
-                cfg.api_hash,
-                "en".to_owned(),
-                device_model.to_owned(),
-                String::new(),
-                env!("CARGO_PKG_VERSION").to_owned(),
-                client_id,
-            )
-            .await
-            .map_err(|err| map_tdlib_error("set_tdlib_parameters", err))?;
+        let init_res = initialize_client(
+            client_id,
+            &transport.current_auth,
+            cfg,
+            db_encryption_key_b64,
+            device_model,
+        )
+        .await;
+        if let Err(err) = init_res {
+            if transport.run_flag.load(Ordering::Acquire) {
+                let _ = functions::close(client_id).await;
+            }
+            return Err(err);
         }
 
         Ok(transport)
@@ -460,6 +509,74 @@ impl Drop for ClosePendingOnExit {
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn initialize_client(
+    client_id: i32,
+    current_auth: &Arc<Mutex<Option<AuthorizationState>>>,
+    cfg: TdlibConfig,
+    db_encryption_key_b64: String,
+    device_model: &str,
+) -> Result<(), TgTrunkError> {
+    // TDLib requires at least one request before emitting updates for a new client.
+    functions::set_log_verbosity_level(1, client_id)
+        .await
+        .map_err(|err| map_tdlib_error("set_log_verbosity_level", err))?;
+
+    let state = functions::get_authorization_state(client_id)
+        .await
+        .map_err(|err| map_tdlib_error("get_authorization_state", err))?;
+    update_cached_auth(current_auth, state.clone());
+
+    if matches!(state, AuthorizationState::WaitTdlibParameters) {
+        functions::set_tdlib_parameters(
+            false,
+            cfg.db_dir.to_string_lossy().into_owned(),
+            cfg.files_dir.to_string_lossy().into_owned(),
+            db_encryption_key_b64,
+            true,
+            true,
+            true,
+            false,
+            cfg.api_id,
+            cfg.api_hash,
+            "en".to_owned(),
+            device_model.to_owned(),
+            String::new(),
+            env!("CARGO_PKG_VERSION").to_owned(),
+            client_id,
+        )
+        .await
+        .map_err(|err| map_tdlib_error("set_tdlib_parameters", err))?;
+    }
+
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn stop_active_recv_thread() {
+    let previous = match ACTIVE_RECV_THREAD.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(_) => {
+            tracing::warn!("TDLib active receive thread lock poisoned");
+            None
+        }
+    };
+    if let Some((prev_flag, prev_handle)) = previous {
+        prev_flag.store(false, Ordering::Release);
+        if prev_handle.join().is_err() {
+            tracing::warn!("previous TDLib receive thread panicked");
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn store_active_recv_thread(run_flag: Arc<AtomicBool>, handle: thread::JoinHandle<()>) {
+    match ACTIVE_RECV_THREAD.lock() {
+        Ok(mut guard) => *guard = Some((run_flag, handle)),
+        Err(_) => tracing::warn!("TDLib active receive thread lock poisoned"),
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn spawn_receive_thread(
     client_id: i32,
     run_flag: Arc<AtomicBool>,
@@ -467,7 +584,7 @@ fn spawn_receive_thread(
     auth_tx: broadcast::Sender<AuthorizationState>,
     pending_sends: Arc<PendingSends>,
     current_auth: Arc<Mutex<Option<AuthorizationState>>>,
-) -> Result<(), TgTrunkError> {
+) -> Result<thread::JoinHandle<()>, TgTrunkError> {
     thread::Builder::new()
         .name("tgtrunk-tdlib-recv".to_owned())
         .spawn(move || {
@@ -521,7 +638,6 @@ fn spawn_receive_thread(
             }
             tracing::debug!(client_id, "TDLib receive thread exited");
         })
-        .map(|_| ())
         .map_err(|err| {
             TgTrunkError::Transport(format!("failed to spawn TDLib receive thread: {err}"))
         })
@@ -644,24 +760,11 @@ impl Transport for TdlibTransport {
             .await
             .map_err(|err| map_tdlib_error("get_chat_history", err))?;
 
-            let mut oldest_id: Option<i64> = None;
-            let mut reached_anchor = false;
-            for msg in page.messages.into_iter().flatten() {
-                oldest_id = Some(oldest_id.map_or(msg.id, |prev| prev.min(msg.id)));
-                if msg.id <= after_msg_id.get() {
-                    reached_anchor = true;
-                    continue;
-                }
-                let mapped = map_message(&msg);
-                collected.insert(mapped.msg_id, mapped);
-            }
-
-            let Some(next_from_id) = oldest_id else {
+            let Some(next_from_id) =
+                process_history_page(page.messages, after_msg_id, from_message_id, &mut collected)
+            else {
                 break;
             };
-            if reached_anchor || (from_message_id != 0 && next_from_id >= from_message_id) {
-                break;
-            }
             from_message_id = next_from_id;
         }
 
@@ -672,6 +775,7 @@ impl Transport for TdlibTransport {
         &self,
         channel_id: ChannelId,
         path: &Path,
+        // Ignored intentionally: TDLib preserves `path`'s basename for raw uploaded filenames.
         _file_name: &str,
         caption: &str,
     ) -> Result<RemoteMessage, TgTrunkError> {
@@ -745,12 +849,7 @@ impl Transport for TdlibTransport {
         let staged_path = PathBuf::from(&file.local.path);
         match validate_staging_path(&staged_path, &self.files_dir) {
             Ok(canon_path) => {
-                match self.staged_file_ids.lock() {
-                    Ok(mut guard) => {
-                        guard.insert(canon_path, file.id);
-                    }
-                    Err(_) => tracing::warn!("TDLib staged file id map lock poisoned"),
-                }
+                self.staged_files.register(canon_path, file.id);
                 Ok(staged_path)
             }
             Err(err) => {
@@ -774,11 +873,9 @@ impl Transport for TdlibTransport {
 
     async fn remove_staged_file(&self, staged_path: &Path) -> Result<(), TgTrunkError> {
         let canon_staged = validate_staging_path(staged_path, &self.files_dir)?;
-        let file_id = self
-            .staged_file_ids
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.remove(&canon_staged));
+        let ReleaseAction::Remove { file_id } = self.staged_files.release(&canon_staged) else {
+            return Ok(());
+        };
 
         let tdlib_res = if let Some(id) = file_id {
             functions::delete_file(id, self.client_id)
@@ -904,25 +1001,30 @@ pub(crate) fn map_message(msg: &Message) -> RemoteMessage {
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub(crate) fn map_update(update: &Update) -> Option<RemoteUpdate> {
     match update {
-        Update::NewMessage(new_msg) => {
-            Some(RemoteUpdate::NewMessage(map_message(&new_msg.message)))
-        }
+        Update::NewMessage(new_msg) => Some(RemoteUpdate::NewMessage {
+            channel_id: ChannelId::new(new_msg.message.chat_id),
+            message: map_message(&new_msg.message),
+        }),
         // TDLib emits `updateMessageContent` for edited payloads; `updateMessageEdited` has no content.
         Update::MessageContent(edited) => {
             let (caption, file_name, file_size, remote_file_id) =
                 map_document_fields(&edited.new_content);
-            Some(RemoteUpdate::MessageEdited(RemoteMessage {
-                msg_id: MessageId::new(edited.message_id),
-                caption,
-                file_name,
-                file_size,
-                remote_file_id,
-                edit_date: 0,
-                is_pinned: false,
-            }))
+            Some(RemoteUpdate::MessageEdited {
+                channel_id: ChannelId::new(edited.chat_id),
+                message: RemoteMessage {
+                    msg_id: MessageId::new(edited.message_id),
+                    caption,
+                    file_name,
+                    file_size,
+                    remote_file_id,
+                    edit_date: 0,
+                    is_pinned: false,
+                },
+            })
         }
         Update::DeleteMessages(deleted) if !deleted.from_cache => {
             Some(RemoteUpdate::MessagesDeleted {
+                channel_id: ChannelId::new(deleted.chat_id),
                 msg_ids: deleted
                     .message_ids
                     .iter()
@@ -933,6 +1035,37 @@ pub(crate) fn map_update(update: &Update) -> Option<RemoteUpdate> {
         }
         _ => None,
     }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn process_history_page(
+    page_messages: Vec<Option<Message>>,
+    after_msg_id: MessageId,
+    from_message_id: i64,
+    collected: &mut BTreeMap<MessageId, RemoteMessage>,
+) -> Option<i64> {
+    let mut oldest_id: Option<i64> = None;
+    let mut reached_anchor = false;
+    for msg in page_messages.into_iter().flatten() {
+        oldest_id = Some(oldest_id.map_or(msg.id, |prev| prev.min(msg.id)));
+        if msg.id <= after_msg_id.get() {
+            reached_anchor = true;
+            continue;
+        }
+        // Skip local pending uploads whose temporary IDs will be replaced once sent.
+        if msg.sending_state.is_some() {
+            continue;
+        }
+        let mapped = map_message(&msg);
+        collected.insert(mapped.msg_id, mapped);
+    }
+
+    let next_from_id = oldest_id?;
+    // TDLib `get_chat_history` with `offset = 0` excludes `from_message_id`; stop only on no progress.
+    if reached_anchor || (from_message_id != 0 && next_from_id >= from_message_id) {
+        return None;
+    }
+    Some(next_from_id)
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -1323,6 +1456,43 @@ mod tests {
             rx_a.try_recv().expect("chat A early outcome preserved"),
             Ok(early_msg_a)
         );
+
+        let early_del_a = send_key(TEST_CHAT_A, 88);
+        let early_del_b = send_key(TEST_CHAT_B, 88);
+        pending.resolve_deleted(TEST_CHAT_A, &[88]);
+        let mut del_rx_b = pending
+            .register(early_del_b)
+            .expect("register chat B waiter after chat A early delete");
+        assert!(
+            del_rx_b.try_recv().is_err(),
+            "chat A early delete must not resolve chat B waiter"
+        );
+        let mut del_rx_a = pending
+            .register(early_del_a)
+            .expect("register chat A waiter after chat A early delete");
+        assert!(matches!(
+            del_rx_a.try_recv().expect("chat A early delete preserved"),
+            Err(TgTrunkError::Transport(msg)) if msg.contains("88") && msg.contains("deleted")
+        ));
+    }
+
+    #[test]
+    fn staged_file_registry_refcounts_concurrent_holders() {
+        let registry = StagedFileRegistry::default();
+        let path = PathBuf::from("/tmp/files/documents/shared.bin");
+
+        registry.register(path.clone(), 10);
+        registry.register(path.clone(), 11);
+
+        assert_eq!(registry.release(&path), ReleaseAction::StillInUse);
+        assert_eq!(
+            registry.release(&path),
+            ReleaseAction::Remove { file_id: Some(11) }
+        );
+        assert_eq!(
+            registry.release(&path),
+            ReleaseAction::Remove { file_id: None }
+        );
     }
 
     #[test]
@@ -1551,6 +1721,7 @@ mod tests {
 
         #[test]
         fn update_mapper_handles_new_content_and_non_cache_deletes() {
+            let expected_channel = ChannelId::new(-100123456);
             let new_msg = Update::NewMessage(UpdateNewMessage {
                 message: sample_message(
                     100,
@@ -1559,9 +1730,14 @@ mod tests {
                     sample_document_content("a.txt", 12, "remote-a", "cap"),
                 ),
             });
+            let mapped_new = map_update(&new_msg).expect("new message mapped");
+            assert_eq!(mapped_new.channel_id(), expected_channel);
             assert!(matches!(
-                map_update(&new_msg),
-                Some(RemoteUpdate::NewMessage(msg)) if msg.msg_id == MessageId::new(100) && msg.file_size == 12
+                mapped_new,
+                RemoteUpdate::NewMessage { channel_id, message }
+                    if channel_id == expected_channel
+                        && message.msg_id == MessageId::new(100)
+                        && message.file_size == 12
             ));
 
             let edited = Update::MessageContent(UpdateMessageContent {
@@ -1569,12 +1745,15 @@ mod tests {
                 message_id: 101,
                 new_content: sample_document_content("b.txt", 34, "remote-b", "cap-b"),
             });
+            let mapped_edit = map_update(&edited).expect("edited message mapped");
+            assert_eq!(mapped_edit.channel_id(), expected_channel);
             assert!(matches!(
-                map_update(&edited),
-                Some(RemoteUpdate::MessageEdited(msg))
-                    if msg.msg_id == MessageId::new(101)
-                        && msg.file_name.as_deref() == Some("b.txt")
-                        && msg.remote_file_id.as_deref() == Some("remote-b")
+                mapped_edit,
+                RemoteUpdate::MessageEdited { channel_id, message }
+                    if channel_id == expected_channel
+                        && message.msg_id == MessageId::new(101)
+                        && message.file_name.as_deref() == Some("b.txt")
+                        && message.remote_file_id.as_deref() == Some("remote-b")
             ));
 
             let cache_evict = Update::DeleteMessages(UpdateDeleteMessages {
@@ -1594,8 +1773,104 @@ mod tests {
             assert_eq!(
                 map_update(&remote_delete),
                 Some(RemoteUpdate::MessagesDeleted {
+                    channel_id: expected_channel,
                     msg_ids: vec![MessageId::new(3), MessageId::new(4)],
                 })
+            );
+        }
+
+        #[test]
+        fn history_page_skips_pending_uploads_and_stops_at_anchor_or_boundary() {
+            let mut pending_msg = sample_message(
+                200,
+                0,
+                false,
+                sample_document_content("pending.bin", 1, "r-p", "cap"),
+            );
+            pending_msg.sending_state = Some(tdlib_rs::enums::MessageSendingState::Pending(
+                tdlib_rs::types::MessageSendingStatePending { sending_id: 1 },
+            ));
+            let sent_180 = sample_message(
+                180,
+                0,
+                false,
+                sample_document_content("180.bin", 2, "r-180", "cap"),
+            );
+            let sent_150 = sample_message(
+                150,
+                0,
+                false,
+                sample_document_content("150.bin", 3, "r-150", "cap"),
+            );
+            let mut collected = BTreeMap::new();
+
+            let next = process_history_page(
+                vec![Some(pending_msg), Some(sent_180), None, Some(sent_150)],
+                MessageId::new(100),
+                0,
+                &mut collected,
+            );
+            assert_eq!(next, Some(150));
+            assert_eq!(
+                collected.keys().copied().collect::<Vec<_>>(),
+                vec![MessageId::new(150), MessageId::new(180)]
+            );
+
+            let sent_120 = sample_message(
+                120,
+                0,
+                false,
+                sample_document_content("120.bin", 4, "r-120", "cap"),
+            );
+            let anchor_100 = sample_message(
+                100,
+                0,
+                false,
+                sample_document_content("100.bin", 5, "r-100", "cap"),
+            );
+            let older_90 = sample_message(
+                90,
+                0,
+                false,
+                sample_document_content("90.bin", 6, "r-90", "cap"),
+            );
+            assert_eq!(
+                process_history_page(
+                    vec![Some(sent_120), Some(anchor_100), Some(older_90)],
+                    MessageId::new(100),
+                    150,
+                    &mut collected,
+                ),
+                None
+            );
+            assert_eq!(
+                collected.keys().copied().collect::<Vec<_>>(),
+                vec![
+                    MessageId::new(120),
+                    MessageId::new(150),
+                    MessageId::new(180)
+                ]
+            );
+
+            assert_eq!(
+                process_history_page(Vec::new(), MessageId::new(100), 150, &mut collected),
+                None
+            );
+
+            let boundary_150 = sample_message(
+                150,
+                0,
+                false,
+                sample_document_content("150.bin", 3, "r-150", "cap"),
+            );
+            assert_eq!(
+                process_history_page(
+                    vec![Some(boundary_150)],
+                    MessageId::new(100),
+                    150,
+                    &mut collected
+                ),
+                None
             );
         }
 
