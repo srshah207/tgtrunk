@@ -1,0 +1,871 @@
+//! End-to-end tests for `MultiBindingCoordinator`, `ChannelSession`, and `SubtreeFilter`.
+
+#[allow(dead_code)]
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use support::{FakeClock, FakeTransport};
+use tempfile::TempDir;
+use tgtrunk_engine::{EngineConfig, MultiBindingCoordinator};
+use tgtrunk_fs::{EchoGuard, LocalFs};
+use tgtrunk_meta::LoroMetadataStore;
+use tgtrunk_model::{
+    CaptionV1, DeletePolicy, FileSystem, MetadataStore, RelPath, RemoteUpdate, ScanResult,
+    Sha256Hex, SyncEvent, SyncMode, TgTrunkError, Transport, WorkspaceStore,
+};
+use tgtrunk_store::SqliteWorkspaceStore;
+use tgtrunk_sync::MAX_FILE_BYTES_FREE;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone)]
+struct PreviewOverrideFs {
+    inner: LocalFs,
+    virtual_size: Option<(RelPath, u64)>,
+    reject_path: Option<(RelPath, String)>,
+}
+
+impl FileSystem for PreviewOverrideFs {
+    fn scan(&self) -> Result<ScanResult, TgTrunkError> {
+        let mut scan = self.inner.scan()?;
+        if let Some((ref target, size)) = self.virtual_size {
+            for entry in &mut scan.entries {
+                if &entry.rel_path == target {
+                    entry.size = size;
+                }
+            }
+        }
+        Ok(scan)
+    }
+
+    fn sha256_file(&self, rel_path: &RelPath) -> Result<Sha256Hex, TgTrunkError> {
+        self.inner.sha256_file(rel_path)
+    }
+
+    fn commit_staged_file(
+        &self,
+        staged_path: &Path,
+        dest_rel: &RelPath,
+        expected_sha256: &Sha256Hex,
+    ) -> Result<(), TgTrunkError> {
+        self.inner
+            .commit_staged_file(staged_path, dest_rel, expected_sha256)
+    }
+
+    fn watch(&self, debounce: Duration) -> Result<mpsc::Receiver<Vec<RelPath>>, TgTrunkError> {
+        self.inner.watch(debounce)
+    }
+
+    fn create_dir_all(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        self.inner.create_dir_all(rel_path)
+    }
+
+    fn write_empty_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        self.inner.write_empty_file(rel_path)
+    }
+
+    fn rename_file(&self, from: &RelPath, to: &RelPath) -> Result<(), TgTrunkError> {
+        self.inner.rename_file(from, to)
+    }
+
+    fn remove_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        self.inner.remove_file(rel_path)
+    }
+
+    fn validate_rel_path(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        if let Some((ref bad, ref reason)) = self.reject_path
+            && rel_path == bad
+        {
+            return Err(TgTrunkError::InvalidPath {
+                path: rel_path.to_string(),
+                reason: reason.clone(),
+            });
+        }
+        self.inner.validate_rel_path(rel_path)
+    }
+
+    fn absolute_path(&self, rel_path: &RelPath) -> PathBuf {
+        self.inner.absolute_path(rel_path)
+    }
+}
+
+fn fast_config() -> EngineConfig {
+    EngineConfig {
+        upload_debounce: Duration::from_millis(20),
+        checkpoint_debounce: Duration::from_millis(50),
+        bulk_flush_interval: Duration::from_secs(60),
+        bulk_flush_count: 100,
+        remote_poll_interval: Duration::from_secs(60),
+        ..EngineConfig::default()
+    }
+}
+
+type TestFsFactory = fn(&Path) -> Arc<dyn FileSystem>;
+type TestMetaFactory =
+    Box<dyn Fn() -> Result<Arc<dyn MetadataStore>, TgTrunkError> + Send + Sync + 'static>;
+type TestCoordinator = MultiBindingCoordinator<
+    FakeTransport,
+    SqliteWorkspaceStore,
+    FakeClock,
+    TestFsFactory,
+    TestMetaFactory,
+>;
+
+fn local_fs_for(root: &Path) -> Arc<dyn FileSystem> {
+    Arc::new(LocalFs::new(root.to_path_buf(), Arc::new(EchoGuard::new())))
+}
+
+fn build_coordinator(
+    transport: Arc<FakeTransport>,
+    store: Arc<SqliteWorkspaceStore>,
+    clock: Arc<FakeClock>,
+    peer_seed: u64,
+) -> TestCoordinator {
+    let next_peer = Arc::new(std::sync::atomic::AtomicU64::new(peer_seed));
+    let meta_factory: TestMetaFactory = Box::new(move || {
+        let peer = next_peer.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Arc::new(LoroMetadataStore::new(peer)?) as Arc<dyn MetadataStore>)
+    });
+    MultiBindingCoordinator::new(
+        transport,
+        store,
+        clock,
+        local_fs_for,
+        meta_factory,
+        fast_config(),
+    )
+}
+
+fn write_file(root: &Path, rel: &str, bytes: &[u8]) {
+    let full = root.join(rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).expect("create parent dir");
+    }
+    fs::write(full, bytes).expect("write test file");
+}
+
+fn rel(raw: &str) -> RelPath {
+    RelPath::parse(raw).expect("valid rel path")
+}
+
+#[tokio::test]
+async fn one_channel_two_folders_with_remote_prefixes() {
+    let clock = Arc::new(FakeClock::new(1_766_800_000));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("Courses")
+        .await
+        .expect("create channel");
+
+    let dir_a = TempDir::new().expect("dir_a");
+    let dir_b = TempDir::new().expect("dir_b");
+    let store_1 = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("open store 1"));
+    let coord_1 = build_coordinator(Arc::clone(&transport), store_1, Arc::clone(&clock), 1);
+
+    let bind_a = coord_1
+        .add_binding(
+            dir_a.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Math")),
+            SyncMode::Mirror,
+            DeletePolicy::Mirror,
+        )
+        .expect("add binding A");
+    let bind_b = coord_1
+        .add_binding(
+            dir_b.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Notes")),
+            SyncMode::Mirror,
+            DeletePolicy::Mirror,
+        )
+        .expect("add binding B");
+
+    write_file(dir_a.path(), "algebra.pdf", b"math-bytes");
+    write_file(dir_b.path(), "summary.md", b"notes-bytes");
+
+    let results = coord_1.sync_all().await.expect("sync all");
+    assert_eq!(results.len(), 2);
+    for (_, res) in results {
+        res.expect("binding sync ok");
+    }
+
+    assert!(dir_a.path().join("algebra.pdf").exists());
+    assert!(!dir_a.path().join("summary.md").exists());
+    assert!(!dir_a.path().join("Notes").exists());
+    assert!(dir_b.path().join("summary.md").exists());
+    assert!(!dir_b.path().join("algebra.pdf").exists());
+    assert!(!dir_b.path().join("Math").exists());
+
+    // Captions carry channel-root paths so remote consumers see the prefix.
+    let caption_paths: Vec<String> = transport
+        .messages_in_channel(ch.id)
+        .into_iter()
+        .filter_map(|msg| msg.caption.and_then(|c| CaptionV1::decode(&c)))
+        .filter_map(|cap| cap.path.map(|p| p.to_string()))
+        .collect();
+    assert!(caption_paths.contains(&"Math/algebra.pdf".to_owned()));
+    assert!(caption_paths.contains(&"Notes/summary.md".to_owned()));
+
+    // Verify a second coordinator only pulls each binding's subtree and avoids double snapshot download.
+    let dir_a2 = TempDir::new().expect("dir_a2");
+    let dir_b2 = TempDir::new().expect("dir_b2");
+    let store_2 = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("open store 2"));
+    let coord_2 = build_coordinator(Arc::clone(&transport), store_2, Arc::clone(&clock), 100);
+    let bind_a2 = coord_2
+        .add_binding(
+            dir_a2.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Math")),
+            SyncMode::Mirror,
+            DeletePolicy::Mirror,
+        )
+        .expect("add binding A2");
+    let bind_b2 = coord_2
+        .add_binding(
+            dir_b2.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Notes")),
+            SyncMode::Mirror,
+            DeletePolicy::Mirror,
+        )
+        .expect("add binding B2");
+
+    let before_downloads = transport.download_calls().len();
+    coord_2
+        .sync_binding(bind_a2.binding_id)
+        .await
+        .expect("sync A2");
+    coord_2
+        .sync_binding(bind_b2.binding_id)
+        .await
+        .expect("sync B2");
+    let after_downloads = &transport.download_calls()[before_downloads..];
+
+    assert_eq!(
+        fs::read(dir_a2.path().join("algebra.pdf")).expect("read algebra"),
+        b"math-bytes"
+    );
+    assert!(!dir_a2.path().join("summary.md").exists());
+    assert_eq!(
+        fs::read(dir_b2.path().join("summary.md")).expect("read summary"),
+        b"notes-bytes"
+    );
+    assert!(!dir_b2.path().join("algebra.pdf").exists());
+
+    let snapshot_file_id = transport
+        .get_pinned_message(ch.id)
+        .await
+        .expect("get pinned")
+        .expect("pinned exists")
+        .remote_file_id
+        .expect("pinned file_id");
+    let snapshot_downloads = after_downloads
+        .iter()
+        .filter(|fid| fid.as_str() == snapshot_file_id)
+        .count();
+    assert_eq!(
+        snapshot_downloads, 1,
+        "shared ChannelSession must download snapshot.loro once across both bindings"
+    );
+
+    assert_ne!(bind_a.binding_id, bind_b.binding_id);
+}
+
+#[tokio::test]
+async fn one_folder_two_channels_independent_delete_policy() {
+    let clock = Arc::new(FakeClock::new(1_766_800_100));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let personal = transport
+        .create_private_channel("Personal")
+        .await
+        .expect("create personal");
+    let family = transport
+        .create_private_channel("Family")
+        .await
+        .expect("create family");
+
+    let photos = TempDir::new().expect("photos");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("open store"));
+    let coord = build_coordinator(
+        Arc::clone(&transport),
+        Arc::clone(&store),
+        Arc::clone(&clock),
+        1,
+    );
+
+    let b_personal = coord
+        .add_binding(
+            photos.path(),
+            personal.id,
+            &personal.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add personal");
+    let b_family = coord
+        .add_binding(
+            photos.path(),
+            family.id,
+            &family.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::Mirror,
+        )
+        .expect("add family");
+
+    write_file(photos.path(), "beach.jpg", b"beach-bytes");
+    write_file(photos.path(), "keep.jpg", b"keep-bytes");
+    for (_, res) in coord.sync_all().await.expect("initial sync") {
+        res.expect("sync ok");
+    }
+
+    assert_eq!(
+        store
+            .binding_store(b_personal.binding_id)
+            .list_synced_files()
+            .expect("personal synced")
+            .len(),
+        2
+    );
+    assert_eq!(
+        store
+            .binding_store(b_family.binding_id)
+            .list_synced_files()
+            .expect("family synced")
+            .len(),
+        2
+    );
+
+    fs::remove_file(photos.path().join("beach.jpg")).expect("delete local beach.jpg");
+    for (_, res) in coord.sync_all().await.expect("delete sync") {
+        res.expect("sync ok");
+    }
+
+    // Personal retains beach.jpg; Family deletes it.
+    let personal_beach = transport
+        .messages_in_channel(personal.id)
+        .into_iter()
+        .any(|m| m.file_name.as_deref() == Some("beach.jpg"));
+    let family_beach = transport
+        .messages_in_channel(family.id)
+        .into_iter()
+        .any(|m| m.file_name.as_deref() == Some("beach.jpg"));
+    assert!(personal_beach, "KeepRemote channel must retain beach.jpg");
+    assert!(!family_beach, "Mirror channel must delete beach.jpg");
+
+    // Replaying both channels onto fresh dirs confirms metadata matches transport state.
+    let check_personal = TempDir::new().expect("check personal");
+    let check_family = TempDir::new().expect("check family");
+    let store_check = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("check store"));
+    let coord_check =
+        build_coordinator(Arc::clone(&transport), store_check, Arc::clone(&clock), 200);
+    let cp = coord_check
+        .add_binding(
+            check_personal.path(),
+            personal.id,
+            &personal.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("cp");
+    let cf = coord_check
+        .add_binding(
+            check_family.path(),
+            family.id,
+            &family.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::Mirror,
+        )
+        .expect("cf");
+    coord_check
+        .sync_binding(cp.binding_id)
+        .await
+        .expect("sync cp");
+    coord_check
+        .sync_binding(cf.binding_id)
+        .await
+        .expect("sync cf");
+
+    assert!(check_personal.path().join("beach.jpg").exists());
+    assert!(!check_family.path().join("beach.jpg").exists());
+    assert!(check_family.path().join("keep.jpg").exists());
+}
+
+#[tokio::test]
+async fn preview_binding_reports_counts_without_mutating_state() {
+    let clock = Arc::new(FakeClock::new(1_766_800_200));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("Archive")
+        .await
+        .expect("create channel");
+
+    // Seed remote channel with remote.txt (10 bytes) and bad.txt (5 bytes).
+    let seed_dir = TempDir::new().expect("seed");
+    let seed_store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("seed store"));
+    let seed_coord = build_coordinator(Arc::clone(&transport), seed_store, Arc::clone(&clock), 1);
+    let seed_binding = seed_coord
+        .add_binding(
+            seed_dir.path(),
+            ch.id,
+            &ch.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::Mirror,
+        )
+        .expect("seed binding");
+    write_file(seed_dir.path(), "remote.txt", b"0123456789");
+    write_file(seed_dir.path(), "bad.txt", b"12345");
+    seed_coord
+        .sync_binding(seed_binding.binding_id)
+        .await
+        .expect("seed sync");
+
+    // Build preview coordinator with virtual oversized local file and OS-rejected remote path.
+    let candidate_dir = TempDir::new().expect("candidate");
+    write_file(candidate_dir.path(), "local.txt", b"abcde");
+    write_file(candidate_dir.path(), "huge.bin", b"stub");
+
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("preview store"));
+    let next_peer = Arc::new(std::sync::atomic::AtomicU64::new(50));
+    let coord = MultiBindingCoordinator::new(
+        Arc::clone(&transport),
+        Arc::clone(&store),
+        Arc::clone(&clock),
+        |root: &Path| {
+            Arc::new(PreviewOverrideFs {
+                inner: LocalFs::new(root.to_path_buf(), Arc::new(EchoGuard::new())),
+                virtual_size: Some((rel("huge.bin"), MAX_FILE_BYTES_FREE + 1)),
+                reject_path: Some((rel("bad.txt"), "reserved name".to_owned())),
+            }) as Arc<dyn FileSystem>
+        },
+        move || {
+            let peer = next_peer.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Arc::new(LoroMetadataStore::new(peer)?) as Arc<dyn MetadataStore>)
+        },
+        fast_config(),
+    );
+
+    // Warm the ChannelSession via an existing unrelated-prefix binding so preview reuses cached snapshot.
+    let warm_dir = TempDir::new().expect("warm");
+    let warm_binding = coord
+        .add_binding(
+            warm_dir.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("EmptySubtree")),
+            SyncMode::OnDemand,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("warm binding");
+    coord
+        .sync_binding(warm_binding.binding_id)
+        .await
+        .expect("warm sync");
+
+    let uploads_before = transport.upload_document_calls().len();
+    let upload_bytes_before = transport.upload_bytes_count();
+    let edits_before = transport.edit_media_count();
+    let deletes_before = transport.deleted_msg_ids().len();
+    let downloads_before = transport.download_calls().len();
+    let bindings_before = store.list_bindings().expect("bindings before");
+    let channels_before = store.list_channels().expect("channels before");
+
+    let mirror_preview = coord
+        .preview_binding(
+            candidate_dir.path(),
+            ch.id,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .await
+        .expect("mirror preview");
+    assert_eq!(mirror_preview.uploads, 1);
+    assert_eq!(mirror_preview.upload_bytes, 5);
+    assert_eq!(mirror_preview.downloads, 1);
+    assert_eq!(mirror_preview.download_bytes, 10);
+    assert_eq!(mirror_preview.cloud_only, 0);
+    assert_eq!(mirror_preview.cloud_bytes, 0);
+    assert_eq!(
+        mirror_preview.skipped_too_large,
+        vec![(rel("huge.bin"), MAX_FILE_BYTES_FREE + 1)]
+    );
+    assert_eq!(mirror_preview.skipped_os.len(), 1);
+    assert_eq!(mirror_preview.skipped_os[0].0, rel("bad.txt"));
+
+    let on_demand_preview = coord
+        .preview_binding(
+            candidate_dir.path(),
+            ch.id,
+            None,
+            SyncMode::OnDemand,
+            DeletePolicy::KeepRemote,
+        )
+        .await
+        .expect("on-demand preview");
+    assert_eq!(on_demand_preview.uploads, 1);
+    assert_eq!(on_demand_preview.upload_bytes, 5);
+    assert_eq!(on_demand_preview.downloads, 0);
+    assert_eq!(on_demand_preview.download_bytes, 0);
+    assert_eq!(on_demand_preview.cloud_only, 1);
+    assert_eq!(on_demand_preview.cloud_bytes, 10);
+    assert_eq!(
+        on_demand_preview.skipped_too_large,
+        vec![(rel("huge.bin"), MAX_FILE_BYTES_FREE + 1)]
+    );
+    assert_eq!(on_demand_preview.skipped_os.len(), 1);
+    assert_eq!(on_demand_preview.skipped_os[0].0, rel("bad.txt"));
+
+    assert_eq!(transport.upload_document_calls().len(), uploads_before);
+    assert_eq!(transport.upload_bytes_count(), upload_bytes_before);
+    assert_eq!(transport.edit_media_count(), edits_before);
+    assert_eq!(transport.deleted_msg_ids().len(), deletes_before);
+    assert_eq!(transport.download_calls().len(), downloads_before);
+    assert_eq!(
+        store.list_bindings().expect("bindings after"),
+        bindings_before
+    );
+    assert_eq!(
+        store.list_channels().expect("channels after"),
+        channels_before
+    );
+    let mut entries: Vec<_> = fs::read_dir(candidate_dir.path())
+        .expect("read candidate")
+        .map(|entry| entry.expect("dir entry").file_name())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["huge.bin", "local.txt"]);
+}
+
+#[tokio::test]
+async fn update_binding_rules_preserves_local_dismissed_nodes() {
+    let clock = Arc::new(FakeClock::new(1_766_800_300));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("Docs")
+        .await
+        .expect("create channel");
+    let dir = TempDir::new().expect("dir");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("open store"));
+    let coord = build_coordinator(
+        Arc::clone(&transport),
+        Arc::clone(&store),
+        Arc::clone(&clock),
+        1,
+    );
+
+    let binding = coord
+        .add_binding(
+            dir.path(),
+            ch.id,
+            &ch.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add binding");
+    write_file(dir.path(), "keep.txt", b"keep-me");
+    write_file(dir.path(), "other.txt", b"other");
+    coord
+        .sync_binding(binding.binding_id)
+        .await
+        .expect("initial sync");
+
+    fs::remove_file(dir.path().join("keep.txt")).expect("remove local keep.txt");
+    coord
+        .sync_binding(binding.binding_id)
+        .await
+        .expect("dismiss sync");
+    assert_eq!(
+        store
+            .binding_store(binding.binding_id)
+            .list_local_dismissed()
+            .expect("dismissed")
+            .len(),
+        1
+    );
+
+    let updated = coord
+        .update_binding_rules(binding.binding_id, SyncMode::Mirror, DeletePolicy::Mirror)
+        .expect("update rules");
+    assert_eq!(updated.delete_policy, DeletePolicy::Mirror);
+    assert_eq!(
+        store
+            .binding_store(binding.binding_id)
+            .list_local_dismissed()
+            .expect("dismissed preserved")
+            .len(),
+        1
+    );
+
+    coord
+        .sync_binding(binding.binding_id)
+        .await
+        .expect("sync after switch");
+    assert!(
+        transport
+            .messages_in_channel(ch.id)
+            .iter()
+            .any(|m| m.file_name.as_deref() == Some("keep.txt")),
+        "dismissed file must stay remote after KeepRemote -> Mirror switch"
+    );
+
+    assert_eq!(
+        coord
+            .clear_dismissed_nodes(binding.binding_id)
+            .expect("clear dismissed"),
+        1
+    );
+    coord
+        .sync_binding(binding.binding_id)
+        .await
+        .expect("sync after clear");
+    assert!(
+        !transport
+            .messages_in_channel(ch.id)
+            .iter()
+            .any(|m| m.file_name.as_deref() == Some("keep.txt")),
+        "clearing dismissed nodes allows Mirror delete to propagate"
+    );
+}
+
+#[tokio::test]
+async fn remove_binding_keeps_files_and_cleans_unreferenced_channel() {
+    let clock = Arc::new(FakeClock::new(1_766_800_400));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch1 = transport
+        .create_private_channel("Solo")
+        .await
+        .expect("create ch1");
+    let ch2 = transport
+        .create_private_channel("Shared")
+        .await
+        .expect("create ch2");
+
+    let dir_1 = TempDir::new().expect("dir_1");
+    let dir_2 = TempDir::new().expect("dir_2");
+    let dir_3 = TempDir::new().expect("dir_3");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("open store"));
+    let coord = build_coordinator(
+        Arc::clone(&transport),
+        Arc::clone(&store),
+        Arc::clone(&clock),
+        1,
+    );
+
+    let b1 = coord
+        .add_binding(
+            dir_1.path(),
+            ch1.id,
+            &ch1.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::Mirror,
+        )
+        .expect("add b1");
+    let b2 = coord
+        .add_binding(
+            dir_2.path(),
+            ch2.id,
+            &ch2.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::Mirror,
+        )
+        .expect("add b2");
+    let b3 = coord
+        .add_binding(
+            dir_3.path(),
+            ch2.id,
+            &ch2.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::Mirror,
+        )
+        .expect("add b3");
+
+    write_file(dir_1.path(), "untouched.txt", b"safe");
+    coord.sync_binding(b1.binding_id).await.expect("sync b1");
+
+    coord.remove_binding(b1.binding_id).expect("remove b1");
+    assert!(dir_1.path().join("untouched.txt").exists());
+    assert!(
+        transport
+            .messages_in_channel(ch1.id)
+            .iter()
+            .any(|m| m.file_name.as_deref() == Some("untouched.txt"))
+    );
+    assert!(store.get_binding(b1.binding_id).expect("get b1").is_none());
+    assert!(store.get_channel(ch1.id).expect("get ch1").is_none());
+
+    coord.remove_binding(b2.binding_id).expect("remove b2");
+    assert!(store.get_channel(ch2.id).expect("get ch2").is_some());
+    coord.remove_binding(b3.binding_id).expect("remove b3");
+    assert!(store.get_channel(ch2.id).expect("get ch2").is_none());
+}
+
+#[tokio::test]
+async fn fetch_node_blocked_deletes_titles_account_and_watch_dispatch() {
+    let clock = Arc::new(FakeClock::new(1_766_800_500));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("Original Title")
+        .await
+        .expect("create ch");
+
+    // Seed two remote files so deleting both triggers mass-delete guard.
+    let writer_dir = TempDir::new().expect("writer");
+    let writer_store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("writer store"));
+    let writer = build_coordinator(
+        Arc::clone(&transport),
+        Arc::clone(&writer_store),
+        Arc::clone(&clock),
+        1,
+    );
+    let writer_b = writer
+        .add_binding(
+            writer_dir.path(),
+            ch.id,
+            &ch.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::Mirror,
+        )
+        .expect("writer binding");
+    write_file(writer_dir.path(), "a.txt", b"aaa");
+    write_file(writer_dir.path(), "b.txt", b"bbb");
+    writer
+        .sync_binding(writer_b.binding_id)
+        .await
+        .expect("writer sync");
+
+    let reader_dir = TempDir::new().expect("reader");
+    let reader_store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("reader store"));
+    let reader = build_coordinator(
+        Arc::clone(&transport),
+        Arc::clone(&reader_store),
+        Arc::clone(&clock),
+        50,
+    );
+    let reader_b = reader
+        .add_binding(
+            reader_dir.path(),
+            ch.id,
+            "Stale Placeholder",
+            None,
+            SyncMode::OnDemand,
+            DeletePolicy::Mirror,
+        )
+        .expect("reader binding");
+
+    // Account info + logout delegate to transport.
+    assert_eq!(
+        reader.account_info().await.expect("account").display_name,
+        "Test User"
+    );
+    reader.log_out().await.expect("log out");
+
+    // Title refresh updates stale channel titles from transport.
+    let refreshed = reader
+        .refresh_channel_titles()
+        .await
+        .expect("refresh titles");
+    assert_eq!(refreshed[0].title, "Original Title");
+    assert_eq!(
+        reader.list_statuses().expect("statuses")[0].channel_title,
+        "Original Title"
+    );
+
+    // OnDemand sync leaves files cloud-only; fetch_node pulls a.txt.
+    let summary = reader
+        .sync_binding(reader_b.binding_id)
+        .await
+        .expect("on demand sync");
+    assert_eq!(summary.downloaded, 0);
+    assert!(!reader_dir.path().join("a.txt").exists());
+
+    // Find a.txt node_id via a Mirror peer sync or metadata via writer's synced_files.
+    let a_node = writer_store
+        .binding_store(writer_b.binding_id)
+        .get_synced_file_by_path(&rel("a.txt"))
+        .expect("get a")
+        .expect("a exists")
+        .node_id;
+    let fetched = reader
+        .fetch_node(reader_b.binding_id, a_node)
+        .await
+        .expect("fetch a.txt");
+    assert_eq!(fetched, rel("a.txt"));
+    assert_eq!(
+        fs::read(reader_dir.path().join("a.txt")).expect("read a"),
+        b"aaa"
+    );
+
+    // Deleting both files on writer triggers mass-delete guard; confirm_blocked_deletes executes.
+    fs::remove_file(writer_dir.path().join("a.txt")).expect("rm a");
+    fs::remove_file(writer_dir.path().join("b.txt")).expect("rm b");
+    let guard_summary = writer
+        .sync_binding(writer_b.binding_id)
+        .await
+        .expect("guard sync");
+    assert_eq!(guard_summary.blocked_deletes, 2);
+    let mut blocked = writer.list_blocked_delete_paths(writer_b.binding_id);
+    blocked.sort();
+    assert_eq!(blocked, vec![rel("a.txt"), rel("b.txt")]);
+    assert_eq!(
+        writer.list_statuses().expect("writer statuses")[0].blocked_deletes,
+        2
+    );
+    let confirmed = writer
+        .confirm_blocked_deletes(writer_b.binding_id)
+        .await
+        .expect("confirm deletes");
+    assert_eq!(confirmed.deleted_remote, 2);
+
+    // Watch routes incoming matching-channel update and emits tagged BindingEvent.
+    let mut rx = reader.subscribe();
+    let cancel = CancellationToken::new();
+    let watch_cancel = cancel.clone();
+    let watch_reader = Arc::new(reader);
+    let watch_task = tokio::spawn({
+        let r = Arc::clone(&watch_reader);
+        async move { r.watch(watch_cancel).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    transport.inject_remote_update(RemoteUpdate::MessagesDeleted {
+        channel_id: ch.id,
+        msg_ids: vec![tgtrunk_model::MessageId::new(999)],
+    });
+    let observed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match rx.recv().await {
+                Ok(ev)
+                    if ev.binding_id == reader_b.binding_id
+                        && matches!(ev.event, SyncEvent::Finished) =>
+                {
+                    break true;
+                }
+                Ok(_) => {}
+                Err(_) => break false,
+            }
+        }
+    })
+    .await
+    .expect("watch event timeout");
+    assert!(observed);
+    cancel.cancel();
+    watch_task.await.expect("join watch").expect("watch ok");
+}

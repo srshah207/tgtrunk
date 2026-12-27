@@ -1,5 +1,9 @@
 //! Orchestrator facade wiring `tgtrunk-model` ports and `tgtrunk-sync` planner.
 
+mod coordinator;
 mod engine;
+mod subtree_filter;
 
+pub use coordinator::MultiBindingCoordinator;
 pub use engine::{EngineConfig, EngineStatus, SyncSummary, TgTrunkEngine};
+pub use subtree_filter::{SubtreeFilter, SubtreeMetadataStore};

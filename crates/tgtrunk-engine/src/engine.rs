@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -21,16 +22,20 @@ use tokio::task::JoinSet;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
+use crate::subtree_filter::SubtreeFilter;
+
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const SNAPSHOT_FILE_NAME: &str = "snapshot.loro";
-const SNAPSHOT_HEADER: &str = "tgtrunk-snapshot: 1";
+pub(crate) const SNAPSHOT_HEADER: &str = "tgtrunk-snapshot: 1";
 const DELTA_HEADER: &str = "tgtrunk-delta: 1";
 const DELTA_HEADER_LINE: &str = "tgtrunk-delta: 1\n";
 const DELTA_PREFIX: &str = "delta-";
 const DELTA_SUFFIX: &str = ".loro";
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const MAX_SELF_MSG_IDS: usize = 512;
-const REMOTE_UPDATE_COALESCE: Duration = Duration::from_millis(500);
+pub(crate) const REMOTE_UPDATE_COALESCE: Duration = Duration::from_millis(500);
+
+pub(crate) type EventSink = Arc<dyn Fn(&SyncEvent) + Send + Sync>;
 
 /// Scheduling, policy, and bounded-concurrency settings for `TgTrunkEngine`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,48 +96,80 @@ pub struct EngineStatus {
     pub index_unavailable: bool,
 }
 
-struct CachedSnapshot {
-    msg_id: MessageId,
-    remote_file_id: String,
-    edit_date: i64,
+pub(crate) struct CachedSnapshot {
+    pub(crate) msg_id: MessageId,
+    pub(crate) remote_file_id: String,
+    pub(crate) edit_date: i64,
 }
 
 impl CachedSnapshot {
-    fn matches(&self, msg: &RemoteMessage, remote_file_id: &str) -> bool {
+    pub(crate) fn matches(&self, msg: &RemoteMessage, remote_file_id: &str) -> bool {
         self.msg_id == msg.msg_id
             && self.edit_date == msg.edit_date
             && self.remote_file_id == remote_file_id
     }
 }
 
-struct RuntimeState {
-    blocked_deletes: Vec<SyncAction>,
-    index_unavailable: bool,
-    meta_unsent: bool,
-    cached_snapshot: Option<CachedSnapshot>,
-    last_full_hash_audit: Instant,
-    dirty_uploads_since_checkpoint: usize,
-    checkpoint_dirty: bool,
-    last_checkpoint_flush_request: Option<Instant>,
-    last_checkpoint_at: Option<Instant>,
-    replayed_high_water: MessageId,
-    recent_self_msg_ids: HashSet<MessageId>,
-    recent_self_msg_order: VecDeque<MessageId>,
+/// Shared replay and compaction state for bindings targeting the same `ChannelId`.
+pub(crate) struct ChannelRuntimeState {
+    pub(crate) index_unavailable: bool,
+    pub(crate) meta_unsent: bool,
+    pub(crate) cached_snapshot: Option<CachedSnapshot>,
+    pub(crate) dirty_uploads_since_checkpoint: usize,
+    pub(crate) checkpoint_dirty: bool,
+    pub(crate) last_checkpoint_flush_request: Option<Instant>,
+    pub(crate) last_checkpoint_at: Option<Instant>,
+    pub(crate) replayed_high_water: MessageId,
 }
 
-impl RuntimeState {
+impl ChannelRuntimeState {
     fn new() -> Self {
         Self {
-            blocked_deletes: Vec::new(),
             index_unavailable: false,
             meta_unsent: false,
             cached_snapshot: None,
-            last_full_hash_audit: Instant::now(),
             dirty_uploads_since_checkpoint: 0,
             checkpoint_dirty: false,
             last_checkpoint_flush_request: None,
             last_checkpoint_at: None,
             replayed_high_water: MessageId::new(0),
+        }
+    }
+}
+
+/// Serializes remote replay and snapshot compaction across bindings sharing one channel.
+pub(crate) struct ChannelRuntime {
+    pub(crate) replay_lock: Arc<Mutex<()>>,
+    pub(crate) state: Arc<StdMutex<ChannelRuntimeState>>,
+}
+
+impl ChannelRuntime {
+    pub(crate) fn new() -> Self {
+        Self {
+            replay_lock: Arc::new(Mutex::new(())),
+            state: Arc::new(StdMutex::new(ChannelRuntimeState::new())),
+        }
+    }
+
+    pub(crate) fn lock_state(&self) -> Result<MutexGuard<'_, ChannelRuntimeState>, TgTrunkError> {
+        self.state.lock().map_err(|err| {
+            TgTrunkError::InvalidState(format!("channel runtime mutex poisoned: {err}"))
+        })
+    }
+}
+
+struct BindingRuntimeState {
+    blocked_deletes: Vec<SyncAction>,
+    last_full_hash_audit: Instant,
+    recent_self_msg_ids: HashSet<MessageId>,
+    recent_self_msg_order: VecDeque<MessageId>,
+}
+
+impl BindingRuntimeState {
+    fn new() -> Self {
+        Self {
+            blocked_deletes: Vec::new(),
+            last_full_hash_audit: Instant::now(),
             recent_self_msg_ids: HashSet::new(),
             recent_self_msg_order: VecDeque::new(),
         }
@@ -165,24 +202,48 @@ impl RuntimeState {
     }
 }
 
-struct EmitFinishedOnDrop<'a>(&'a broadcast::Sender<SyncEvent>);
+struct SyncActivityGuard<'a> {
+    events: &'a broadcast::Sender<SyncEvent>,
+    event_sink: Option<&'a EventSink>,
+    sync_in_flight: &'a AtomicBool,
+}
 
-impl Drop for EmitFinishedOnDrop<'_> {
+impl Drop for SyncActivityGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.0.send(SyncEvent::Finished);
+        self.sync_in_flight.store(false, Ordering::SeqCst);
+        let finished = SyncEvent::Finished;
+        if let Some(sink) = self.event_sink {
+            sink(&finished);
+        }
+        let _ = self.events.send(finished);
+    }
+}
+
+struct ActiveTransferGuard(Arc<AtomicUsize>);
+
+impl ActiveTransferGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for ActiveTransferGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 // Restores taken confirmations on any early return or transient error before deletes execute.
 struct RestoreBlockedOnDrop<'a> {
-    runtime: &'a StdMutex<RuntimeState>,
+    binding_state: &'a StdMutex<BindingRuntimeState>,
     blocked: Option<Vec<SyncAction>>,
 }
 
 impl Drop for RestoreBlockedOnDrop<'_> {
     fn drop(&mut self) {
         if let Some(blocked) = self.blocked.take()
-            && let Ok(mut runtime) = self.runtime.lock()
+            && let Ok(mut runtime) = self.binding_state.lock()
         {
             runtime.blocked_deletes = blocked;
         }
@@ -399,9 +460,15 @@ pub struct TgTrunkEngine<T, M, L, F, C> {
     fs: Arc<F>,
     clock: Arc<C>,
     config: EngineConfig,
+    policy: Arc<StdMutex<(SyncMode, DeletePolicy)>>,
+    remote_prefix: SubtreeFilter,
     events: broadcast::Sender<SyncEvent>,
+    event_sink: Option<EventSink>,
     sync_lock: Arc<Mutex<()>>,
-    runtime: Arc<StdMutex<RuntimeState>>,
+    channel_runtime: Arc<ChannelRuntime>,
+    binding_state: Arc<StdMutex<BindingRuntimeState>>,
+    sync_in_flight: Arc<AtomicBool>,
+    active_transfers: Arc<AtomicUsize>,
 }
 
 impl<T, M, L, F, C> Clone for TgTrunkEngine<T, M, L, F, C> {
@@ -413,9 +480,15 @@ impl<T, M, L, F, C> Clone for TgTrunkEngine<T, M, L, F, C> {
             fs: Arc::clone(&self.fs),
             clock: Arc::clone(&self.clock),
             config: self.config.clone(),
+            policy: Arc::clone(&self.policy),
+            remote_prefix: self.remote_prefix.clone(),
             events: self.events.clone(),
+            event_sink: self.event_sink.clone(),
             sync_lock: Arc::clone(&self.sync_lock),
-            runtime: Arc::clone(&self.runtime),
+            channel_runtime: Arc::clone(&self.channel_runtime),
+            binding_state: Arc::clone(&self.binding_state),
+            sync_in_flight: Arc::clone(&self.sync_in_flight),
+            active_transfers: Arc::clone(&self.active_transfers),
         }
     }
 }
@@ -436,18 +509,109 @@ where
         clock: C,
         config: EngineConfig,
     ) -> Self {
-        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
-        Self {
-            transport: Arc::new(transport),
-            meta: Arc::new(meta),
-            local_store: Arc::new(local_store),
-            fs: Arc::new(fs),
-            clock: Arc::new(clock),
+        Self::new_with_shared_channel(
+            Arc::new(transport),
+            Arc::new(meta),
+            local_store,
+            Arc::new(fs),
+            Arc::new(clock),
             config,
+            Arc::new(ChannelRuntime::new()),
+            SubtreeFilter::default(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_shared_channel(
+        transport: Arc<T>,
+        meta: Arc<M>,
+        local_store: L,
+        fs: Arc<F>,
+        clock: Arc<C>,
+        config: EngineConfig,
+        channel_runtime: Arc<ChannelRuntime>,
+        remote_prefix: SubtreeFilter,
+        event_sink: Option<EventSink>,
+    ) -> Self {
+        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let initial_policy = (config.sync_mode, config.delete_policy);
+        Self {
+            transport,
+            meta,
+            local_store: Arc::new(local_store),
+            fs,
+            clock,
+            config,
+            policy: Arc::new(StdMutex::new(initial_policy)),
+            remote_prefix,
             events,
+            event_sink,
             sync_lock: Arc::new(Mutex::new(())),
-            runtime: Arc::new(StdMutex::new(RuntimeState::new())),
+            channel_runtime,
+            binding_state: Arc::new(StdMutex::new(BindingRuntimeState::new())),
+            sync_in_flight: Arc::new(AtomicBool::new(false)),
+            active_transfers: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub(crate) fn set_policy(
+        &self,
+        sync_mode: SyncMode,
+        delete_policy: DeletePolicy,
+    ) -> Result<(), TgTrunkError> {
+        let mut policy = self.policy.lock().map_err(|err| {
+            TgTrunkError::InvalidState(format!("engine policy mutex poisoned: {err}"))
+        })?;
+        *policy = (sync_mode, delete_policy);
+        Ok(())
+    }
+
+    fn current_policy(&self) -> Result<(SyncMode, DeletePolicy), TgTrunkError> {
+        self.policy.lock().map(|guard| *guard).map_err(|err| {
+            TgTrunkError::InvalidState(format!("engine policy mutex poisoned: {err}"))
+        })
+    }
+
+    pub(crate) fn list_blocked_delete_paths(&self) -> Vec<RelPath> {
+        let Ok(state) = self.binding_state.lock() else {
+            return Vec::new();
+        };
+        state
+            .blocked_deletes
+            .iter()
+            .filter_map(|action| match action {
+                SyncAction::DeleteLocal { rel_path, .. }
+                | SyncAction::DeleteRemote { rel_path, .. } => Some(rel_path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn live_status(&self) -> (usize, bool, bool, usize) {
+        let blocked_deletes = self
+            .binding_state
+            .lock()
+            .map(|state| state.blocked_deletes.len())
+            .unwrap_or(0);
+        let index_unavailable = self
+            .channel_runtime
+            .lock_state()
+            .map(|state| state.index_unavailable)
+            .unwrap_or(false);
+        (
+            blocked_deletes,
+            index_unavailable,
+            self.sync_in_flight.load(Ordering::SeqCst),
+            self.active_transfers.load(Ordering::SeqCst),
+        )
+    }
+
+    pub(crate) fn is_self_update(&self, update: &RemoteUpdate) -> bool {
+        self.binding_state
+            .lock()
+            .map(|state| state.is_self_update(update))
+            .unwrap_or(false)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SyncEvent> {
@@ -457,15 +621,16 @@ where
     pub fn status(&self) -> Result<EngineStatus, TgTrunkError> {
         let app_state = self.local_store.load_app_state()?;
         let pending_jobs = self.local_store.list_pending_jobs()?.len();
-        let runtime = self.lock_runtime()?;
+        let blocked_deletes = self.lock_binding_state()?.blocked_deletes.len();
+        let index_unavailable = self.channel_runtime.lock_state()?.index_unavailable;
         Ok(EngineStatus {
             channel_id: app_state.as_ref().and_then(|s| s.channel_id),
             sync_root: app_state.as_ref().and_then(|s| s.sync_root.clone()),
             checkpoint_msg_id: app_state.as_ref().and_then(|s| s.checkpoint_msg_id),
             pending_jobs,
-            blocked_deletes: runtime.blocked_deletes.len(),
+            blocked_deletes,
             paused: app_state.is_some_and(|s| s.paused),
-            index_unavailable: runtime.index_unavailable,
+            index_unavailable,
         })
     }
 
@@ -479,12 +644,18 @@ where
     /// Guard-blocked deletes are stored in memory and never executed automatically.
     pub async fn sync_once(&self) -> Result<SyncSummary, TgTrunkError> {
         let _guard = self.sync_lock.lock().await;
+        let _channel_guard = self.channel_runtime.replay_lock.lock().await;
         let Some(mut active) = self.load_active_context()? else {
             return Ok(SyncSummary::default());
         };
         let mut summary = SyncSummary::default();
+        self.sync_in_flight.store(true, Ordering::SeqCst);
         self.emit(SyncEvent::Started);
-        let _finished_guard = EmitFinishedOnDrop(&self.events);
+        let _activity_guard = SyncActivityGuard {
+            events: &self.events,
+            event_sink: self.event_sink.as_ref(),
+            sync_in_flight: &self.sync_in_flight,
+        };
 
         let Some(mut prepared) = self.prepare_remote_state(&mut active, &mut summary).await? else {
             return Ok(summary);
@@ -503,15 +674,14 @@ where
             .build_local_state(&synced, size_limit, &mut summary)
             .await?;
 
-        if self.config.sync_mode == SyncMode::Mirror
-            && self.config.delete_policy == DeletePolicy::KeepRemote
-        {
+        let (sync_mode, delete_policy) = self.current_policy()?;
+        if sync_mode == SyncMode::Mirror && delete_policy == DeletePolicy::KeepRemote {
             self.mark_keep_remote_dismissed(&mut local, &remote, &synced)?;
         }
 
         let plan_opts = PlanOptions {
-            mode: self.config.sync_mode,
-            delete_policy: self.config.delete_policy,
+            mode: sync_mode,
+            delete_policy,
             device_id: active.state.device_id,
             is_premium,
             now_unix: self.clock.now_unix(),
@@ -578,17 +748,18 @@ where
     /// Re-replays and re-plans before executing only still-matching guard-blocked deletes.
     pub async fn confirm_blocked_deletes(&self) -> Result<SyncSummary, TgTrunkError> {
         let _guard = self.sync_lock.lock().await;
+        let _channel_guard = self.channel_runtime.replay_lock.lock().await;
         let Some(mut active) = self.load_active_context()? else {
             return Ok(SyncSummary::default());
         };
+        if self.channel_runtime.lock_state()?.index_unavailable {
+            return Err(TgTrunkError::IndexUnavailable(
+                "cannot confirm deletes while remote index is unavailable".to_owned(),
+            ));
+        }
         let blocked = {
-            let mut runtime = self.lock_runtime()?;
-            if runtime.index_unavailable {
-                return Err(TgTrunkError::IndexUnavailable(
-                    "cannot confirm deletes while remote index is unavailable".to_owned(),
-                ));
-            }
-            std::mem::take(&mut runtime.blocked_deletes)
+            let mut binding_state = self.lock_binding_state()?;
+            std::mem::take(&mut binding_state.blocked_deletes)
         };
         if blocked.is_empty() {
             return Ok(SyncSummary::default());
@@ -598,7 +769,7 @@ where
             .filter_map(ConfirmedDelete::from_action)
             .collect();
         let mut restore_guard = RestoreBlockedOnDrop {
-            runtime: &self.runtime,
+            binding_state: &self.binding_state,
             blocked: Some(blocked),
         };
 
@@ -619,9 +790,10 @@ where
         let local = self
             .build_local_state(&synced, size_limit, &mut summary)
             .await?;
+        let (sync_mode, delete_policy) = self.current_policy()?;
         let plan_opts = PlanOptions {
-            mode: self.config.sync_mode,
-            delete_policy: self.config.delete_policy,
+            mode: sync_mode,
+            delete_policy,
             device_id: active.state.device_id,
             is_premium,
             now_unix: self.clock.now_unix(),
@@ -647,6 +819,7 @@ where
     /// Downloads one remote file by `NodeId` (used for `SyncMode::OnDemand` cloud-only rows).
     pub async fn fetch_node(&self, node_id: NodeId) -> Result<RelPath, TgTrunkError> {
         let _guard = self.sync_lock.lock().await;
+        let _channel_guard = self.channel_runtime.replay_lock.lock().await;
         let Some(mut active) = self.load_active_context()? else {
             return Err(TgTrunkError::InvalidState("binding is paused".to_owned()));
         };
@@ -725,6 +898,7 @@ where
                     entry.rel_path
                 )));
             }
+            let _transfer_guard = ActiveTransferGuard::enter(&self.active_transfers);
             downloaded = true;
             download_commit_and_cleanup(
                 Arc::clone(&self.transport),
@@ -792,9 +966,7 @@ where
                     match update_res {
                         Ok(update) => {
                             // Ignore unrelated chats and our own echoed writes; coalesce peer bursts.
-                            if update.channel_id() == channel_id
-                                && !self.lock_runtime()?.is_self_update(&update)
-                            {
+                            if update.channel_id() == channel_id && !self.is_self_update(&update) {
                                 pending_remote_deadline = Some(Instant::now() + REMOTE_UPDATE_COALESCE);
                             }
                         }
@@ -846,9 +1018,9 @@ where
             }
             ReplayOutcome::IndexUnavailable { reason } => {
                 {
-                    let mut runtime = self.lock_runtime()?;
-                    runtime.index_unavailable = true;
-                    runtime.cached_snapshot = None;
+                    let mut channel = self.channel_runtime.lock_state()?;
+                    channel.index_unavailable = true;
+                    channel.cached_snapshot = None;
                 }
                 summary.warnings.push(reason.clone());
                 self.emit(SyncEvent::IndexUnavailable { reason });
@@ -863,9 +1035,9 @@ where
         }
 
         let meta_unsent = {
-            let mut runtime = self.lock_runtime()?;
-            runtime.replayed_high_water = replayed_high_water;
-            runtime.meta_unsent
+            let mut channel = self.channel_runtime.lock_state()?;
+            channel.replayed_high_water = replayed_high_water;
+            channel.meta_unsent
         };
         let pre_mutation_vv = self.meta.version_vector();
 
@@ -902,7 +1074,7 @@ where
         commits: &CommitState,
         summary: &mut SyncSummary,
     ) -> Result<(), TgTrunkError> {
-        let has_unsent_metadata = self.lock_runtime()?.meta_unsent;
+        let has_unsent_metadata = self.channel_runtime.lock_state()?.meta_unsent;
         if has_unsent_metadata
             || commits
                 .pending_jobs
@@ -924,7 +1096,7 @@ where
         Ok(())
     }
 
-    async fn run_watch_sync(&self) {
+    pub(crate) async fn run_watch_sync(&self) {
         if let Err(err) = self.sync_once().await {
             tracing::warn!(error = %err, "watch sync pass failed");
             self.emit(SyncEvent::Error {
@@ -933,7 +1105,7 @@ where
         }
     }
 
-    async fn run_watch_checkpoint_flush(&self) {
+    pub(crate) async fn run_watch_checkpoint_flush(&self) {
         if let Err(err) = self.flush_checkpoint_if_dirty().await {
             tracing::warn!(error = %err, "watch checkpoint flush failed");
             self.emit(SyncEvent::Error {
@@ -944,9 +1116,10 @@ where
 
     async fn flush_checkpoint_if_dirty(&self) -> Result<(), TgTrunkError> {
         let _guard = self.sync_lock.lock().await;
+        let _channel_guard = self.channel_runtime.replay_lock.lock().await;
         let should_flush = {
-            let runtime = self.lock_runtime()?;
-            runtime.checkpoint_dirty && !runtime.index_unavailable
+            let channel = self.channel_runtime.lock_state()?;
+            channel.checkpoint_dirty && !channel.index_unavailable
         };
         if !should_flush {
             return Ok(());
@@ -955,11 +1128,11 @@ where
             return Ok(());
         };
         let (mut pinned_msg_id, mut last_snapshot_edit_date, replayed_high_water) = {
-            let runtime = self.lock_runtime()?;
+            let channel = self.channel_runtime.lock_state()?;
             (
                 active.state.checkpoint_msg_id,
                 active.state.last_snapshot_edit_date,
-                runtime.replayed_high_water,
+                channel.replayed_high_water,
             )
         };
         if let Err(err) = self
@@ -973,9 +1146,9 @@ where
             .await
         {
             // Push retry deadline forward so watch() backs off instead of spinning on editMessageMedia.
-            let mut runtime = self.lock_runtime()?;
-            runtime.checkpoint_dirty = true;
-            runtime.last_checkpoint_flush_request = Some(Instant::now());
+            let mut channel = self.channel_runtime.lock_state()?;
+            channel.checkpoint_dirty = true;
+            channel.last_checkpoint_flush_request = Some(Instant::now());
             return Err(err);
         }
         self.local_store.save_app_state(&active.state)
@@ -989,7 +1162,7 @@ where
         let pinned = self.transport.get_pinned_message(channel_id).await?;
         let (pinned_msg_id, last_snapshot_edit_date, replay_after_msg_id) = match pinned {
             None => {
-                self.lock_runtime()?.cached_snapshot = None;
+                self.channel_runtime.lock_state()?.cached_snapshot = None;
                 if state.checkpoint_msg_id.is_some() {
                     return Ok(ReplayOutcome::IndexUnavailable {
                         reason: "pinned snapshot.loro is missing from channel; deletes paused"
@@ -1021,12 +1194,18 @@ where
                 };
                 // Skip re-downloading unchanged snapshots; write_snapshot_checkpoint leaves cache stale for 1x read-back.
                 let cache_hit = self
-                    .lock_runtime()?
+                    .channel_runtime
+                    .lock_state()?
                     .cached_snapshot
                     .as_ref()
                     .is_some_and(|cached| cached.matches(&msg, remote_file_id));
                 if !cache_hit {
-                    let bytes = match self.read_and_remove_staged(remote_file_id).await {
+                    let bytes = match read_and_remove_staged(
+                        self.transport.as_ref(),
+                        remote_file_id,
+                    )
+                    .await
+                    {
                         Ok(bytes) => bytes,
                         Err(err) => {
                             return Ok(ReplayOutcome::IndexUnavailable {
@@ -1043,7 +1222,7 @@ where
                             ),
                         });
                     }
-                    self.lock_runtime()?.cached_snapshot = Some(CachedSnapshot {
+                    self.channel_runtime.lock_state()?.cached_snapshot = Some(CachedSnapshot {
                         msg_id: msg.msg_id,
                         remote_file_id: remote_file_id.to_owned(),
                         edit_date: msg.edit_date,
@@ -1088,7 +1267,7 @@ where
                     msg.msg_id
                 )));
             };
-            let bytes = self.read_and_remove_staged(remote_file_id).await?;
+            let bytes = read_and_remove_staged(self.transport.as_ref(), remote_file_id).await?;
             self.meta.import_bytes(&bytes)?;
             if msg.msg_id > high_water {
                 high_water = msg.msg_id;
@@ -1099,30 +1278,6 @@ where
             last_snapshot_edit_date,
             replayed_high_water: high_water,
         })
-    }
-
-    async fn read_and_remove_staged(&self, remote_file_id: &str) -> Result<Vec<u8>, TgTrunkError> {
-        let staged_path = self
-            .transport
-            .download_to_staging(remote_file_id, None, None)
-            .await?;
-        let read_res = fs::read(&staged_path).map_err(|err| {
-            TgTrunkError::Filesystem(format!(
-                "failed to read staged metadata '{}': {err}",
-                staged_path.display()
-            ))
-        });
-        let remove_res = self.transport.remove_staged_file(&staged_path).await;
-        if let Err(ref err) = remove_res {
-            tracing::warn!(
-                path = %staged_path.display(),
-                error = %err,
-                "failed to remove staged metadata file"
-            );
-        }
-        let bytes = read_res?;
-        remove_res?;
-        Ok(bytes)
     }
 
     async fn build_local_state(
@@ -1143,8 +1298,8 @@ where
         }
 
         let full_hash_audit_due = {
-            let runtime = self.lock_runtime()?;
-            runtime.last_full_hash_audit.elapsed() >= self.config.full_hash_audit_interval
+            let binding_state = self.lock_binding_state()?;
+            binding_state.last_full_hash_audit.elapsed() >= self.config.full_hash_audit_interval
         };
         let synced_by_path: HashMap<&RelPath, &FileEntry> = synced
             .iter()
@@ -1198,7 +1353,7 @@ where
 
         self.hash_local_files(to_hash, &mut files).await?;
         if full_hash_audit_due {
-            self.lock_runtime()?.last_full_hash_audit = Instant::now();
+            self.lock_binding_state()?.last_full_hash_audit = Instant::now();
         }
 
         Ok(LocalState {
@@ -1465,8 +1620,15 @@ where
             let transport = Arc::clone(&self.transport);
             let fs_adapter = Arc::clone(&self.fs);
             let events = self.events.clone();
+            let remote_prefix = self.remote_prefix.clone();
+            let active_transfers = Arc::clone(&self.active_transfers);
             join_set.spawn(async move {
+                let _transfer_guard = ActiveTransferGuard::enter(&active_transfers);
                 let file_name = file_name_of(&item.rel_path);
+                let caption_path = match remote_prefix.apply(&item.rel_path) {
+                    Ok(path) => path,
+                    Err(err) => return (item, file_name, Err(err)),
+                };
                 let caption = CaptionV1 {
                     node_id: item.node_id,
                     name: file_name.clone(),
@@ -1474,7 +1636,7 @@ where
                     sha256: item.sha256.clone(),
                     mtime: item.mtime,
                     device_id,
-                    path: Some(item.rel_path.clone()),
+                    path: Some(caption_path),
                 }
                 .encode();
                 let abs_path = fs_adapter.absolute_path(&item.rel_path);
@@ -1619,7 +1781,9 @@ where
             let transport = Arc::clone(&self.transport);
             let fs_adapter = Arc::clone(&self.fs);
             let events = self.events.clone();
+            let active_transfers = Arc::clone(&self.active_transfers);
             join_set.spawn(async move {
+                let _transfer_guard = ActiveTransferGuard::enter(&active_transfers);
                 let res = download_commit_and_cleanup(
                     transport,
                     fs_adapter,
@@ -1703,6 +1867,7 @@ where
             self.fs.rename_file(&rel_path, &conflict_path)?;
             let remote_fetch = match remote_msg_id {
                 Some(_) => {
+                    let _transfer_guard = ActiveTransferGuard::enter(&self.active_transfers);
                     download_commit_and_cleanup(
                         Arc::clone(&self.transport),
                         Arc::clone(&self.fs),
@@ -1807,6 +1972,7 @@ where
                         continue;
                     }
                 };
+                let caption_path = self.remote_prefix.apply(&conflict_path)?;
                 let caption = CaptionV1 {
                     node_id: conflict_node_id,
                     name: conflict_name.clone(),
@@ -1814,21 +1980,23 @@ where
                     sha256: sha256.clone(),
                     mtime: conflict_mtime,
                     device_id,
-                    path: Some(conflict_path.clone()),
+                    path: Some(caption_path),
                 }
                 .encode();
                 let (progress_tx, progress_handle) =
                     spawn_progress_forwarder(self.events.clone(), conflict_path.clone());
-                let upload_res = self
-                    .transport
-                    .upload_document(
-                        channel_id,
-                        &conflict_abs,
-                        &conflict_name,
-                        &caption,
-                        Some(progress_tx),
-                    )
-                    .await;
+                let upload_res = {
+                    let _transfer_guard = ActiveTransferGuard::enter(&self.active_transfers);
+                    self.transport
+                        .upload_document(
+                            channel_id,
+                            &conflict_abs,
+                            &conflict_name,
+                            &caption,
+                            Some(progress_tx),
+                        )
+                        .await
+                };
                 let _ = progress_handle.await;
                 let uploaded = match upload_res {
                     Ok(msg) => msg,
@@ -1966,7 +2134,7 @@ where
         summary: &mut SyncSummary,
     ) -> Result<(), TgTrunkError> {
         let count = blocked_deletes.len();
-        self.lock_runtime()?.blocked_deletes = blocked_deletes;
+        self.lock_binding_state()?.blocked_deletes = blocked_deletes;
         summary.blocked_deletes = count;
         if count > 0 {
             self.emit(SyncEvent::DeleteGuardPaused {
@@ -2032,13 +2200,13 @@ where
                 self.set_meta_unsent(false)?;
 
                 let should_compact = {
-                    let mut runtime = self.lock_runtime()?;
-                    runtime.dirty_uploads_since_checkpoint += commits.dirty_uploads;
-                    runtime.checkpoint_dirty = true;
-                    runtime.last_checkpoint_flush_request = Some(Instant::now());
+                    let mut channel = self.channel_runtime.lock_state()?;
+                    channel.dirty_uploads_since_checkpoint += commits.dirty_uploads;
+                    channel.checkpoint_dirty = true;
+                    channel.last_checkpoint_flush_request = Some(Instant::now());
                     let count_reached =
-                        runtime.dirty_uploads_since_checkpoint >= self.config.bulk_flush_count;
-                    let interval_reached = runtime
+                        channel.dirty_uploads_since_checkpoint >= self.config.bulk_flush_count;
+                    let interval_reached = channel
                         .last_checkpoint_at
                         .is_some_and(|at| at.elapsed() >= self.config.bulk_flush_interval);
                     count_reached || interval_reached
@@ -2103,12 +2271,12 @@ where
     }
 
     fn set_meta_unsent(&self, unsent: bool) -> Result<(), TgTrunkError> {
-        self.lock_runtime()?.meta_unsent = unsent;
+        self.channel_runtime.lock_state()?.meta_unsent = unsent;
         Ok(())
     }
 
     fn record_self_msg_id(&self, msg_id: MessageId) -> Result<(), TgTrunkError> {
-        self.lock_runtime()?.record_self_msg_id(msg_id);
+        self.lock_binding_state()?.record_self_msg_id(msg_id);
         Ok(())
     }
 
@@ -2159,11 +2327,11 @@ where
         state.last_loro_vv = Some(self.meta.version_vector());
 
         {
-            let mut runtime = self.lock_runtime()?;
-            runtime.dirty_uploads_since_checkpoint = 0;
-            runtime.checkpoint_dirty = false;
-            runtime.last_checkpoint_flush_request = None;
-            runtime.last_checkpoint_at = Some(Instant::now());
+            let mut channel = self.channel_runtime.lock_state()?;
+            channel.dirty_uploads_since_checkpoint = 0;
+            channel.checkpoint_dirty = false;
+            channel.last_checkpoint_flush_request = None;
+            channel.last_checkpoint_at = Some(Instant::now());
         }
         self.emit(SyncEvent::CheckpointWritten {
             msg_id: snap_msg.msg_id,
@@ -2255,10 +2423,10 @@ where
         Ok(Some(ActiveContext { state, channel_id }))
     }
 
-    fn next_checkpoint_deadline(&self) -> Result<Option<Instant>, TgTrunkError> {
-        let runtime = self.lock_runtime()?;
-        Ok(if runtime.checkpoint_dirty {
-            runtime
+    pub(crate) fn next_checkpoint_deadline(&self) -> Result<Option<Instant>, TgTrunkError> {
+        let channel = self.channel_runtime.lock_state()?;
+        Ok(if channel.checkpoint_dirty {
+            channel
                 .last_checkpoint_flush_request
                 .map(|at| at + self.config.checkpoint_debounce)
         } else {
@@ -2267,17 +2435,20 @@ where
     }
 
     fn set_index_unavailable(&self, unavailable: bool) -> Result<(), TgTrunkError> {
-        self.lock_runtime()?.index_unavailable = unavailable;
+        self.channel_runtime.lock_state()?.index_unavailable = unavailable;
         Ok(())
     }
 
-    fn lock_runtime(&self) -> Result<MutexGuard<'_, RuntimeState>, TgTrunkError> {
-        self.runtime.lock().map_err(|err| {
-            TgTrunkError::InvalidState(format!("engine runtime mutex poisoned: {err}"))
+    fn lock_binding_state(&self) -> Result<MutexGuard<'_, BindingRuntimeState>, TgTrunkError> {
+        self.binding_state.lock().map_err(|err| {
+            TgTrunkError::InvalidState(format!("engine binding mutex poisoned: {err}"))
         })
     }
 
     fn emit(&self, event: SyncEvent) {
+        if let Some(sink) = &self.event_sink {
+            sink(&event);
+        }
         let _ = self.events.send(event);
     }
 }
@@ -2341,7 +2512,7 @@ async fn download_commit_and_cleanup<T: Transport, F: FileSystem + 'static>(
     file_size_and_mtime(&fs_adapter.absolute_path(&rel_path))
 }
 
-async fn recv_fs_event(
+pub(crate) async fn recv_fs_event(
     rx: &mut Option<tokio::sync::mpsc::Receiver<Vec<RelPath>>>,
 ) -> Option<Vec<RelPath>> {
     match rx {
@@ -2350,14 +2521,40 @@ async fn recv_fs_event(
     }
 }
 
-async fn sleep_until_opt(deadline: Option<Instant>) {
+pub(crate) async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
         Some(at) => time::sleep_until(at).await,
         None => std::future::pending().await,
     }
 }
 
-fn is_delta_message(msg: &RemoteMessage) -> bool {
+pub(crate) async fn read_and_remove_staged<T: Transport>(
+    transport: &T,
+    remote_file_id: &str,
+) -> Result<Vec<u8>, TgTrunkError> {
+    let staged_path = transport
+        .download_to_staging(remote_file_id, None, None)
+        .await?;
+    let read_res = fs::read(&staged_path).map_err(|err| {
+        TgTrunkError::Filesystem(format!(
+            "failed to read staged metadata '{}': {err}",
+            staged_path.display()
+        ))
+    });
+    let remove_res = transport.remove_staged_file(&staged_path).await;
+    if let Err(ref err) = remove_res {
+        tracing::warn!(
+            path = %staged_path.display(),
+            error = %err,
+            "failed to remove staged metadata file"
+        );
+    }
+    let bytes = read_res?;
+    remove_res?;
+    Ok(bytes)
+}
+
+pub(crate) fn is_delta_message(msg: &RemoteMessage) -> bool {
     msg.file_name
         .as_deref()
         .is_some_and(|name| name.starts_with(DELTA_PREFIX) && name.ends_with(DELTA_SUFFIX))
@@ -2386,7 +2583,7 @@ fn is_under_dir_prefix(path: &RelPath, prefixes: &[RelPath]) -> bool {
     })
 }
 
-fn empty_sha256() -> Result<Sha256Hex, TgTrunkError> {
+pub(crate) fn empty_sha256() -> Result<Sha256Hex, TgTrunkError> {
     Sha256Hex::parse(EMPTY_SHA256)
 }
 
