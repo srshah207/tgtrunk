@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, types::Type};
 use tgtrunk_model::{
     AppState, BindingId, ChannelId, ChannelRecord, DeletePolicy, DeviceId, FileEntry, LocalStore,
     MessageId, NodeId, QueueJob, QueueJobId, QueueJobKind, RelPath, SyncBinding, SyncMode,
@@ -294,10 +294,14 @@ impl WorkspaceStore for SqliteWorkspaceStore {
         let local_root = path_to_utf8(&binding.local_root)?;
         let remote_prefix = binding.remote_prefix.as_ref().map(RelPath::as_str);
         let remote_prefix_norm = remote_prefix.unwrap_or("");
-        let conn = lock_connection(&self.conn)?;
+        let mut conn = lock_connection(&self.conn)?;
+        // IMMEDIATE acquires the write lock before checking overlaps across connections.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
 
-        ensure_no_overlap(&conn, binding.channel_id, &binding.local_root, None)?;
-        conn.execute(
+        ensure_no_overlap(&tx, binding.channel_id, &binding.local_root, None)?;
+        tx.execute(
             "INSERT INTO sync_bindings (
                 binding_id, channel_id, local_root, remote_prefix, remote_prefix_norm,
                 sync_mode, delete_policy, paused, created_at
@@ -315,6 +319,7 @@ impl WorkspaceStore for SqliteWorkspaceStore {
             ],
         )
         .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
         Ok(())
     }
 
@@ -322,15 +327,18 @@ impl WorkspaceStore for SqliteWorkspaceStore {
         let local_root = path_to_utf8(&binding.local_root)?;
         let remote_prefix = binding.remote_prefix.as_ref().map(RelPath::as_str);
         let remote_prefix_norm = remote_prefix.unwrap_or("");
-        let conn = lock_connection(&self.conn)?;
+        let mut conn = lock_connection(&self.conn)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
 
         ensure_no_overlap(
-            &conn,
+            &tx,
             binding.channel_id,
             &binding.local_root,
             Some(binding.binding_id),
         )?;
-        let updated = conn
+        let updated = tx
             .execute(
                 "UPDATE sync_bindings
                  SET channel_id = ?2,
@@ -361,6 +369,7 @@ impl WorkspaceStore for SqliteWorkspaceStore {
                 binding.binding_id
             )));
         }
+        tx.commit().map_err(storage_err)?;
         Ok(())
     }
 
@@ -573,22 +582,23 @@ impl LocalStore for SqliteBindingStore {
     }
 
     fn save_app_state(&self, state: &AppState) -> Result<(), TgTrunkError> {
-        let conn = lock_connection(&self.conn)?;
-        let Some(channel_id) = self.channel_id_for_binding(&conn)? else {
+        let mut conn = lock_connection(&self.conn)?;
+        let tx = conn.transaction().map_err(storage_err)?;
+        let Some(channel_id) = self.channel_id_for_binding(&tx)? else {
             return Err(TgTrunkError::NotFound(format!(
                 "binding '{}' not found",
                 self.binding_id
             )));
         };
         // Only initialize app_state if absent so one binding never overwrites another's columns.
-        conn.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO app_state (
                 singleton_id, device_id, last_snapshot_edit_date, paused
              ) VALUES (1, ?1, 0, 0)",
             params![state.device_id.to_string()],
         )
         .map_err(storage_err)?;
-        conn.execute(
+        tx.execute(
             "UPDATE channels
              SET checkpoint_msg_id = ?2,
                  last_loro_vv = ?3,
@@ -602,11 +612,12 @@ impl LocalStore for SqliteBindingStore {
             ],
         )
         .map_err(storage_err)?;
-        conn.execute(
+        tx.execute(
             "UPDATE sync_bindings SET paused = ?2 WHERE binding_id = ?1",
             params![self.binding_id.to_string(), state.paused],
         )
         .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
         Ok(())
     }
 
@@ -1323,5 +1334,61 @@ mod tests {
                 Path::new(r"d:\photos")
             ));
         }
+    }
+
+    #[test]
+    fn create_binding_immediate_tx_rejects_concurrent_overlap() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        struct TempDb(PathBuf);
+        impl Drop for TempDb {
+            fn drop(&mut self) {
+                for suffix in ["", "-wal", "-shm"] {
+                    let mut file = self.0.as_os_str().to_os_string();
+                    file.push(suffix);
+                    let _ = std::fs::remove_file(PathBuf::from(file));
+                }
+            }
+        }
+
+        let db = TempDb(
+            std::env::temp_dir().join(format!("tgtrunk-store-race-{}.db", uuid::Uuid::new_v4())),
+        );
+        let ws = SqliteWorkspaceStore::open(&db.0).expect("open workspace store");
+        ws.upsert_channel(&sample_channel(-1001, "Photos"))
+            .expect("upsert ch");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let path_a = db.0.clone();
+        let path_b = db.0.clone();
+        let b_a = Arc::clone(&barrier);
+        let b_b = Arc::clone(&barrier);
+
+        let t1 = thread::spawn(move || {
+            let store = SqliteWorkspaceStore::open(&path_a).expect("open ws a");
+            b_a.wait();
+            store.create_binding(&sample_binding(-1001, r"D:\Photos", None))
+        });
+        let t2 = thread::spawn(move || {
+            let store = SqliteWorkspaceStore::open(&path_b).expect("open ws b");
+            b_b.wait();
+            store.create_binding(&sample_binding(-1001, r"D:\Photos\Trips", None))
+        });
+
+        let results = [t1.join().expect("join t1"), t2.join().expect("join t2")];
+        let ok_count = results.iter().filter(|res| res.is_ok()).count();
+        let overlap_err_count = results
+            .iter()
+            .filter(|res| matches!(res, Err(TgTrunkError::InvalidState(_))))
+            .count();
+        assert_eq!(ok_count, 1, "expected 1 success, got {results:?}");
+        assert_eq!(
+            overlap_err_count, 1,
+            "expected 1 overlap rejection, got {results:?}"
+        );
+        assert_eq!(ws.list_bindings().expect("list bindings").len(), 1);
+        ws.create_binding(&sample_binding(-1001, r"D:\Videos", None))
+            .expect("subsequent non-overlapping insert must succeed");
     }
 }

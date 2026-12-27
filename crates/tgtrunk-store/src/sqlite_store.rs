@@ -160,6 +160,15 @@ impl LocalStore for SqliteLocalStore {
                 if overlay.sync_root.is_none() {
                     overlay.sync_root = state.sync_root;
                 }
+                // Hide sentinel channel 0 created for pre-pairing queues/skips.
+                if overlay.channel_id == Some(ChannelId::new(DEFAULT_CHANNEL_ID))
+                    && state.channel_id.is_none()
+                {
+                    overlay.channel_id = None;
+                    overlay.checkpoint_msg_id = state.checkpoint_msg_id;
+                    overlay.last_loro_vv = state.last_loro_vv;
+                    overlay.last_snapshot_edit_date = state.last_snapshot_edit_date;
+                }
                 state = overlay;
             }
         }
@@ -169,8 +178,9 @@ impl LocalStore for SqliteLocalStore {
     fn save_app_state(&self, state: &AppState) -> Result<(), TgTrunkError> {
         let sync_root = state.sync_root.as_deref().map(path_to_utf8).transpose()?;
 
-        let conn = lock_connection(&self.conn)?;
-        conn.execute(
+        let mut conn = lock_connection(&self.conn)?;
+        let tx = conn.transaction().map_err(storage_err)?;
+        tx.execute(
             "INSERT INTO app_state (
                 singleton_id, device_id, channel_id, sync_root, checkpoint_msg_id,
                 last_loro_vv, last_snapshot_edit_date, paused
@@ -197,7 +207,7 @@ impl LocalStore for SqliteLocalStore {
 
         if let Some(channel_id) = state.channel_id {
             // Preserve existing channel title and pending_meta when syncing legacy AppState.
-            conn.execute(
+            tx.execute(
                 "INSERT INTO channels (
                     channel_id, title, checkpoint_msg_id, last_loro_vv,
                     last_snapshot_edit_date, last_seen_at
@@ -218,7 +228,7 @@ impl LocalStore for SqliteLocalStore {
 
             // Carry pending_meta written before app_state named the real channel.
             if channel_id.get() != DEFAULT_CHANNEL_ID {
-                conn.execute(
+                tx.execute(
                     "UPDATE channels
                      SET pending_meta = (
                          SELECT pending_meta FROM channels WHERE channel_id = ?1
@@ -234,26 +244,21 @@ impl LocalStore for SqliteLocalStore {
                 .map_err(storage_err)?;
             }
 
-            if let Some(primary_id) = resolve_primary_binding_id(&conn)? {
-                if let Some(root) = sync_root {
-                    conn.execute(
-                        "UPDATE sync_bindings
-                         SET channel_id = ?2, local_root = ?3, paused = ?4
-                         WHERE binding_id = ?1",
-                        params![primary_id.to_string(), channel_id.get(), root, state.paused],
-                    )
-                    .map_err(storage_err)?;
-                } else {
-                    conn.execute(
-                        "UPDATE sync_bindings
-                         SET channel_id = ?2, paused = ?3
-                         WHERE binding_id = ?1",
-                        params![primary_id.to_string(), channel_id.get(), state.paused],
-                    )
-                    .map_err(storage_err)?;
-                }
+            if let Some(primary_id) = resolve_primary_binding_id(&tx)? {
+                tx.execute(
+                    "UPDATE sync_bindings
+                     SET channel_id = ?2, local_root = ?3, paused = ?4
+                     WHERE binding_id = ?1",
+                    params![
+                        primary_id.to_string(),
+                        channel_id.get(),
+                        sync_root.unwrap_or(""),
+                        state.paused,
+                    ],
+                )
+                .map_err(storage_err)?;
             } else if let Some(root) = sync_root {
-                conn.execute(
+                tx.execute(
                     "INSERT INTO sync_bindings (
                         binding_id, channel_id, local_root, remote_prefix, remote_prefix_norm,
                         sync_mode, delete_policy, paused, created_at
@@ -264,7 +269,7 @@ impl LocalStore for SqliteLocalStore {
             }
 
             if channel_id.get() != DEFAULT_CHANNEL_ID {
-                conn.execute(
+                tx.execute(
                     "DELETE FROM channels
                      WHERE channel_id = ?1
                        AND NOT EXISTS (SELECT 1 FROM sync_bindings WHERE channel_id = ?1)",
@@ -272,7 +277,18 @@ impl LocalStore for SqliteLocalStore {
                 )
                 .map_err(storage_err)?;
             }
+        } else if let Some(primary_id) = resolve_primary_binding_id(&tx)? {
+            tx.execute(
+                "UPDATE sync_bindings SET local_root = ?2, paused = ?3 WHERE binding_id = ?1",
+                params![
+                    primary_id.to_string(),
+                    sync_root.unwrap_or(""),
+                    state.paused
+                ],
+            )
+            .map_err(storage_err)?;
         }
+        tx.commit().map_err(storage_err)?;
         Ok(())
     }
 
@@ -1322,5 +1338,78 @@ mod tests {
                 .expect("default channel still absent"),
             None
         );
+    }
+
+    #[test]
+    fn load_app_state_hides_default_channel_and_syncs_paused_when_unpaired() {
+        use crate::SqliteWorkspaceStore;
+        use tgtrunk_model::WorkspaceStore;
+
+        let db = TempDb::new();
+        let store = SqliteLocalStore::open(&db.0).expect("open local store");
+        let ws = SqliteWorkspaceStore::open(&db.0).expect("open workspace store");
+
+        let rel = RelPath::parse("notes/queued.txt").expect("valid rel path");
+        store
+            .enqueue_job(QueueJobKind::Upload, None, &rel, None)
+            .expect("enqueue job");
+
+        let dev = DeviceId::new();
+        store
+            .save_app_state(&AppState {
+                device_id: dev,
+                channel_id: None,
+                sync_root: None,
+                checkpoint_msg_id: None,
+                last_loro_vv: None,
+                last_snapshot_edit_date: 0,
+                paused: true,
+            })
+            .expect("save unpaired app state");
+
+        let loaded = store
+            .load_app_state()
+            .expect("load app state")
+            .expect("app state exists");
+        assert_eq!(loaded.device_id, dev);
+        assert_eq!(loaded.channel_id, None);
+        assert_eq!(loaded.sync_root, None);
+        assert!(loaded.paused);
+        assert!(ws.list_bindings().expect("list bindings")[0].paused);
+    }
+
+    #[test]
+    fn save_app_state_with_none_sync_root_clears_previous_local_root() {
+        let store = SqliteLocalStore::open_in_memory().expect("open in-memory store");
+        let dev = DeviceId::new();
+
+        store
+            .save_app_state(&AppState {
+                device_id: dev,
+                channel_id: Some(ChannelId::new(-1001)),
+                sync_root: Some(PathBuf::from("D:/Alpha")),
+                checkpoint_msg_id: Some(MessageId::new(10)),
+                last_loro_vv: None,
+                last_snapshot_edit_date: 100,
+                paused: false,
+            })
+            .expect("save initial state");
+        store
+            .save_app_state(&AppState {
+                device_id: dev,
+                channel_id: Some(ChannelId::new(-1001)),
+                sync_root: None,
+                checkpoint_msg_id: Some(MessageId::new(10)),
+                last_loro_vv: None,
+                last_snapshot_edit_date: 100,
+                paused: false,
+            })
+            .expect("clear sync root");
+
+        let loaded = store
+            .load_app_state()
+            .expect("load app state")
+            .expect("app state exists");
+        assert_eq!(loaded.sync_root, None);
     }
 }
