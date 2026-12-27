@@ -583,7 +583,10 @@ impl LocalStore for SqliteBindingStore {
 
     fn save_app_state(&self, state: &AppState) -> Result<(), TgTrunkError> {
         let mut conn = lock_connection(&self.conn)?;
-        let tx = conn.transaction().map_err(storage_err)?;
+        // Acquire the write lock before reading channel_id to avoid WAL upgrade SQLITE_BUSY.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
         let Some(channel_id) = self.channel_id_for_binding(&tx)? else {
             return Err(TgTrunkError::NotFound(format!(
                 "binding '{}' not found",
