@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use async_trait::async_trait;
 use tempfile::TempDir;
 use tgtrunk_model::{
-    ChannelId, ChannelSummary, Clock, MessageId, RemoteMessage, RemoteUpdate, TgTrunkError,
-    TransferProgress, Transport,
+    AccountInfo, ChannelId, ChannelSummary, Clock, MessageId, RemoteMessage, RemoteUpdate,
+    TgTrunkError, TransferProgress, Transport,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -489,6 +489,19 @@ impl Transport for FakeTransport {
 
     async fn is_premium(&self) -> Result<bool, TgTrunkError> {
         Ok(self.lock_state().is_premium)
+    }
+
+    async fn account_info(&self) -> Result<AccountInfo, TgTrunkError> {
+        Ok(AccountInfo {
+            display_name: "Test User".to_owned(),
+            phone_hint: Some("+1 •••• 0123".to_owned()),
+            username: Some("testuser".to_owned()),
+            is_premium: self.lock_state().is_premium,
+        })
+    }
+
+    async fn log_out(&self) -> Result<(), TgTrunkError> {
+        Ok(())
     }
 
     fn subscribe_updates(&self) -> broadcast::Receiver<RemoteUpdate> {

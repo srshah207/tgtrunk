@@ -42,10 +42,12 @@ use tdlib_rs::types::{
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tempfile::TempDir;
 use tgtrunk_model::TgTrunkError;
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+use tgtrunk_model::{
+    AccountInfo, MessageId, RemoteMessage, TransferProgress, strip_verbatim_prefix,
+};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tgtrunk_model::{ChannelId, ChannelSummary, RemoteUpdate, Transport};
-#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
-use tgtrunk_model::{MessageId, RemoteMessage, TransferProgress, strip_verbatim_prefix};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tokio::sync::broadcast;
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -1311,9 +1313,88 @@ impl Transport for TdlibTransport {
         Ok(me.is_premium)
     }
 
+    async fn account_info(&self) -> Result<AccountInfo, TgTrunkError> {
+        let UserEnum::User(me) = functions::get_me(self.client_id)
+            .await
+            .map_err(|err| map_tdlib_error("get_me", err))?;
+        Ok(format_account_info(
+            &me.first_name,
+            &me.last_name,
+            primary_active_username(me.usernames.as_ref()),
+            &me.phone_number,
+            me.is_premium,
+        ))
+    }
+
+    async fn log_out(&self) -> Result<(), TgTrunkError> {
+        functions::log_out(self.client_id)
+            .await
+            .map_err(|err| map_tdlib_error("log_out", err))
+    }
+
     fn subscribe_updates(&self) -> broadcast::Receiver<RemoteUpdate> {
         self.updates_tx.subscribe()
     }
+}
+
+/// Normalizes Telegram account fields and masks phone digits for UI display.
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub(crate) fn format_account_info(
+    first: &str,
+    last: &str,
+    username: Option<&str>,
+    phone: &str,
+    is_premium: bool,
+) -> AccountInfo {
+    let normalized_username = username
+        .map(|raw| raw.trim().trim_start_matches('@').trim())
+        .filter(|raw| !raw.is_empty())
+        .map(str::to_owned);
+    let display_name = match (first.trim(), last.trim()) {
+        ("", "") => normalized_username
+            .clone()
+            .unwrap_or_else(|| "Telegram user".to_owned()),
+        (f, "") => f.to_owned(),
+        ("", l) => l.to_owned(),
+        (f, l) => format!("{f} {l}"),
+    };
+    AccountInfo {
+        display_name,
+        phone_hint: mask_phone_number(phone),
+        username: normalized_username,
+        is_premium,
+    }
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn mask_phone_number(phone: &str) -> Option<String> {
+    let trimmed = phone.trim();
+    let digits: Vec<char> = trimmed.chars().filter(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    if digits.len() <= 4 {
+        return Some("••••".to_owned());
+    }
+    let tail: String = digits[digits.len() - 4..].iter().collect();
+    // Preserve up to 3 country-code digits when longer than a 10-digit local number.
+    let prefix_len = digits.len().saturating_sub(10).min(3);
+    if prefix_len == 0 {
+        return Some(format!("•••• {tail}"));
+    }
+    let prefix: String = digits[..prefix_len].iter().collect();
+    let sign = if trimmed.starts_with('+') { "+" } else { "" };
+    Some(format!("{sign}{prefix} •••• {tail}"))
+}
+
+// TDLib orders `active_usernames` with primary first; `editable_username` may be disabled.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn primary_active_username(usernames: Option<&tdlib_rs::types::Usernames>) -> Option<&str> {
+    usernames?
+        .active_usernames
+        .iter()
+        .map(String::as_str)
+        .find(|name| !name.trim().is_empty())
 }
 
 /// Decodes a 32-byte hex database key into standard base64 for TDLib without echoing secrets.
@@ -2470,5 +2551,129 @@ mod tests {
                 TgTrunkError::Transport("get_me: TDLib error 500: internal".to_owned())
             );
         }
+
+        #[test]
+        fn primary_active_username_ignores_disabled_editable_username() {
+            let usernames = tdlib_rs::types::Usernames {
+                active_usernames: vec![String::new(), "  ".to_owned(), "primary_handle".to_owned()],
+                disabled_usernames: vec!["old_handle".to_owned()],
+                editable_username: "old_handle".to_owned(),
+                collectible_usernames: Vec::new(),
+            };
+            assert_eq!(
+                primary_active_username(Some(&usernames)),
+                Some("primary_handle")
+            );
+            assert_eq!(primary_active_username(None), None);
+
+            let disabled_only = tdlib_rs::types::Usernames {
+                active_usernames: Vec::new(),
+                disabled_usernames: vec!["old_handle".to_owned()],
+                editable_username: "old_handle".to_owned(),
+                collectible_usernames: Vec::new(),
+            };
+            assert_eq!(primary_active_username(Some(&disabled_only)), None);
+        }
+    }
+
+    #[test]
+    fn account_info_formats_name_and_masks_phone() {
+        assert_eq!(
+            format_account_info(
+                " Ada ",
+                " Lovelace ",
+                Some("@adalovelace"),
+                "+15551234567",
+                true
+            ),
+            AccountInfo {
+                display_name: "Ada Lovelace".to_owned(),
+                phone_hint: Some("+1 •••• 4567".to_owned()),
+                username: Some("adalovelace".to_owned()),
+                is_premium: true,
+            }
+        );
+
+        assert_eq!(
+            format_account_info("Ada", "  ", None, "+447700900123", false),
+            AccountInfo {
+                display_name: "Ada".to_owned(),
+                phone_hint: Some("+44 •••• 0123".to_owned()),
+                username: None,
+                is_premium: false,
+            }
+        );
+
+        assert_eq!(
+            format_account_info("  ", "Lovelace", Some(" @ "), "15551234567", false),
+            AccountInfo {
+                display_name: "Lovelace".to_owned(),
+                phone_hint: Some("1 •••• 4567".to_owned()),
+                username: None,
+                is_premium: false,
+            }
+        );
+
+        assert_eq!(
+            format_account_info("", "", Some("handle"), "", false),
+            AccountInfo {
+                display_name: "handle".to_owned(),
+                phone_hint: None,
+                username: Some("handle".to_owned()),
+                is_premium: false,
+            }
+        );
+
+        assert_eq!(
+            format_account_info("  ", "  ", Some("   "), "   ", false),
+            AccountInfo {
+                display_name: "Telegram user".to_owned(),
+                phone_hint: None,
+                username: None,
+                is_premium: false,
+            }
+        );
+
+        // Short, long, symbol-only, and multi-byte inputs never panic on slice boundaries.
+        assert_eq!(
+            format_account_info("A", "", None, "+", false).phone_hint,
+            None
+        );
+        assert_eq!(
+            format_account_info("A", "", None, "1234", false)
+                .phone_hint
+                .as_deref(),
+            Some("••••")
+        );
+        assert_eq!(
+            format_account_info("A", "", None, "+12345", false)
+                .phone_hint
+                .as_deref(),
+            Some("•••• 2345")
+        );
+        assert_eq!(
+            format_account_info("A", "", None, "+123456", false)
+                .phone_hint
+                .as_deref(),
+            Some("•••• 3456")
+        );
+        assert_eq!(
+            format_account_info("A", "", None, "+1 (555) 123-4567", false)
+                .phone_hint
+                .as_deref(),
+            Some("+1 •••• 4567")
+        );
+        assert_eq!(
+            format_account_info("A", "", None, "+12345678901234", false)
+                .phone_hint
+                .as_deref(),
+            Some("+123 •••• 1234")
+        );
+        assert_eq!(
+            format_account_info("A", "", None, "é+1٥٥٥1234567", false)
+                .phone_hint
+                .as_deref(),
+            Some("•••• 4567")
+        );
     }
 }

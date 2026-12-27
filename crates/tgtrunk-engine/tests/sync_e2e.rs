@@ -138,6 +138,10 @@ impl FileSystem for VirtualSizeFs {
         self.inner.remove_file(rel_path)
     }
 
+    fn validate_rel_path(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        self.inner.validate_rel_path(rel_path)
+    }
+
     fn absolute_path(&self, rel_path: &RelPath) -> PathBuf {
         self.inner.absolute_path(rel_path)
     }
