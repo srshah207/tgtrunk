@@ -1543,14 +1543,21 @@ fn spawn_progress_reporter(
         .map(|style| style.progress_chars("█░"))
         .unwrap_or_else(|_| ProgressStyle::default_bar());
 
-        let mut bars: HashMap<String, ProgressBar> = HashMap::new();
+        let mut bars: HashMap<(BindingId, String), ProgressBar> = HashMap::new();
 
         loop {
             tokio::select! {
                 () = cancel.cancelled() => break,
                 event_res = rx.recv() => {
                     match event_res {
-                        Ok(binding_event) => render_progress_event(&multi, &spinner, &bar_style, &mut bars, binding_event.event),
+                        Ok(binding_event) => render_progress_event(
+                            &multi,
+                            &spinner,
+                            &bar_style,
+                            &mut bars,
+                            binding_event.binding_id,
+                            binding_event.event,
+                        ),
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             let _ = multi.println(format!("progress lagged: dropped {skipped} events"));
                         }
@@ -1561,7 +1568,14 @@ fn spawn_progress_reporter(
         }
 
         while let Ok(binding_event) = rx.try_recv() {
-            render_progress_event(&multi, &spinner, &bar_style, &mut bars, binding_event.event);
+            render_progress_event(
+                &multi,
+                &spinner,
+                &bar_style,
+                &mut bars,
+                binding_event.binding_id,
+                binding_event.event,
+            );
         }
         for (_, bar) in bars.drain() {
             bar.finish_and_clear();
@@ -1574,7 +1588,8 @@ fn render_progress_event(
     multi: &MultiProgress,
     spinner: &ProgressBar,
     bar_style: &ProgressStyle,
-    bars: &mut HashMap<String, ProgressBar>,
+    bars: &mut HashMap<(BindingId, String), ProgressBar>,
+    binding_id: BindingId,
     event: SyncEvent,
 ) {
     match event {
@@ -1584,24 +1599,25 @@ fn render_progress_event(
             done,
             total,
         } => {
-            let key = rel_path.as_str().to_owned();
-            let bar = bars.entry(key.clone()).or_insert_with(|| {
+            let display_name = rel_path.as_str().to_owned();
+            let key = (binding_id, display_name.clone());
+            let bar = bars.entry(key).or_insert_with(|| {
                 let pb = multi.add(ProgressBar::new(total));
                 pb.set_style(bar_style.clone());
-                pb.set_message(key);
+                pb.set_message(display_name);
                 pb
             });
             bar.set_length(total);
             bar.set_position(done);
         }
         SyncEvent::Uploaded { rel_path, msg_id } => {
-            if let Some(bar) = bars.remove(rel_path.as_str()) {
+            if let Some(bar) = bars.remove(&(binding_id, rel_path.as_str().to_owned())) {
                 bar.finish_and_clear();
             }
             let _ = multi.println(format!("uploaded {rel_path} (#{msg_id})"));
         }
         SyncEvent::Downloaded { rel_path, msg_id } => {
-            if let Some(bar) = bars.remove(rel_path.as_str()) {
+            if let Some(bar) = bars.remove(&(binding_id, rel_path.as_str().to_owned())) {
                 bar.finish_and_clear();
             }
             let _ = multi.println(format!("downloaded {rel_path} (#{msg_id})"));
@@ -1954,5 +1970,75 @@ mod tests {
                 .command,
             Some(Command::Status)
         );
+    }
+
+    #[test]
+    fn render_progress_event_keeps_independent_bars_per_binding_for_same_path() {
+        let multi = MultiProgress::with_draw_target(indicatif::ProgressDrawTarget::hidden());
+        let spinner = multi.add(ProgressBar::hidden());
+        let bar_style = ProgressStyle::default_bar();
+        let mut bars: HashMap<(BindingId, String), ProgressBar> = HashMap::new();
+
+        let binding_a = BindingId::new();
+        let binding_b = BindingId::new();
+        let rel = tgtrunk_model::RelPath::parse("notes.txt").expect("valid rel path");
+        let key_a = (binding_a, "notes.txt".to_owned());
+        let key_b = (binding_b, "notes.txt".to_owned());
+
+        render_progress_event(
+            &multi,
+            &spinner,
+            &bar_style,
+            &mut bars,
+            binding_a,
+            SyncEvent::Progress {
+                rel_path: rel.clone(),
+                done: 10,
+                total: 100,
+            },
+        );
+        render_progress_event(
+            &multi,
+            &spinner,
+            &bar_style,
+            &mut bars,
+            binding_b,
+            SyncEvent::Progress {
+                rel_path: rel.clone(),
+                done: 50,
+                total: 200,
+            },
+        );
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[&key_a].position(), 10);
+        assert_eq!(bars[&key_b].position(), 50);
+
+        render_progress_event(
+            &multi,
+            &spinner,
+            &bar_style,
+            &mut bars,
+            binding_a,
+            SyncEvent::Uploaded {
+                rel_path: rel.clone(),
+                msg_id: MessageId::new(1),
+            },
+        );
+        assert_eq!(bars.len(), 1);
+        assert!(!bars.contains_key(&key_a));
+        assert_eq!(bars[&key_b].position(), 50);
+
+        render_progress_event(
+            &multi,
+            &spinner,
+            &bar_style,
+            &mut bars,
+            binding_b,
+            SyncEvent::Downloaded {
+                rel_path: rel,
+                msg_id: MessageId::new(2),
+            },
+        );
+        assert!(bars.is_empty());
     }
 }

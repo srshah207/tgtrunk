@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 const BACKUP_DIR_NAME: &str = ".tgtrunk-update-backup";
+const BACKUP_MARKER_FILE: &str = ".tgtrunk-backup";
 const STAGED_DIR_NAME: &str = ".tgtrunk-update-staged";
 
 /// Metadata for a newer platform release bundle published on GitHub Releases.
@@ -294,6 +295,7 @@ pub fn swap_install_dir_with_backup(
         )
     })?;
     if backup_dir.exists() {
+        ensure_owned_backup_dir(backup_dir)?;
         fs::remove_dir_all(backup_dir)
             .with_context(|| format!("failed to clear old backup '{}'", backup_dir.display()))?;
     }
@@ -303,6 +305,10 @@ pub fn swap_install_dir_with_backup(
             backup_dir.display()
         )
     })?;
+    // Mark ownership so future swaps/cleanups never delete an unrelated sibling .bak folder.
+    let marker_path = backup_dir.join(BACKUP_MARKER_FILE);
+    fs::write(&marker_path, b"tgtrunk-backup\n")
+        .with_context(|| format!("failed to write backup marker '{}'", marker_path.display()))?;
 
     if let Err(err) =
         replace_files_with_rollback(install_dir, staged_dir, backup_dir, &bundle_files)
@@ -320,6 +326,7 @@ pub fn cleanup_backup_if_healthy(backup_dir: &Path) -> Result<()> {
     if !backup_dir.exists() {
         return Ok(());
     }
+    ensure_owned_backup_dir(backup_dir)?;
     fs::remove_dir_all(backup_dir)
         .with_context(|| format!("failed to remove update backup '{}'", backup_dir.display()))
 }
@@ -329,7 +336,16 @@ pub fn rollback_from_backup(install_dir: &Path, backup_dir: &Path) -> Result<()>
     if !backup_dir.is_dir() {
         bail!("no update backup found at '{}'", backup_dir.display());
     }
-    let backup_files = validate_and_list_bundle(backup_dir)?;
+    if !backup_dir.join(BACKUP_MARKER_FILE).is_file() {
+        bail!(
+            "refusing to roll back from '{}': missing {BACKUP_MARKER_FILE} marker",
+            backup_dir.display()
+        );
+    }
+    let backup_files: Vec<OsString> = validate_and_list_bundle(backup_dir)?
+        .into_iter()
+        .filter(|name| name != BACKUP_MARKER_FILE)
+        .collect();
     // Move active files aside so Windows NTFS allows replacing a running executable.
     let discard_dir = tempfile::Builder::new()
         .prefix(".tgtrunk-rollback-")
@@ -339,6 +355,29 @@ pub fn rollback_from_backup(install_dir: &Path, backup_dir: &Path) -> Result<()>
     replace_files_with_rollback(install_dir, backup_dir, discard_dir.path(), &backup_files)?;
     let _ = fs::remove_dir_all(backup_dir);
     Ok(())
+}
+
+fn ensure_owned_backup_dir(backup_dir: &Path) -> Result<()> {
+    if backup_dir.join(BACKUP_MARKER_FILE).is_file() {
+        return Ok(());
+    }
+    let is_empty = backup_dir.is_dir()
+        && fs::read_dir(backup_dir)
+            .with_context(|| {
+                format!(
+                    "failed to inspect backup directory '{}'",
+                    backup_dir.display()
+                )
+            })?
+            .next()
+            .is_none();
+    if is_empty {
+        return Ok(());
+    }
+    bail!(
+        "refusing to remove '{}': missing {BACKUP_MARKER_FILE} marker",
+        backup_dir.display()
+    );
 }
 
 fn verify_and_extract_bundle(
@@ -777,5 +816,75 @@ mod tests {
             err.to_string().contains("dangling symlink"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn backup_marker_protects_unowned_backup_dir_from_swap_cleanup_and_rollback() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let install_dir = root.path().join("install");
+        let staged_dir = root.path().join("staged");
+        let backup_dir = backup_dir_for(&install_dir);
+        fs::create_dir_all(&install_dir).expect("create install dir");
+        fs::create_dir_all(&staged_dir).expect("create staged dir");
+        fs::create_dir_all(&backup_dir).expect("create unowned backup dir");
+
+        seed_install(&install_dir, b"old-exe", b"old-tdlib");
+        seed_install(&staged_dir, b"new-exe", b"new-tdlib");
+        let user_file = backup_dir.join("user-file.txt");
+        fs::write(&user_file, b"keep me").expect("write unrelated user file");
+
+        let swap_err = swap_install_dir_with_backup(&install_dir, &staged_dir, &backup_dir)
+            .expect_err("swap must refuse to remove unowned backup dir");
+        assert!(
+            swap_err.to_string().contains(".tgtrunk-backup"),
+            "unexpected swap error: {swap_err}"
+        );
+        assert_eq!(
+            fs::read(&user_file).expect("user file preserved"),
+            b"keep me"
+        );
+        assert_eq!(
+            fs::read(install_dir.join(executable_name())).expect("install exe untouched"),
+            b"old-exe"
+        );
+        assert!(staged_dir.exists(), "staged dir untouched on refusal");
+
+        let cleanup_err = cleanup_backup_if_healthy(&backup_dir)
+            .expect_err("cleanup must refuse to remove unowned backup dir");
+        assert!(
+            cleanup_err.to_string().contains(".tgtrunk-backup"),
+            "unexpected cleanup error: {cleanup_err}"
+        );
+        assert_eq!(
+            fs::read(&user_file).expect("user file preserved"),
+            b"keep me"
+        );
+
+        let rollback_err = rollback_from_backup(&install_dir, &backup_dir)
+            .expect_err("rollback must refuse unowned backup dir");
+        assert!(
+            rollback_err.to_string().contains(".tgtrunk-backup"),
+            "unexpected rollback error: {rollback_err}"
+        );
+        assert_eq!(
+            fs::read(&user_file).expect("user file preserved"),
+            b"keep me"
+        );
+
+        // An empty sibling dir without the marker is safe to replace and gets marked.
+        fs::remove_file(&user_file).expect("remove user file");
+        swap_install_dir_with_backup(&install_dir, &staged_dir, &backup_dir)
+            .expect("swap into empty backup dir must succeed");
+        assert!(
+            backup_dir.join(".tgtrunk-backup").is_file(),
+            "swap must write .tgtrunk-backup marker"
+        );
+
+        rollback_from_backup(&install_dir, &backup_dir).expect("rollback with marker must succeed");
+        assert!(
+            !install_dir.join(".tgtrunk-backup").exists(),
+            "rollback must not copy .tgtrunk-backup marker into install_dir"
+        );
+        assert!(!backup_dir.exists());
     }
 }
