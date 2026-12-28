@@ -1,36 +1,44 @@
-//! Modular `ratatui` terminal shell, panic-safe terminal guard, and async event loop.
+//! Modular `ratatui` terminal shell, panic-safe terminal guard, and live N:M event loop.
 
 pub mod actions;
+mod actions_exec;
 pub mod activity;
 pub mod add_folder;
 mod add_folder_render;
+mod backend;
+mod backend_tasks;
+mod dispatch;
 pub mod files;
 pub mod folders;
+mod messages;
 pub mod onboarding;
+mod runtime;
 pub mod settings;
 mod settings_panels;
 pub mod state;
 #[cfg(test)]
 mod test_helpers;
 #[cfg(test)]
+mod test_runtime;
+#[cfg(test)]
 mod test_screens_late;
 #[cfg(test)]
 mod test_settings;
 pub mod theme;
-mod transitional;
 pub mod widgets;
 
 use std::future::poll_fn;
 use std::io::{self, IsTerminal};
+use std::path::Path;
 use std::pin::Pin;
-use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
+    EventStream, KeyEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -39,25 +47,31 @@ use crossterm::terminal::{
 use futures_core::Stream;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use tgtrunk_engine::{SyncSummary, TgTrunkEngine};
-use tgtrunk_model::{
-    BindingEvent, BindingId, ChannelId, Clock, FileSystem, LocalStore, MetadataStore, TgTrunkError,
-    Transport,
-};
-use tokio::sync::{broadcast, mpsc};
+use tgtrunk_model::{DeviceId, TgTrunkError, Transport, UiPreferences, WorkspaceStore};
+use tgtrunk_store::SqliteWorkspaceStore;
+use tokio::sync::mpsc;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
-use self::state::{AppState, HitRegistry, HitTarget};
+use crate::release_updater;
+
+use self::actions::Action;
+use self::actions_exec::dispatch_action;
+use self::backend::RuntimeMsg;
+use self::dispatch::handle_key_event;
+use self::messages::apply_runtime_msg;
+use self::onboarding::{AuthSubStep, OnboardingState};
+use self::runtime::{LiveContext, UiViews, handle_mouse_event, render_screen};
+use self::settings::TechnicalPaths;
+use self::state::{ActiveScreen, AppState, HitRegistry, UpdateViewState};
 use self::theme::{ThemeTokens, detect_term_profile};
-use self::transitional::{render_transitional_dashboard, status_from_engine, sync_first_status};
 
 const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-const WATCH_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const RUNTIME_MSG_CAPACITY: usize = 128;
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INSTALLED: Once = Once::new();
 
-fn now_unix() -> i64 {
+pub(crate) fn now_unix() -> i64 {
     i64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -65,6 +79,52 @@ fn now_unix() -> i64 {
             .as_secs(),
     )
     .unwrap_or(i64::MAX)
+}
+
+/// Detects whether the app launched into a different version than previously recorded.
+pub fn detect_post_update_state(prefs: &UiPreferences, current_version: &str) -> UpdateViewState {
+    match prefs.last_seen_version.as_deref() {
+        Some(prev) if !prev.trim().is_empty() && prev != current_version => {
+            UpdateViewState::AfterUpdate {
+                version: current_version.to_owned(),
+                notes: String::new(),
+                previous_version: Some(prev.to_owned()),
+            }
+        }
+        _ => UpdateViewState::Idle,
+    }
+}
+
+/// Records `current_version` as seen, returning `true` if `prefs` changed.
+pub fn mark_version_seen(prefs: &mut UiPreferences, current_version: &str) -> bool {
+    if prefs.last_seen_version.as_deref() == Some(current_version) {
+        return false;
+    }
+    prefs.last_seen_version = Some(current_version.to_owned());
+    true
+}
+
+/// Logs out the Telegram session while leaving keychain API credentials and `local.db` intact.
+pub async fn sign_out_action<T: Transport + ?Sized>(
+    transport: &T,
+    state: &mut AppState,
+    onboarding: &mut OnboardingState,
+    now: i64,
+) -> Result<(), TgTrunkError> {
+    transport.log_out().await?;
+    state.account_info = None;
+    state.online = false;
+    state.previous_screen = state.screen;
+    state.screen = ActiveScreen::Onboarding;
+    state.onboarding_step = 2;
+    onboarding.step = 2;
+    onboarding.auth_step = AuthSubStep::Phone;
+    onboarding.auth_attempts = 0;
+    onboarding.auth_error = None;
+    onboarding.code.reset();
+    onboarding.password.reset();
+    state.record_notice("Signed out; API keys and folders kept safe", now);
+    Ok(())
 }
 
 fn restore_terminal() {
@@ -119,126 +179,127 @@ async fn next_terminal_event(stream: &mut EventStream) -> Option<io::Result<Even
     poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
 }
 
-/// Transitional single-binding dashboard kept until Task 11 wires `MultiBindingCoordinator`.
-pub async fn run_tui<T, M, L, F, C>(
-    engine: TgTrunkEngine<T, M, L, F, C>,
+fn backup_exists() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(release_updater::backup_dir_for))
+        .is_some_and(|dir| dir.join(".tgtrunk-backup").is_file())
+}
+
+/// Runs the live N:M dashboard, booting immediately from cached `local.db` before connecting TDLib.
+pub async fn run_tui_live(
+    data_dir: &Path,
+    has_credentials: bool,
     cancel: CancellationToken,
-) -> anyhow::Result<()>
-where
-    T: Transport + 'static,
-    M: MetadataStore + 'static,
-    L: LocalStore + 'static,
-    F: FileSystem + 'static,
-    C: Clock + 'static,
-{
+) -> anyhow::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("interactive dashboard requires a TTY; use `tgtrunk sync`, `watch`, or `status`");
     }
-    let initial = engine
-        .status()
-        .context("failed to read local TgTrunk status")?;
-    let is_configured = initial.channel_id.is_some() && initial.sync_root.is_some();
-    let (binding_id, channel_id) = (
-        BindingId::new(),
-        initial.channel_id.unwrap_or(ChannelId::new(0)),
+    let db_path = crate::local_db_path(data_dir);
+    let ws = Arc::new(
+        SqliteWorkspaceStore::open(&db_path)
+            .with_context(|| format!("failed to open '{}'", db_path.display()))?,
     );
+    let device_id = match ws.load_device_id().context("failed to load device ID")? {
+        Some(id) => id,
+        None => {
+            let id = DeviceId::new();
+            let _ = ws.save_device_id(id);
+            id
+        }
+    };
+    let current_version = env!("CARGO_PKG_VERSION");
+    let mut prefs = ws.load_ui_preferences().unwrap_or_default();
+    let mut update_state = detect_post_update_state(&prefs, current_version);
+    if let UpdateViewState::AfterUpdate {
+        previous_version, ..
+    } = &mut update_state
+        && !backup_exists()
+    {
+        *previous_version = None;
+    }
+    if mark_version_seen(&mut prefs, current_version) {
+        let _ = ws.save_ui_preferences(&prefs);
+    }
+    let (msg_tx, mut msg_rx) = mpsc::channel::<RuntimeMsg>(RUNTIME_MSG_CAPACITY);
     let mut state = AppState {
-        online: is_configured,
+        preferences: prefs,
+        update_state,
         ..AppState::new()
     };
-    state.bindings.push(status_from_engine(binding_id, initial));
-    if !is_configured {
-        state.record_warning(
-            "not configured; run `tgtrunk login`, `tgtrunk channel`, and `tgtrunk init <folder>`",
-            now_unix(),
-        );
-    }
+    let tech = TechnicalPaths {
+        data_dir: data_dir.to_path_buf(),
+        db_path,
+        log_path: data_dir.join("tgtrunk.log"),
+        device_id: Some(device_id),
+        tdlib_cache_bytes: 0,
+    };
+    let mut views = UiViews::new(&state, tech);
     let theme = ThemeTokens::from_preferences(&state.preferences, detect_term_profile());
-    let mut events_rx = engine.subscribe();
-    let mut events_open = true;
-    let (sync_tx, mut sync_rx) = mpsc::channel::<Result<SyncSummary, TgTrunkError>>(4);
-    let mut sync_active = false;
-    let mut hits = HitRegistry::default();
+    let mut ctx = LiveContext {
+        data_dir: data_dir.to_path_buf(),
+        ws,
+        transport: None,
+        coordinator: None,
+        watch_cancel: None,
+        app_cancel: cancel.clone(),
+        msg_tx: msg_tx.clone(),
+        channels: Vec::new(),
+        theme,
+        signing_out: false,
+        pending_add_after_channel: false,
+        current_version,
+    };
+    ctx.reload_cached(&mut state, &mut views);
+    state.screen = if has_credentials && !state.bindings.is_empty() {
+        ActiveScreen::Files
+    } else {
+        ActiveScreen::Onboarding
+    };
     let (_guard, mut terminal) =
         TerminalGuard::enter().context("failed to initialize terminal dashboard")?;
-    let watch_task = is_configured.then(|| {
-        let (eng, tok) = (engine.clone(), cancel.child_token());
-        tokio::spawn(async move {
-            if let Err(err) = eng.watch(tok).await {
-                tracing::warn!(error = %err, "dashboard watch loop exited");
-            }
-        })
-    });
+    let mut hits = HitRegistry::default();
     let mut status_tick = time::interval(STATUS_REFRESH_INTERVAL);
     status_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut event_stream = EventStream::new();
-    // Paint first frame immediately before awaiting background network updates.
-    terminal.draw(|f| render_transitional_dashboard(f, &state, &theme, &mut hits))?;
+    // Paint cached DB immediately before awaiting TDLib startup or GitHub release checks.
+    terminal.draw(|f| render_screen(f, &state, &mut views, &ctx.theme, &mut hits, now_unix()))?;
+    if has_credentials {
+        backend::spawn_tdlib_connect(data_dir.to_path_buf(), msg_tx.clone(), cancel.child_token());
+    }
+    backend::spawn_update_check(current_version.to_owned(), msg_tx);
     loop {
         tokio::select! {
             () = cancel.cancelled() => break,
-            ev = events_rx.recv(), if events_open => match ev {
-                Ok(event) => state.apply_binding_event(&BindingEvent { binding_id, channel_id, event }, now_unix()),
-                Err(broadcast::error::RecvError::Lagged(n)) => state.record_notice(format!("dropped {n} dashboard events"), now_unix()),
-                Err(broadcast::error::RecvError::Closed) => events_open = false,
-            },
-            Some(res) = sync_rx.recv() => {
-                sync_active = false;
-                state.clear_binding_activity(binding_id);
-                match res {
-                    Ok(s) => state.record_notice(format!("sync done: +{} up, +{} down, {} blocked", s.uploaded, s.downloaded, s.blocked_deletes), now_unix()),
-                    Err(err) => state.record_warning(format!("sync failed: {err}"), now_unix()),
-                }
-                if let Ok(st) = engine.status() { sync_first_status(&mut state, binding_id, st); }
-            }
-            _ = status_tick.tick() => { if let Ok(st) = engine.status() { sync_first_status(&mut state, binding_id, st); } }
+            Some(msg) = msg_rx.recv() => apply_runtime_msg(msg, &mut state, &mut views, &mut ctx),
+            _ = status_tick.tick() => dispatch_action(Action::Tick, &mut state, &mut views, &mut ctx).await,
             event_res = next_terminal_event(&mut event_stream) => match event_res {
-                Some(Ok(ev)) => match ev {
-                    Event::Key(k) if k.kind == KeyEventKind::Press => match k.code {
-                        KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => { cancel.cancel(); break; }
-                        KeyCode::Char('q') | KeyCode::Esc => { cancel.cancel(); break; }
-                        KeyCode::Char('p') => {
-                            let target = !state.all_paused();
-                            match engine.set_paused(target) {
-                                Ok(()) => { if let Some(s) = state.bindings.first_mut() { s.binding.paused = target; } state.record_notice(if target { "sync paused" } else { "sync resumed" }, now_unix()); }
-                                Err(err) => state.record_warning(format!("failed to update pause state: {err}"), now_unix()),
-                            }
-                        }
-                        KeyCode::Char('s') if !is_configured => state.record_warning("configure channel and folder before syncing", now_unix()),
-                        KeyCode::Char('s') if state.all_paused() => state.record_notice("sync is paused; press [p] to resume", now_unix()),
-                        KeyCode::Char('s') if !sync_active => {
-                            sync_active = true;
-                            if let Some(s) = state.bindings.first_mut() { s.sync_in_flight = true; }
-                            let (eng, tx) = (engine.clone(), sync_tx.clone());
-                            tokio::spawn(async move { let _ = tx.send(eng.sync_once().await).await; });
-                        }
-                        KeyCode::Char('k') | KeyCode::Up => state.scroll_up(),
-                        KeyCode::Char('j') | KeyCode::Down => state.scroll_down(),
-                        _ => {}
-                    },
-                    Event::Mouse(m) if matches!(m.kind, MouseEventKind::Down(_)) => {
-                        if let Some(HitTarget::NavItem(screen)) = hits.hit_test(m.column, m.row)
-                            && state.screen != *screen
-                        {
-                            state.previous_screen = state.screen;
-                            state.screen = *screen;
-                        }
+                Some(Ok(Event::Key(k))) if k.kind == KeyEventKind::Press => {
+                    if let Some(act) = handle_key_event(k, &mut state, &mut views, &mut ctx) {
+                        dispatch_action(act, &mut state, &mut views, &mut ctx).await;
                     }
-                    Event::Paste(text) => state.search_query.push_str(text.trim()),
-                    Event::Resize(_, _) => {}
-                    _ => {}
-                },
-                Some(Err(err)) => {
-                    state.record_warning(format!("terminal input error: {err}"), now_unix());
                 }
+                Some(Ok(Event::Mouse(m))) => {
+                    if let Some(act) = handle_mouse_event(m, &hits) {
+                        dispatch_action(act, &mut state, &mut views, &mut ctx).await;
+                    }
+                }
+                Some(Ok(Event::Paste(text))) => state.search_query.push_str(text.trim()),
+                Some(Ok(Event::Resize(_, _))) => {}
+                Some(Err(err)) => state.record_warning(format!("Terminal input error: {err}"), now_unix()),
                 None => break,
+                _ => {}
             },
         }
-        terminal.draw(|f| render_transitional_dashboard(f, &state, &theme, &mut hits))?;
+        if cancel.is_cancelled() {
+            break;
+        }
+        terminal
+            .draw(|f| render_screen(f, &state, &mut views, &ctx.theme, &mut hits, now_unix()))?;
+    }
+    if let Some(wc) = ctx.watch_cancel.take() {
+        wc.cancel();
     }
     cancel.cancel();
-    if let Some(t) = watch_task {
-        let _ = time::timeout(WATCH_SHUTDOWN_TIMEOUT, t).await;
-    }
     Ok(())
 }

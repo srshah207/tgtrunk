@@ -73,6 +73,8 @@ const TDLIB_DOWNLOAD_PRIORITY_MAX: i32 = 32;
 const TDLIB_NOT_FOUND_CODE: i32 = 404;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 const TDLIB_LOG_MAX_BYTES: i64 = 10 * 1024 * 1024;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+const LOG_OUT_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
 // `tdlib-rs` deserializes 15 KiB `Update`/`Chat` enums with ~225 KiB debug frames; match Unix 8 MiB stack.
@@ -1029,6 +1031,42 @@ fn update_cached_auth(slot: &Arc<Mutex<Option<AuthorizationState>>>, state: Auth
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn wait_for_auth_closed(
+    mut auth_rx: broadcast::Receiver<AuthorizationState>,
+    current_auth: &Arc<Mutex<Option<AuthorizationState>>>,
+    timeout: Duration,
+) -> Result<(), TgTrunkError> {
+    let is_cached_closed = || {
+        current_auth
+            .lock()
+            .ok()
+            .is_some_and(|g| matches!(&*g, Some(AuthorizationState::Closed)))
+    };
+    if is_cached_closed() {
+        return Ok(());
+    }
+    let wait = async {
+        loop {
+            match auth_rx.recv().await {
+                Ok(AuthorizationState::Closed) => return Ok(()),
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if is_cached_closed() {
+                        return Ok(());
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+            }
+        }
+    };
+    tokio::time::timeout(timeout, wait).await.map_err(|_| {
+        TgTrunkError::Transport(
+            "timed out waiting for TDLib AuthorizationState::Closed after log_out".to_owned(),
+        )
+    })?
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[async_trait]
 impl Transport for TdlibTransport {
     async fn auth_login(&self) -> Result<(), TgTrunkError> {
@@ -1327,9 +1365,19 @@ impl Transport for TdlibTransport {
     }
 
     async fn log_out(&self) -> Result<(), TgTrunkError> {
+        // Subscribe before calling log_out so AuthorizationState::Closed cannot race past us.
+        let auth_rx = self.auth_tx.subscribe();
+        if matches!(self.authorization_state(), Some(AuthorizationState::Closed)) {
+            stop_active_recv_thread();
+            return Ok(());
+        }
         functions::log_out(self.client_id)
             .await
-            .map_err(|err| map_tdlib_error("log_out", err))
+            .map_err(|err| map_tdlib_error("log_out", err))?;
+        wait_for_auth_closed(auth_rx, &self.current_auth, LOG_OUT_CLOSE_TIMEOUT).await?;
+        // Join the exited receive thread so reopening db_dir cannot collide with this instance.
+        stop_active_recv_thread();
+        Ok(())
     }
 
     fn subscribe_updates(&self) -> broadcast::Receiver<RemoteUpdate> {
@@ -2675,5 +2723,48 @@ mod tests {
                 .as_deref(),
             Some("•••• 4567")
         );
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn wait_for_auth_closed_handles_closed_lagged_and_timeout() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let (tx, rx) = broadcast::channel::<AuthorizationState>(4);
+            let cached = Arc::new(Mutex::new(None));
+            let tx_send = tx.clone();
+            tokio::spawn(async move {
+                let _ = tx_send.send(AuthorizationState::Closing);
+                let _ = tx_send.send(AuthorizationState::Closed);
+            });
+            wait_for_auth_closed(rx, &cached, Duration::from_millis(200))
+                .await
+                .expect("should observe Closed");
+
+            let (_tx2, rx2) = broadcast::channel::<AuthorizationState>(4);
+            let err = wait_for_auth_closed(rx2, &cached, Duration::from_millis(30))
+                .await
+                .expect_err("should time out when Closed never arrives");
+            assert!(err.to_string().contains("timed out"));
+
+            // Lagged receiver still completes when cached state recorded Closed.
+            let (tx3, rx3) = broadcast::channel::<AuthorizationState>(1);
+            let cached_closed = Arc::new(Mutex::new(Some(AuthorizationState::Closed)));
+            let _ = tx3.send(AuthorizationState::Closing);
+            let _ = tx3.send(AuthorizationState::Closed);
+            wait_for_auth_closed(rx3, &cached_closed, Duration::from_millis(200))
+                .await
+                .expect("should observe cached Closed after lag");
+
+            // Dropped sender ends wait cleanly because the receive loop exited.
+            let (tx4, rx4) = broadcast::channel::<AuthorizationState>(1);
+            drop(tx4);
+            wait_for_auth_closed(rx4, &cached, Duration::from_millis(200))
+                .await
+                .expect("closed channel should resolve");
+        });
     }
 }

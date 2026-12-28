@@ -15,7 +15,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use indicatif::{HumanBytes, MultiProgress, ProgressBar, ProgressStyle};
 use tgtrunk_engine::SyncSummary;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-use tgtrunk_engine::{EngineConfig, MultiBindingCoordinator, TgTrunkEngine};
+use tgtrunk_engine::{EngineConfig, MultiBindingCoordinator};
 use tgtrunk_fs::{EchoGuard, LocalFs};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tgtrunk_meta::LoroMetadataStore;
@@ -597,43 +597,6 @@ async fn start_authorized_transport(
             Err(err).context("Telegram session is not authorized; run `tgtrunk login` first")
         }
     }
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-async fn build_configured_engine(
-    data_dir: &Path,
-) -> Result<TgTrunkEngine<TdlibTransport, LoroMetadataStore, SqliteLocalStore, LocalFs, SystemClock>>
-{
-    let store = SqliteLocalStore::open(&local_db_path(data_dir))
-        .with_context(|| format!("failed to open '{}'", local_db_path(data_dir).display()))?;
-    let state = store
-        .load_app_state()
-        .context("failed to load local device state")?
-        .context(
-            "device not initialized; run `tgtrunk login`, `tgtrunk channel`, and `tgtrunk init <folder>`",
-        )?;
-    if state.channel_id.is_none() {
-        bail!("no sync channel selected; run `tgtrunk channel` first");
-    }
-    let sync_root = state
-        .sync_root
-        .clone()
-        .context("no local sync folder configured; run `tgtrunk init <folder>` first")?;
-
-    let secrets = KeyringSecretStore::new(KEYRING_SERVICE);
-    let transport = start_authorized_transport(&secrets, data_dir).await?;
-
-    let meta = LoroMetadataStore::new(peer_id_from_device(state.device_id))
-        .context("failed to initialize CRDT metadata store")?;
-    let fs_adapter = LocalFs::new(sync_root, Arc::new(EchoGuard::new()));
-    Ok(TgTrunkEngine::new(
-        transport,
-        meta,
-        store,
-        fs_adapter,
-        SystemClock,
-        EngineConfig::default(),
-    ))
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -1382,12 +1345,10 @@ async fn run_tui_command(data_dir: &Path) -> Result<()> {
     if !is_interactive_tty() {
         bail!("interactive dashboard requires a TTY; use `tgtrunk sync`, `watch`, or `status`");
     }
-    if !ensure_setup_ready(data_dir).await? {
-        return Ok(());
-    }
-    let engine = build_configured_engine(data_dir).await?;
+    let secrets = KeyringSecretStore::new(KEYRING_SERVICE);
+    let has_creds = has_stored_credentials(&secrets).unwrap_or(false);
     let cancel = CancellationToken::new();
-    tui::run_tui(engine, cancel).await
+    tui::run_tui_live(data_dir, has_creds, cancel).await
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]

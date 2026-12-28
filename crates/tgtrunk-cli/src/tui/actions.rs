@@ -231,14 +231,6 @@ impl AppState {
             .find(|s| s.binding.binding_id == id)
     }
 
-    pub fn scroll_up(&mut self) {
-        self.scroll_offset = (self.scroll_offset + 1).min(self.events.len().saturating_sub(1));
-    }
-
-    pub fn scroll_down(&mut self) {
-        self.scroll_offset = self.scroll_offset.saturating_sub(1);
-    }
-
     pub fn record_notice(&mut self, message: impl Into<String>, now_unix: i64) {
         self.push_log(message.into(), TimelineTone::Neutral, now_unix, false);
     }
@@ -248,14 +240,9 @@ impl AppState {
     }
 
     fn push_log(&mut self, message: String, tone: TimelineTone, now_unix: i64, warn: bool) {
-        let line = if warn {
+        if warn {
             push_bounded(&mut self.warnings, message.clone(), MAX_WARNINGS);
-            format!("[WARN] {message}")
-        } else {
-            message.clone()
-        };
-        push_bounded(&mut self.events, line, MAX_EVENTS);
-        self.scroll_offset = self.scroll_offset.min(self.events.len().saturating_sub(1));
+        }
         push_bounded(
             &mut self.timeline,
             TimelineEntry {
@@ -338,7 +325,7 @@ mod tests {
             )
         };
         emit(&mut state, SyncEvent::Started);
-        assert!(state.any_sync_in_flight() && state.events.is_empty());
+        assert!(state.any_sync_in_flight() && state.timeline.is_empty());
         emit(
             &mut state,
             SyncEvent::Progress {
@@ -371,9 +358,5 @@ mod tests {
             },
         );
         assert_eq!(state.attention_count(), 4);
-        state.scroll_up();
-        assert_eq!(state.scroll_offset, 1);
-        state.scroll_down();
-        assert_eq!(state.scroll_offset, 0);
     }
 }

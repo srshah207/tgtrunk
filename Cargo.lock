@@ -4602,6 +4602,7 @@ name = "tgtrunk-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "cliclack",
  "crossterm",

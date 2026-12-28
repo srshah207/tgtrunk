@@ -1,7 +1,7 @@
 # Rust & Workspace Rules
 
 ## Crate Boundaries (Strict Acyclic DAG)
-- Root kernel `tgtrunk-model` holds pure domain types, `CaptionV1`, `SyncEvent`, `TgTrunkError`, and port traits (`Transport`, `MetadataStore`, `LocalStore`, `FileSystem`, `SecretStore`, `Clock`). Zero I/O dependencies.
+- Root kernel `tgtrunk-model` holds pure domain types, `CaptionV1`, `SyncEvent`, `TgTrunkError`, and port traits (`Transport`, `MetadataStore`, `LocalStore`, `WorkspaceStore`, `FileSystem`, `SecretStore`, `Clock`). Zero I/O dependencies.
 - Leaf adapters (`tgtrunk-meta`, `tgtrunk-store`, `tgtrunk-fs`, `tgtrunk-secrets`, `tgtrunk-transport-tdlib`) and the pure planner (`tgtrunk-sync`) depend on `tgtrunk-model` only — never on each other or on `tgtrunk-engine`.
 - `tgtrunk-engine` wires the ports into one deep module consumed by `tgtrunk-cli` (M1), `apps/desktop` (M3), and `apps/mobile` (M4+).
 - No crate below `tgtrunk-cli` may import `clap`, `anyhow`, Tauri, or UI crates.
@@ -13,7 +13,7 @@ Before writing a helper, check whether one of these mature crates already solves
 - Filesystem: `walkdir` (or `ignore` when `.tgtrunkignore` is added), `tempfile` (`NamedTempFile::persist`), `notify-debouncer-full`
 - CRDT & Telegram: `loro` (`LoroDoc` / `LoroTree`), `tdlib-rs` (`download-tdlib`)
 - Utilities: `sha2`, `hex`, `uuid`, `jiff`, `keyring`, `directories`, `tokio`, `tokio-util` (`CancellationToken`), `tracing`, `tracing-subscriber`, `thiserror`, `anyhow` (binaries only), `clap`
-- CLI UX (binaries only): `ratatui` + `crossterm` (interactive live `tgtrunk tui` dashboard), `cliclack` (interactive setup wizards, masked password/key prompts, channel select), `indicatif` (multi-progress bars & spinners for non-TUI `sync` / `watch`)
+- CLI UX & updater (binaries only): `ratatui` + `crossterm` (modular `1B`–`6A` TUI), `tui-input`, `tui-tree-widget`, `ratatui-explorer`, `tui_confirm_dialog` (underscore crate name on crates.io), `opaline`, `termprofile`, `open`, `self_update` (`rustls`/zip, no OpenSSL), `cliclack` (non-TUI setup wizards & prompts), `indicatif` (progress bars & spinners for non-TUI `sync` / `watch`)
 - Skip obscure micro-crates for trivial ~5-line predicates (e.g., Windows reserved filename check).
 
 ## Deep Modules & Code Hygiene

@@ -46,4 +46,5 @@ tui-input.workspace = true
 tui-tree-widget.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 zip.workspace = true

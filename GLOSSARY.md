@@ -4,15 +4,18 @@ Canonical terms for `TgTrunk`. Use these exact words in code, captions, docs, an
 
 ## Sync Concepts
 - **Raw File:** A synced user file stored byte-for-byte identical locally and in Telegram — no encryption, compression, wrapping, or splitting. _Avoid:_ encrypted blob, vault item, chunk.
-- **Channel:** The dedicated private Telegram channel paired with one synced folder (flat message stream). _Avoid:_ bucket, room, chat.
+- **Channel:** The dedicated private Telegram channel paired with one or more local folders (flat message stream). Shown by **title** on default UI screens; numeric IDs stay in Technical info. _Avoid:_ bucket, room, chat.
+- **Binding (`SyncBinding`):** One machine-local link mapping a local folder (`local_root`) to a Telegram channel (`channel_id`) and optional `remote_prefix` subtree, with its own `sync_mode`, `delete_policy`, and pause flag. _Avoid:_ pair, mount, mirror config.
+- **ChannelSession:** The per-channel runtime shared across all bindings pointing to the same `channel_id`, owning one `LoroMetadataStore` and `CachedSnapshot`.
+- **DryRunPreview:** Read-only plan computed before saving a new binding showing upload, download, cloud-only, and skipped counts without modifying `local.db`, disk, or Telegram.
 - **Node:** An entry in `LoroTree` representing either a folder (`kind: "dir"`) or a file (`kind: "file"`), identified by a stable `NodeId`. _Avoid:_ record, item.
 - **Snapshot (`snapshot.loro`):** The single pinned document in the channel holding a `LoroDoc` checkpoint and `checkpoint_msg_id`. Updated in place via `editMessageMedia`. _Avoid:_ manifest, master index, DB dump.
 - **Delta (`delta-*.loro`):** A small binary channel message containing incremental `LoroDoc` updates since the last snapshot (`msg_id > checkpoint_msg_id`). _Avoid:_ patch, diff file.
 
 ## Local State & Modes
-- **`local.db`:** Machine-only SQLite DB (`synced_files`, `transfer_queue`, `app_state`, `os_skipped_nodes`). Never uploaded to Telegram. _Avoid:_ shared DB, remote DB.
+- **`local.db`:** Machine-only SQLite DB (`channels`, `sync_bindings`, `ui_preferences`, plus `binding_id`-scoped `synced_files`, `transfer_queue`, `os_skipped_nodes`, `local_dismissed_nodes`). Never uploaded to Telegram. _Avoid:_ shared DB, remote DB.
 - **Staging File / TDLib Cache:** Temporary copy downloaded by TDLib inside `files_directory`, deleted immediately after verified commit into the sync folder. _Avoid:_ mirror copy, temp sync file.
-- **`Mirror` mode:** Full bidirectional folder sync (desktop default); absent local files represent deletions.
-- **`OnDemand` mode:** Browse and fetch/upload explicitly (M4 mobile / future selective sync); absent local files never trigger remote deletions.
+- **`Mirror` mode:** Full bidirectional folder sync ("Two-way", desktop default); absent local files represent deletions (honoring `DeletePolicy`).
+- **`OnDemand` mode:** "Browse only" mode — lists remote files as Cloud rows and downloads/uploads explicitly without treating absent local files as deletions.
 - **EchoGuard:** Suppression tracker ensuring atomic download writes do not trigger immediate re-uploads.
 - **Mass-Delete Guard:** Safety gate pausing deletes only when one sync cycle would delete `>= 2` files AND `> 50%` of the synced tree.

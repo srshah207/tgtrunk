@@ -1,0 +1,212 @@
+//! `Action` execution, binding mutation helpers, and sign-out orchestration.
+
+use std::sync::Arc;
+
+use tgtrunk_model::{BindingId, DeletePolicy, SyncBinding, SyncMode, WorkspaceStore};
+
+use super::actions::Action;
+use super::backend::{self, RuntimeMsg};
+use super::dispatch::{handle_key_event, submit_add_folder};
+use super::runtime::{LiveContext, UiViews, clear_dir_contents};
+use super::state::{ActiveScreen, AppState, FolderGroupBy, UpdateViewState};
+use super::{now_unix, sign_out_action};
+
+pub async fn dispatch_action(
+    action: Action,
+    state: &mut AppState,
+    views: &mut UiViews,
+    ctx: &mut LiveContext,
+) {
+    match action {
+        Action::Quit => ctx.app_cancel.cancel(),
+        Action::Tick => ctx.reload_cached(state, views),
+        Action::Resize(_, _) | Action::Mouse(_) | Action::Paste(_) => {}
+        Action::Navigate(screen) if state.screen != screen => {
+            state.previous_screen = state.screen;
+            state.screen = screen;
+            if screen == ActiveScreen::AddFolder {
+                ctx.sync_channel_lists(views);
+            }
+        }
+        Action::Navigate(_) => {}
+        Action::OpenSettings(cat) => {
+            if state.screen != ActiveScreen::Settings {
+                state.previous_screen = state.screen;
+                state.screen = ActiveScreen::Settings;
+            }
+            state.settings_category = cat;
+            views.settings.selected_row = 0;
+        }
+        Action::Back => {
+            state.screen = match state.previous_screen {
+                ActiveScreen::Onboarding | ActiveScreen::AddFolder => ActiveScreen::Files,
+                other if other == state.screen => ActiveScreen::Files,
+                other => other,
+            };
+        }
+        Action::ToggleHelp => state.show_help = !state.show_help,
+        Action::ToggleTechnicalInfo => state.show_technical_info = !state.show_technical_info,
+        Action::ToggleFolderGroupBy => {
+            state.folder_group_by = match state.folder_group_by {
+                FolderGroupBy::ByFolder => FolderGroupBy::ByChannel,
+                FolderGroupBy::ByChannel => FolderGroupBy::ByFolder,
+            };
+        }
+        Action::Key(ev) => {
+            if let Some(next) = handle_key_event(ev, state, views, ctx) {
+                Box::pin(dispatch_action(next, state, views, ctx)).await;
+            }
+        }
+        Action::SetStatus(s) => state.bindings = s,
+        Action::ApplyBindingEvent(ev) => {
+            state.apply_binding_event(&ev, now_unix());
+            ctx.reload_cached(state, views);
+        }
+        Action::SetAccountInfo(info) => state.account_info = info.map(|b| *b),
+        Action::SetUpdateState(u) => state.update_state = *u,
+        Action::UpdatePreferences(prefs) => {
+            state.preferences = *prefs;
+            let _ = ctx.ws.save_ui_preferences(&state.preferences);
+            ctx.refresh_theme(state);
+        }
+        Action::ResetAppearance => {
+            state.reset_appearance_to_recommended();
+            let _ = ctx.ws.save_ui_preferences(&state.preferences);
+            ctx.refresh_theme(state);
+        }
+        Action::TogglePauseBinding(id) => mutate_binding(id, state, views, ctx, |b| {
+            b.paused = !b.paused;
+        }),
+        Action::ToggleBindingSyncMode(id) => mutate_binding(id, state, views, ctx, |b| {
+            b.sync_mode = match b.sync_mode {
+                SyncMode::Mirror => SyncMode::OnDemand,
+                SyncMode::OnDemand => SyncMode::Mirror,
+            };
+        }),
+        Action::ToggleBindingDeletePolicy(id) => mutate_binding(id, state, views, ctx, |b| {
+            b.delete_policy = match b.delete_policy {
+                DeletePolicy::KeepRemote => DeletePolicy::Mirror,
+                DeletePolicy::Mirror => DeletePolicy::KeepRemote,
+            };
+        }),
+        Action::ClearDismissedNodes(id) => {
+            if let Some(coord) = &ctx.coordinator {
+                match coord.clear_dismissed_nodes(id) {
+                    Ok(n) => {
+                        state.record_notice(format!("Re-enabled {n} dismissed file(s)"), now_unix())
+                    }
+                    Err(e) => state.record_warning(e.to_string(), now_unix()),
+                }
+            }
+            ctx.reload_cached(state, views);
+        }
+        Action::ConfirmRemoveBinding(id) => {
+            let res = match &ctx.coordinator {
+                Some(c) => c.remove_binding(id),
+                None => ctx.ws.delete_binding(id),
+            };
+            match res {
+                Ok(()) => state.record_notice("Removed folder link", now_unix()),
+                Err(e) => state.record_warning(e.to_string(), now_unix()),
+            }
+            ctx.reload_cached(state, views);
+        }
+        Action::TriggerSyncAll => match &ctx.coordinator {
+            Some(c) => backend::spawn_sync_all(Arc::clone(c), ctx.msg_tx.clone()),
+            None => state.record_warning("Telegram not connected yet", now_unix()),
+        },
+        Action::TriggerSyncBinding(id) => {
+            if let Some(c) = &ctx.coordinator {
+                backend::spawn_sync_binding(Arc::clone(c), id, ctx.msg_tx.clone());
+            }
+        }
+        Action::FetchNode {
+            binding_id,
+            node_id,
+        } => {
+            if let Some(c) = &ctx.coordinator {
+                backend::spawn_fetch_node(Arc::clone(c), binding_id, node_id, ctx.msg_tx.clone());
+            }
+        }
+        Action::ConfirmBlockedDeletes(id) => {
+            if let Some(c) = &ctx.coordinator {
+                backend::spawn_confirm_deletes(Arc::clone(c), id, ctx.msg_tx.clone());
+            }
+        }
+        Action::SubmitAddFolder => submit_add_folder(state, views, ctx),
+        Action::CheckUpdates => {
+            state.update_state = UpdateViewState::Checking;
+            backend::spawn_update_check(ctx.current_version.to_owned(), ctx.msg_tx.clone());
+        }
+        Action::StartUpdate => {
+            if let UpdateViewState::Available(rel) = state.update_state.clone() {
+                state.update_state = UpdateViewState::Updating;
+                backend::spawn_apply_update(rel, ctx.msg_tx.clone());
+            }
+        }
+        Action::RollbackUpdate => backend::spawn_rollback_update(ctx.msg_tx.clone()),
+        Action::ClearCache => {
+            let files_dir = ctx.data_dir.join("tdlib").join("files");
+            let tx = ctx.msg_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let res = clear_dir_contents(&files_dir).map_err(|e| e.to_string());
+                let _ = tx.blocking_send(RuntimeMsg::CacheCleared(res));
+            });
+        }
+        Action::OpenExternal(target) => {
+            if let Err(err) = crate::open_external(&target) {
+                state.record_warning(format!("Could not open {target}: {err}"), now_unix());
+            }
+        }
+        Action::SignOut => handle_sign_out(state, views, ctx).await,
+        Action::Notice(msg) => state.record_notice(msg, now_unix()),
+        Action::Warning(msg) => state.record_warning(msg, now_unix()),
+    }
+}
+
+fn mutate_binding(
+    id: BindingId,
+    state: &mut AppState,
+    views: &mut UiViews,
+    ctx: &mut LiveContext,
+    f: impl FnOnce(&mut SyncBinding),
+) {
+    let Some(cur) = state.bindings.iter().find(|b| b.binding.binding_id == id) else {
+        return;
+    };
+    let mut updated = cur.binding.clone();
+    f(&mut updated);
+    let res = match &ctx.coordinator {
+        Some(c) if updated.paused != cur.binding.paused => c.set_paused(id, updated.paused),
+        Some(c) => c
+            .update_binding_rules(id, updated.sync_mode, updated.delete_policy)
+            .map(|_| ()),
+        None => ctx.ws.update_binding(&updated),
+    };
+    if let Err(err) = res {
+        state.record_warning(err.to_string(), now_unix());
+    }
+    ctx.reload_cached(state, views);
+}
+
+async fn handle_sign_out(state: &mut AppState, views: &mut UiViews, ctx: &mut LiveContext) {
+    let Some(tr) = ctx.transport.clone() else {
+        state.record_warning("Not signed in", now_unix());
+        return;
+    };
+    if let Some(wc) = ctx.watch_cancel.take() {
+        wc.cancel();
+    }
+    ctx.signing_out = true;
+    match sign_out_action(tr.as_ref(), state, &mut views.onboarding, now_unix()).await {
+        Ok(()) => {
+            ctx.coordinator = None;
+            ctx.transport = None;
+            backend::spawn_restart_after_sign_out(ctx.data_dir.clone(), ctx.msg_tx.clone());
+        }
+        Err(err) => {
+            ctx.signing_out = false;
+            state.record_warning(format!("Sign out failed: {err}"), now_unix());
+        }
+    }
+}
