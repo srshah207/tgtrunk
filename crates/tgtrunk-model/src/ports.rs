@@ -12,6 +12,7 @@ use crate::daemon_types::{
     BindingDraft, CachedFileEntry, DaemonEvent, DaemonHandshake, DaemonStatus,
 };
 use crate::error::TgTrunkError;
+use crate::mount_types::{MountRootConfig, VirtualMountEntry};
 use crate::types::{
     AccountInfo, AppState, BindingId, BindingStatus, ChannelId, ChannelRecord, ChannelSummary,
     DeletePolicy, DeviceId, DryRunPreview, FileEntry, MessageId, NodeId, QueueJob, QueueJobId,
@@ -266,6 +267,22 @@ pub trait SyncDaemonClient: Send + Sync {
     async fn list_telegram_channels(&self) -> Result<Vec<ChannelSummary>, TgTrunkError>;
     async fn sign_out(&self) -> Result<(), TgTrunkError>;
     async fn shutdown_for_update(&self) -> Result<(), TgTrunkError>;
+}
+
+/// In-process OS virtual-mount port hosted inside `tgtrunkd` (`cfapi`, `fuser`, macOS Finder tags).
+#[async_trait]
+pub trait VirtualDriveProvider: Send + Sync {
+    async fn register_root(&self, cfg: &MountRootConfig) -> Result<(), TgTrunkError>;
+    async fn disconnect_callbacks(&self) -> Result<(), TgTrunkError>;
+    async fn unregister_root(&self) -> Result<(), TgTrunkError>;
+    async fn publish_entries(&self, entries: &[VirtualMountEntry]) -> Result<(), TgTrunkError>;
+    async fn report_hydration_progress(
+        &self,
+        node_id: NodeId,
+        done: u64,
+        total: u64,
+    ) -> Result<(), TgTrunkError>;
+    async fn notify_entry_changed(&self, entry: &VirtualMountEntry) -> Result<(), TgTrunkError>;
 }
 
 #[cfg(test)]

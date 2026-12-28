@@ -3,6 +3,7 @@
 pub mod caption;
 pub mod daemon_types;
 pub mod error;
+pub mod mount_types;
 pub mod ports;
 pub mod types;
 
@@ -12,9 +13,13 @@ pub use daemon_types::{
     DaemonHealth, DaemonProtocolVersion, DaemonResponse, DaemonStatus,
 };
 pub use error::TgTrunkError;
+pub use mount_types::{
+    HydrationState, MOUNT_MARKER_FILE, MountBindingRecord, MountDisplayName, MountNodeState,
+    MountRootConfig, VirtualMountEntry,
+};
 pub use ports::{
     Clock, FileSystem, LocalStore, MetadataStore, SecretStore, SyncDaemonClient, Transport,
-    WorkspaceStore,
+    VirtualDriveProvider, WorkspaceStore,
 };
 pub use types::{
     AccountInfo, AppState, BindingEvent, BindingId, BindingStatus, ChannelId, ChannelRecord,
