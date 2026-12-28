@@ -265,6 +265,14 @@ pub fn download_and_verify_bundle(
 
     let staged_dir = install_dir.join(STAGED_DIR_NAME);
     verify_and_extract_bundle(&zip_path, &expected_hex, &staged_dir)?;
+    let daemon_exe = crate::daemon_client::daemon_executable_name();
+    if !staged_dir.join(daemon_exe).is_file() {
+        let _ = fs::remove_dir_all(&staged_dir);
+        bail!(
+            "release bundle '{}' is missing daemon executable '{daemon_exe}'",
+            release.asset_name
+        );
+    }
     Ok(staged_dir)
 }
 

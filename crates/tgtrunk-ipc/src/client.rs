@@ -93,6 +93,26 @@ impl IpcDaemonClient {
         &self.endpoint
     }
 
+    /// Sends a version-independent shutdown request so upgrades/rollbacks can stop older daemons.
+    pub async fn send_shutdown_ignoring_version(
+        endpoint: &IpcEndpoint,
+    ) -> Result<(), TgTrunkError> {
+        let name = endpoint_to_name(endpoint)?;
+        let mut stream = TokioStream::connect(name).await.map_err(|err| {
+            TgTrunkError::DaemonUnavailable(format!(
+                "failed to connect to {}: {err}",
+                endpoint.display_label()
+            ))
+        })?;
+        write_frame(&mut stream, &ConnectionRole::Shutdown).await?;
+        let response: DaemonResponse = read_frame(&mut stream).await?;
+        match response {
+            DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Error { message, .. } => Err(TgTrunkError::InvalidState(message)),
+            other => Err(unexpected("Ack", other)),
+        }
+    }
+
     async fn call(&self, cmd: DaemonCommand) -> Result<DaemonResponse, TgTrunkError> {
         let mut stream = self.rpc.lock().await;
         write_frame(&mut *stream, &cmd).await?;
@@ -165,6 +185,25 @@ impl SyncDaemonClient for IpcDaemonClient {
             TgTrunkError::DaemonUnavailable(format!("event stream connect failed: {err}"))
         })?;
         write_frame(&mut stream, &ConnectionRole::Events).await?;
+        let client_hs = DaemonHandshake {
+            protocol_version: DaemonProtocolVersion::CURRENT,
+            daemon_version: self.handshake.daemon_version.clone(),
+            pid: std::process::id(),
+        };
+        write_frame(&mut stream, &DaemonCommand::Handshake(client_hs)).await?;
+        match read_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::Handshake(_) => {}
+            DaemonResponse::Error {
+                version_mismatch: Some((running, expected)),
+                ..
+            } => {
+                return Err(TgTrunkError::DaemonVersionMismatch { running, expected });
+            }
+            DaemonResponse::Error { message, .. } => {
+                return Err(TgTrunkError::DaemonUnavailable(message));
+            }
+            other => return Err(unexpected("Handshake", other)),
+        }
         let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         tokio::spawn(async move {
             while let Ok(ev) = read_frame::<_, DaemonEvent>(&mut stream).await {

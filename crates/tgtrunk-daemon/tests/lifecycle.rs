@@ -89,3 +89,67 @@ async fn shutdown_releases_daemon_lock_within_timeout() {
         AcquireOutcome::Acquired(_)
     ));
 }
+
+#[tokio::test]
+async fn backend_shutdown_for_update_cancels_shutdown_token_and_emits_event() {
+    use tgtrunk_daemon::CoordinatorDaemonBackend;
+    use tgtrunk_ipc::DaemonRequestHandler;
+    use tgtrunk_model::{DaemonCommand, DaemonEvent, DaemonResponse};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let ws = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("ws"));
+    let autostart = Arc::new(FakeAutoStart::default());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let backend = CoordinatorDaemonBackend::new(
+        temp.path().to_path_buf(),
+        env!("CARGO_PKG_VERSION"),
+        ws,
+        autostart,
+        cancel.clone(),
+    );
+    let mut rx = backend.subscribe_events();
+    let reply = backend
+        .handle_command(DaemonCommand::ShutdownForUpdate)
+        .await;
+    assert_eq!(reply, DaemonResponse::Ack);
+    assert!(cancel.is_cancelled());
+    assert_eq!(
+        rx.recv().await.expect("shutdown event"),
+        DaemonEvent::ShuttingDown
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ipc_server_unlinks_stale_unix_socket_when_lock_is_free() {
+    use std::fs;
+    use tgtrunk_ipc::{DaemonRequestHandler, IpcDaemonServer, IpcEndpoint};
+    use tgtrunk_model::{DaemonCommand, DaemonEvent, DaemonResponse};
+
+    struct NoopHandler(tokio::sync::broadcast::Sender<DaemonEvent>);
+    #[async_trait::async_trait]
+    impl DaemonRequestHandler for NoopHandler {
+        async fn handle_command(&self, _cmd: DaemonCommand) -> DaemonResponse {
+            DaemonResponse::Ack
+        }
+        fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<DaemonEvent> {
+            self.0.subscribe()
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let sock = temp.path().join("stale.sock");
+    fs::write(&sock, b"orphan").expect("seed stale socket file");
+    let (tx, _) = tokio::sync::broadcast::channel(4);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let server = IpcDaemonServer::bind(
+        IpcEndpoint::from_test_path(sock.clone()),
+        Arc::new(NoopHandler(tx)),
+        cancel.clone(),
+    )
+    .await
+    .expect("must unlink stale socket and bind cleanly");
+    cancel.cancel();
+    server.run().await.expect("server exits cleanly");
+    assert!(!sock.exists());
+}

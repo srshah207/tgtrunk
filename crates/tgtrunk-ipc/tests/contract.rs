@@ -125,9 +125,16 @@ async fn fake_and_loopback_clients_share_contract_and_fan_out_events() {
     let mut rx2 = c2.subscribe_events().await.expect("sub c2");
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // Overflow capacity (2) so subscriber lags and server emits ResyncRequired.
-    for _ in 0..8 {
-        let _ = events.send(DaemonEvent::ResyncRequired);
+    // Overflow capacity (2) with a distinct event so only lag recovery emits ResyncRequired.
+    for step in [
+        tgtrunk_model::DaemonAuthStep::WaitPhone,
+        tgtrunk_model::DaemonAuthStep::WaitCode,
+        tgtrunk_model::DaemonAuthStep::WaitPassword,
+        tgtrunk_model::DaemonAuthStep::Ready,
+        tgtrunk_model::DaemonAuthStep::WaitPhone,
+        tgtrunk_model::DaemonAuthStep::Ready,
+    ] {
+        let _ = events.send(DaemonEvent::AuthStateChanged { step, error: None });
     }
     let ev1 = tokio::time::timeout(Duration::from_secs(2), rx1.recv())
         .await
@@ -166,10 +173,49 @@ async fn handshake_rejects_version_mismatch() {
         .expect("bind server");
     let srv_task = tokio::spawn(server.run());
 
-    let err = IpcDaemonClient::connect(endpoint, "0.1.0")
+    let err = IpcDaemonClient::connect(endpoint.clone(), "0.1.0")
         .await
         .expect_err("must reject mismatch");
     assert!(matches!(err, TgTrunkError::DaemonVersionMismatch { .. }));
+
+    // Version-independent shutdown stops even a mismatched daemon cleanly.
+    IpcDaemonClient::send_shutdown_ignoring_version(&endpoint)
+        .await
+        .expect("shutdown ignoring version must succeed");
+    tokio::time::timeout(Duration::from_secs(2), srv_task)
+        .await
+        .expect("server exited")
+        .expect("server join")
+        .expect("server ok");
+}
+
+#[tokio::test]
+async fn protocol_mismatch_reports_client_version_as_expected() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let endpoint = unique_test_endpoint(&temp, "proto-mismatch");
+    let (events, _) = broadcast::channel(4);
+    let cancel = CancellationToken::new();
+    let handler = Arc::new(TestHandler {
+        version: "9.9.9".to_owned(),
+        protocol: DaemonProtocolVersion(99),
+        events,
+        shutdown: cancel.clone(),
+    });
+    let server = IpcDaemonServer::bind(endpoint.clone(), handler, cancel.clone())
+        .await
+        .expect("bind server");
+    let srv_task = tokio::spawn(server.run());
+
+    let err = IpcDaemonClient::connect(endpoint, "0.4.2")
+        .await
+        .expect_err("must reject protocol mismatch");
+    assert_eq!(
+        err,
+        TgTrunkError::DaemonVersionMismatch {
+            running: "9.9.9".to_owned(),
+            expected: "0.4.2".to_owned(),
+        }
+    );
 
     cancel.cancel();
     let _ = srv_task.await;

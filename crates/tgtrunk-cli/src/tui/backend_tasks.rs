@@ -172,35 +172,76 @@ pub fn spawn_update_check(current_version: String, tx: mpsc::Sender<RuntimeMsg>)
 }
 
 pub fn spawn_apply_update(release: AvailableRelease, tx: mpsc::Sender<RuntimeMsg>) {
-    tokio::task::spawn_blocking(move || {
-        let result = (|| -> anyhow::Result<String> {
+    tokio::spawn(async move {
+        let result = async {
             let exe = std::env::current_exe()?;
             let install_dir = exe
                 .parent()
-                .ok_or_else(|| anyhow::anyhow!("executable has no parent directory"))?;
-            let staged = release_updater::download_and_verify_bundle(&release, install_dir)?;
-            let backup = release_updater::backup_dir_for(install_dir);
-            release_updater::swap_install_dir_with_backup(install_dir, &staged, &backup)?;
-            Ok(release.version)
-        })();
-        let _ = tx.blocking_send(RuntimeMsg::UpdateApplied(result.map_err(|e| e.to_string())));
+                .ok_or_else(|| anyhow::anyhow!("executable has no parent directory"))?
+                .to_path_buf();
+            let staged = tokio::task::spawn_blocking({
+                let dir = install_dir.clone();
+                move || {
+                    release_updater::download_and_verify_bundle(&release, &dir)
+                        .map(|s| (s, release.version))
+                }
+            })
+            .await??;
+            let data_dir = crate::app_data_dir()?;
+            let was_running = crate::daemon_client::stop_running_daemon_any_version(
+                &data_dir,
+                crate::daemon_client::DAEMON_STOP_TIMEOUT,
+            )
+            .await?;
+            let backup = release_updater::backup_dir_for(&install_dir);
+            tokio::task::spawn_blocking({
+                let dir = install_dir.clone();
+                move || release_updater::swap_install_dir_with_backup(&dir, &staged.0, &backup)
+            })
+            .await??;
+            if was_running {
+                let _ = crate::daemon_client::spawn_detached_daemon(&install_dir);
+            }
+            Ok::<String, anyhow::Error>(staged.1)
+        }
+        .await;
+        let _ = tx
+            .send(RuntimeMsg::UpdateApplied(result.map_err(|e| e.to_string())))
+            .await;
     });
 }
 
 pub fn spawn_rollback_update(tx: mpsc::Sender<RuntimeMsg>) {
-    tokio::task::spawn_blocking(move || {
-        let result = (|| -> anyhow::Result<()> {
+    tokio::spawn(async move {
+        let result = async {
             let exe = std::env::current_exe()?;
             let install_dir = exe
                 .parent()
-                .ok_or_else(|| anyhow::anyhow!("executable has no parent directory"))?;
-            let backup = release_updater::backup_dir_for(install_dir);
-            release_updater::rollback_from_backup(install_dir, &backup)?;
-            Ok(())
-        })();
-        let _ = tx.blocking_send(RuntimeMsg::UpdateRolledBack(
-            result.map_err(|e| e.to_string()),
-        ));
+                .ok_or_else(|| anyhow::anyhow!("executable has no parent directory"))?
+                .to_path_buf();
+            let data_dir = crate::app_data_dir()?;
+            let was_running = crate::daemon_client::stop_running_daemon_any_version(
+                &data_dir,
+                crate::daemon_client::DAEMON_STOP_TIMEOUT,
+            )
+            .await?;
+            let backup = release_updater::backup_dir_for(&install_dir);
+            tokio::task::spawn_blocking({
+                let dir = install_dir.clone();
+                move || release_updater::rollback_from_backup(&dir, &backup)
+            })
+            .await??;
+            if was_running {
+                let _ = crate::daemon_client::spawn_detached_daemon(&install_dir);
+            }
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        let _ = tx
+            .send(RuntimeMsg::UpdateRolledBack(
+                result.map_err(|e| e.to_string()),
+            ))
+            .await;
     });
 }
 

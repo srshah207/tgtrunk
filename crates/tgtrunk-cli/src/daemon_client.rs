@@ -1,13 +1,16 @@
 //! Thin-client IPC connection, detached `tgtrunkd` launch, and safe update handoff helpers.
 
 use std::fs::OpenOptions;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use tgtrunk_ipc::{IpcDaemonClient, resolve_ipc_endpoint};
-use tgtrunk_model::{SyncDaemonClient, TgTrunkError};
+#[cfg(test)]
+use tgtrunk_model::SyncDaemonClient;
+use tgtrunk_model::TgTrunkError;
 
 pub const DAEMON_LOCK_FILE_NAME: &str = "tgtrunkd.lock";
 pub const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -31,6 +34,31 @@ pub fn daemon_lock_path(data_dir: &Path) -> PathBuf {
     data_dir.join(DAEMON_LOCK_FILE_NAME)
 }
 
+/// Returns `true` when `tgtrunkd.lock` is currently held by another process (even before IPC binds).
+pub fn is_daemon_lock_held(data_dir: &Path) -> Result<bool> {
+    let lock_path = daemon_lock_path(data_dir);
+    let file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            bail!(
+                "failed to inspect lockfile '{}': {err}",
+                lock_path.display()
+            );
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            drop(file);
+            Ok(false)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(err)) => {
+            bail!("failed checking lockfile '{}': {err}", lock_path.display());
+        }
+    }
+}
+
 /// Connects to an already-running `tgtrunkd` without spawning one.
 pub async fn try_connect_running_daemon(
     data_dir: &Path,
@@ -43,8 +71,8 @@ pub async fn try_connect_running_daemon(
     }
 }
 
-/// Spawns sibling `tgtrunkd` detached from this terminal session.
-pub fn spawn_detached_daemon(install_dir: &Path) -> Result<()> {
+/// Spawns sibling `tgtrunkd` detached from this terminal session and process group.
+pub fn spawn_detached_daemon(install_dir: &Path) -> Result<std::process::Child> {
     let daemon_path = install_dir.join(daemon_executable_name());
     if !daemon_path.is_file() {
         bail!(
@@ -64,9 +92,14 @@ pub fn spawn_detached_daemon(install_dir: &Path) -> Result<()> {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group so Ctrl+C in `tgtrunk watch` never terminates `tgtrunkd`.
+        cmd.process_group(0);
+    }
     cmd.spawn()
-        .with_context(|| format!("failed to launch '{}'", daemon_path.display()))?;
-    Ok(())
+        .with_context(|| format!("failed to launch '{}'", daemon_path.display()))
 }
 
 /// Connects to `tgtrunkd`, or spawns the sibling binary and polls handshake up to 10s.
@@ -82,7 +115,7 @@ pub async fn connect_or_spawn_daemon(
     let install_dir = exe_path
         .parent()
         .context("current executable has no parent directory")?;
-    spawn_detached_daemon(install_dir)?;
+    let mut child = spawn_detached_daemon(install_dir)?;
 
     let endpoint = resolve_ipc_endpoint(data_dir)?;
     let deadline = Instant::now() + DAEMON_SPAWN_TIMEOUT;
@@ -92,31 +125,36 @@ pub async fn connect_or_spawn_daemon(
             Err(TgTrunkError::DaemonVersionMismatch { running, expected }) => {
                 return Err(TgTrunkError::DaemonVersionMismatch { running, expected }.into());
             }
-            Err(_) if Instant::now() < deadline => {
+            Err(_) => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    bail!("background sync daemon exited early ({status})");
+                }
+                if Instant::now() >= deadline {
+                    bail!(
+                        "background sync daemon did not start within {}s",
+                        DAEMON_SPAWN_TIMEOUT.as_secs()
+                    );
+                }
                 tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
-            }
-            Err(err) => {
-                bail!(
-                    "background sync daemon did not start within {}s: {err}",
-                    DAEMON_SPAWN_TIMEOUT.as_secs()
-                );
             }
         }
     }
 }
 
-/// Polls until `tgtrunkd.lock` is released or missing; errors if held past `timeout`.
+/// Polls until `tgtrunkd.lock` is released or missing; tolerates TOCTOU deletion between checks.
 pub fn wait_for_lock_release(lock_path: &Path, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        if !lock_path.exists() {
-            return Ok(());
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(lock_path)
-            .with_context(|| format!("failed to inspect lockfile '{}'", lock_path.display()))?;
+        let file = match OpenOptions::new().read(true).write(true).open(lock_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                bail!(
+                    "failed to inspect lockfile '{}': {err}",
+                    lock_path.display()
+                );
+            }
+        };
         match file.try_lock() {
             Ok(()) => {
                 drop(file);
@@ -140,6 +178,7 @@ pub fn wait_for_lock_release(lock_path: &Path, timeout: Duration) -> Result<()> 
 }
 
 /// Requests graceful daemon shutdown and waits until `tgtrunkd.lock` is released.
+#[cfg(test)]
 pub async fn stop_daemon_before_swap(
     client: &dyn SyncDaemonClient,
     lock_path: &Path,
@@ -153,6 +192,25 @@ pub async fn stop_daemon_before_swap(
     tokio::task::spawn_blocking(move || wait_for_lock_release(&path, timeout))
         .await
         .context("lock release waiter task failed")?
+}
+
+/// Stops any running `tgtrunkd` even across version mismatch, returning `true` if one was stopped.
+pub async fn stop_running_daemon_any_version(data_dir: &Path, timeout: Duration) -> Result<bool> {
+    let endpoint = resolve_ipc_endpoint(data_dir)?;
+    let lock_path = daemon_lock_path(data_dir);
+    let stopped_via_ipc = match IpcDaemonClient::send_shutdown_ignoring_version(&endpoint).await {
+        Ok(()) => true,
+        Err(TgTrunkError::DaemonUnavailable(_)) => false,
+        Err(err) => return Err(err.into()),
+    };
+    if stopped_via_ipc || is_daemon_lock_held(data_dir)? {
+        let path = lock_path.clone();
+        tokio::task::spawn_blocking(move || wait_for_lock_release(&path, timeout))
+            .await
+            .context("lock release waiter task failed")??;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -187,10 +245,18 @@ mod tests {
             .await
             .expect("absent daemon must return Ok(None)");
         assert!(client.is_none());
+        assert!(!is_daemon_lock_held(dir.path()).expect("lock check"));
         assert!(
             !daemon_lock_path(dir.path()).exists(),
             "must not spawn or create a lockfile when probing"
         );
+    }
+
+    #[test]
+    fn wait_for_lock_release_succeeds_when_lock_file_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        wait_for_lock_release(&daemon_lock_path(dir.path()), Duration::from_millis(50))
+            .expect("missing lockfile counts as released");
     }
 
     #[tokio::test]
@@ -205,6 +271,7 @@ mod tests {
             .open(&lock_path)
             .expect("create lockfile");
         file.try_lock().expect("hold exclusive lock");
+        assert!(is_daemon_lock_held(dir.path()).expect("lock held"));
 
         let releaser = thread::spawn(move || {
             thread::sleep(Duration::from_millis(80));

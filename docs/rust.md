@@ -14,7 +14,7 @@ Before writing a helper, check whether one of these mature crates already solves
 - SQLite & migrations: `rusqlite`, `rusqlite_migration` (`PRAGMA user_version`)
 - Filesystem: `walkdir` (or `ignore` when `.tgtrunkignore` is added), `tempfile` (`NamedTempFile::persist`), `notify-debouncer-full`
 - CRDT & Telegram: `loro` (`LoroDoc` / `LoroTree`), `tdlib-rs` (`download-tdlib`)
-- IPC & daemon: `interprocess` (`2.4.3`, Tokio local sockets; `0BSD` allowed in `deny.toml` for its transitive deps alongside `Apache-2.0`/`MIT`), `serde_json` (`u32` LE length-prefixed frames), `auto-launch` (`0.6.1`, strictly in `tgtrunk-daemon`), stdlib `std::fs::File::try_lock()` for single-instance lockfiles
+- IPC & daemon: `interprocess` (`2.4.11`, Tokio local sockets; `0BSD` allowed in `deny.toml` for its transitive deps alongside `Apache-2.0`/`MIT`), `serde_json` (`u32` LE length-prefixed frames), `auto-launch` (`0.6.1`, strictly in `tgtrunk-daemon`), stdlib `std::fs::File::try_lock()` for single-instance lockfiles
 - Utilities: `sha2`, `hex`, `uuid`, `jiff`, `keyring`, `directories`, `tokio`, `tokio-util` (`CancellationToken`), `tracing`, `tracing-subscriber`, `thiserror`, `anyhow` (binaries only), `clap`
 - CLI UX & updater (binaries only): `ratatui` + `crossterm` (modular `1B`–`6A` TUI), `tui-input`, `tui-tree-widget`, `ratatui-explorer`, `tui_confirm_dialog` (underscore crate name on crates.io), `opaline`, `termprofile`, `open`, `self_update` (`rustls`/zip, no OpenSSL), `cliclack` (non-TUI setup wizards & prompts), `indicatif` (progress bars & spinners for non-TUI `sync` / `watch`)
 - Skip obscure micro-crates for trivial ~5-line predicates (e.g., Windows reserved filename check).

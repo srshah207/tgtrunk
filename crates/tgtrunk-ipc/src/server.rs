@@ -1,19 +1,16 @@
-//! Tokio local-socket server serving RPC commands and dedicated push-event streams.
+//! Tokio local-socket server serving RPC commands, handshaked event streams, and version-independent shutdown.
 
 use std::io;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use interprocess::local_socket::tokio::Listener as TokioListener;
-use interprocess::local_socket::tokio::Stream as TokioStream;
+use interprocess::local_socket::tokio::{Listener as TokioListener, Stream as TokioStream};
 use interprocess::local_socket::traits::tokio::Listener as _;
 use interprocess::local_socket::{GenericFilePath, ListenerOptions, Name, ToFsName};
 use serde::{Deserialize, Serialize};
-use tgtrunk_model::{
-    DaemonCommand, DaemonEvent, DaemonHandshake, DaemonProtocolVersion, DaemonResponse,
-    TgTrunkError,
-};
+use tgtrunk_model::{DaemonCommand, DaemonEvent, DaemonHandshake, DaemonResponse, TgTrunkError};
 use tokio::sync::broadcast;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -25,6 +22,8 @@ use crate::framing::{read_frame, write_frame};
 pub(crate) enum ConnectionRole {
     Rpc,
     Events,
+    /// Single-purpose OS-ACL-protected shutdown frame allowing upgrades over mismatched daemons.
+    Shutdown,
 }
 
 /// Backend contract implemented by `tgtrunkd` (and test fakes) to serve IPC requests.
@@ -64,6 +63,62 @@ fn prepare_unix_socket_dir(endpoint: &IpcEndpoint) -> Result<(), TgTrunkError> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn current_windows_user_sid() -> Result<String, TgTrunkError> {
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    static CACHED_SID: OnceLock<Result<String, String>> = OnceLock::new();
+    CACHED_SID
+        .get_or_init(|| {
+            // Invoke System32 explicitly so Git Bash `whoami.exe` on PATH cannot shadow it.
+            let sys_root = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            let whoami = sys_root.join("System32").join("whoami.exe");
+            let out = std::process::Command::new(whoami)
+                .args(["/user", "/fo", "csv", "/nh"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|err| format!("failed to query current Windows user SID: {err}"))?;
+            if !out.status.success() {
+                return Err(format!("whoami exited with {}", out.status));
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let sid = text
+                .trim()
+                .rsplit(',')
+                .next()
+                .map(|part| part.trim().trim_matches('"'))
+                .unwrap_or_default();
+            if !sid.starts_with("S-1-")
+                || !sid
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+            {
+                return Err(format!("unexpected Windows SID format: '{sid}'"));
+            }
+            Ok(sid.to_owned())
+        })
+        .clone()
+        .map_err(TgTrunkError::DaemonUnavailable)
+}
+
+#[cfg(target_os = "windows")]
+fn current_user_pipe_sd()
+-> Result<interprocess::os::windows::security_descriptor::SecurityDescriptor, TgTrunkError> {
+    // Protected DACL grants full access strictly to current user SID, Local SYSTEM, and Administrators.
+    let sid = current_windows_user_sid()?;
+    let sddl = format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)");
+    let wide = widestring::U16CString::from_str(&sddl)
+        .map_err(|err| TgTrunkError::DaemonUnavailable(format!("invalid SDDL string: {err}")))?;
+    interprocess::os::windows::security_descriptor::SecurityDescriptor::deserialize(&wide).map_err(
+        |err| TgTrunkError::DaemonUnavailable(format!("failed to build named pipe ACL: {err}")),
+    )
+}
+
 /// Local-socket IPC server bound to one per-user endpoint.
 pub struct IpcDaemonServer {
     endpoint: IpcEndpoint,
@@ -88,6 +143,11 @@ impl IpcDaemonServer {
             use interprocess::os::unix::local_socket::ListenerOptionsExt;
             opts.mode(0o600)
         };
+        #[cfg(target_os = "windows")]
+        let opts = {
+            use interprocess::os::windows::local_socket::ListenerOptionsExt;
+            opts.security_descriptor(current_user_pipe_sd()?)
+        };
         let listener = opts
             .create_tokio()
             .map_err(|err| TgTrunkError::DaemonUnavailable(format!("ipc bind failed: {err}")))?;
@@ -104,17 +164,19 @@ impl IpcDaemonServer {
         &self.endpoint
     }
 
-    /// Runs the accept loop until `cancel` is triggered, then removes any Unix socket file.
+    /// Runs accept loop until cancelled, drains in-flight responses so `Ack` flushes, and cleans up Unix socket.
     pub async fn run(self) -> Result<(), TgTrunkError> {
+        let mut tasks = JoinSet::new();
         loop {
             tokio::select! {
                 () = self.cancel.cancelled() => break,
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                 accepted = self.listener.accept() => {
                     match accepted {
                         Ok(stream) => {
                             let handler = Arc::clone(&self.handler);
                             let cancel = self.cancel.child_token();
-                            tokio::spawn(async move {
+                            tasks.spawn(async move {
                                 handle_connection(stream, handler, cancel).await;
                             });
                         }
@@ -128,6 +190,12 @@ impl IpcDaemonServer {
                 }
             }
         }
+        // Give active handlers (e.g. ShutdownForUpdate Ack) a bounded chance to flush cleanly.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        tasks.abort_all();
         #[cfg(unix)]
         if let Some(path) = self.endpoint.unix_socket_path() {
             let _ = std::fs::remove_file(path);
@@ -151,7 +219,40 @@ async fn handle_connection(
     match role {
         ConnectionRole::Rpc => serve_rpc(stream, handler, cancel).await,
         ConnectionRole::Events => serve_events(stream, handler, cancel).await,
+        ConnectionRole::Shutdown => {
+            let reply = handler
+                .handle_command(DaemonCommand::ShutdownForUpdate)
+                .await;
+            let _ = write_frame(&mut stream, &reply).await;
+        }
     }
+}
+
+async fn perform_handshake(
+    stream: &mut TokioStream,
+    handler: &Arc<dyn DaemonRequestHandler>,
+) -> bool {
+    let Ok(DaemonCommand::Handshake(client_hs)) = read_frame::<_, DaemonCommand>(stream).await
+    else {
+        let err = DaemonResponse::Error {
+            message: "handshake required".to_owned(),
+            version_mismatch: None,
+        };
+        let _ = write_frame(stream, &err).await;
+        return false;
+    };
+    let server_reply = handler
+        .handle_command(DaemonCommand::Handshake(client_hs.clone()))
+        .await;
+    if let DaemonResponse::Handshake(server_hs) = &server_reply {
+        if let Some(err) = validate_protocol(&client_hs, server_hs) {
+            let _ = write_frame(stream, &err).await;
+            return false;
+        }
+        return write_frame(stream, &server_reply).await.is_ok();
+    }
+    let _ = write_frame(stream, &server_reply).await;
+    false
 }
 
 async fn serve_rpc(
@@ -159,7 +260,9 @@ async fn serve_rpc(
     handler: Arc<dyn DaemonRequestHandler>,
     cancel: CancellationToken,
 ) {
-    let mut handshaked = false;
+    if !perform_handshake(&mut stream, &handler).await {
+        return;
+    }
     loop {
         let cmd: DaemonCommand = tokio::select! {
             () = cancel.cancelled() => break,
@@ -168,26 +271,7 @@ async fn serve_rpc(
                 Err(_) => break,
             }
         };
-        let response = match cmd {
-            DaemonCommand::Handshake(client_hs) => {
-                let server_reply = handler
-                    .handle_command(DaemonCommand::Handshake(client_hs.clone()))
-                    .await;
-                if let DaemonResponse::Handshake(server_hs) = &server_reply {
-                    if let Some(err) = validate_protocol(client_hs.protocol_version, server_hs) {
-                        let _ = write_frame(&mut stream, &err).await;
-                        break;
-                    }
-                    handshaked = true;
-                }
-                server_reply
-            }
-            other if !handshaked => DaemonResponse::Error {
-                message: format!("handshake required before {other:?}"),
-                version_mismatch: None,
-            },
-            other => handler.handle_command(other).await,
-        };
+        let response = handler.handle_command(cmd).await;
         if write_frame(&mut stream, &response).await.is_err() {
             break;
         }
@@ -195,18 +279,18 @@ async fn serve_rpc(
 }
 
 fn validate_protocol(
-    client_proto: DaemonProtocolVersion,
+    client_hs: &DaemonHandshake,
     server_hs: &DaemonHandshake,
 ) -> Option<DaemonResponse> {
-    if client_proto != server_hs.protocol_version {
+    if client_hs.protocol_version != server_hs.protocol_version {
         return Some(DaemonResponse::Error {
             message: format!(
                 "protocol mismatch: client {:?}, daemon {:?}",
-                client_proto, server_hs.protocol_version
+                client_hs.protocol_version, server_hs.protocol_version
             ),
             version_mismatch: Some((
                 server_hs.daemon_version.clone(),
-                env!("CARGO_PKG_VERSION").to_owned(),
+                client_hs.daemon_version.clone(),
             )),
         });
     }
@@ -218,6 +302,9 @@ async fn serve_events(
     handler: Arc<dyn DaemonRequestHandler>,
     cancel: CancellationToken,
 ) {
+    if !perform_handshake(&mut stream, &handler).await {
+        return;
+    }
     let mut rx = handler.subscribe_events();
     loop {
         let event = tokio::select! {

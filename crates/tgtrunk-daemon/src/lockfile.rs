@@ -56,9 +56,15 @@ impl DaemonLock {
                 };
                 let json = serde_json::to_vec(&info)
                     .map_err(|err| TgTrunkError::InvalidState(err.to_string()))?;
-                // Store metadata beside the lockfile so Windows mandatory locks never block readers.
-                fs::write(&meta_path, &json)
+                // Write sibling temp file and rename atomically so Windows mandatory locks and partial reads never collide.
+                let tmp_path =
+                    data_dir.join(format!("{META_FILE_NAME}.{}.tmp", std::process::id()));
+                fs::write(&tmp_path, &json)
                     .map_err(|err| TgTrunkError::Filesystem(err.to_string()))?;
+                fs::rename(&tmp_path, &meta_path).map_err(|err| {
+                    let _ = fs::remove_file(&tmp_path);
+                    TgTrunkError::Filesystem(err.to_string())
+                })?;
                 Ok(AcquireOutcome::Acquired(Self {
                     _file: file,
                     path,

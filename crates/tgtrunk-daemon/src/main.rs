@@ -93,9 +93,8 @@ async fn async_main() -> Result<()> {
 
     let sig_cancel = shutdown.clone();
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            sig_cancel.cancel();
-        }
+        wait_for_shutdown_signal().await;
+        sig_cancel.cancel();
     });
 
     let boot = Arc::clone(&backend);
@@ -107,4 +106,26 @@ async fn async_main() -> Result<()> {
     backend.stop_services().await;
     res?;
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(sig) = term.as_mut() {
+                    let _ = sig.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
