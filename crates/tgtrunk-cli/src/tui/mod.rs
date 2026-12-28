@@ -1,12 +1,17 @@
 //! Modular `ratatui` terminal shell, panic-safe terminal guard, and async event loop.
 
 pub mod actions;
+pub mod activity;
+pub mod add_folder;
 pub mod files;
 pub mod folders;
 pub mod onboarding;
+pub mod settings;
 pub mod state;
 #[cfg(test)]
 mod test_helpers;
+#[cfg(test)]
+mod test_screens_late;
 pub mod theme;
 mod transitional;
 pub mod widgets;
