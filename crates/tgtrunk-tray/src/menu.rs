@@ -97,7 +97,10 @@ pub fn build_tray_menu_model(status: &DaemonStatus) -> TrayMenuModel {
     let alert_line = if status.paused_deletes_total == 1 {
         Some("1 delete paused · Review".to_owned())
     } else if status.paused_deletes_total > 1 {
-        Some(format!("{} deletes paused · Review", status.paused_deletes_total))
+        Some(format!(
+            "{} deletes paused · Review",
+            status.paused_deletes_total
+        ))
     } else if status.health == DaemonHealth::NeedsAuth {
         Some("Sign in to resume sync · Open dashboard".to_owned())
     } else if status.health == DaemonHealth::VersionMismatch {
@@ -140,10 +143,7 @@ pub async fn execute_menu_action(
                 TgTrunkError::Filesystem("could not resolve user home directory".to_owned())
             })?;
             open::that_detached(&folder).map_err(|err| {
-                TgTrunkError::Filesystem(format!(
-                    "failed to open '{}': {err}",
-                    folder.display()
-                ))
+                TgTrunkError::Filesystem(format!("failed to open '{}': {err}", folder.display()))
             })?;
             Ok(MenuActionResult {
                 should_exit_tray: false,

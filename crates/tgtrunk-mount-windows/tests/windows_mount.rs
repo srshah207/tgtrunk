@@ -3,9 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use tgtrunk_mount_windows::{
-    build_hkcu_open_menu_entries, write_root_desktop_ini,
-};
+use tgtrunk_mount_windows::{build_hkcu_open_menu_entries, write_root_desktop_ini};
 
 #[test]
 fn desktop_ini_is_written_only_at_mount_root_never_subfolders() {
@@ -36,7 +34,11 @@ fn hkcu_context_menu_targets_current_user_only_without_admin_or_paid_cert() {
             "menu entry must live strictly under HKCU: {key}"
         );
     }
-    assert!(entries.iter().any(|(_, val)| val.contains("Open in TgTrunk")));
+    assert!(
+        entries
+            .iter()
+            .any(|(_, val)| val.contains("Open in TgTrunk"))
+    );
 }
 
 #[cfg(target_os = "windows")]

@@ -33,8 +33,7 @@ mod imp {
     const CFAPI_CHUNK_BYTES: usize = 4096;
 
     /// Callback invoked synchronously by `cfapi` when Explorer opens a dehydrated placeholder.
-    pub type HydrationCallback =
-        Arc<dyn Fn(NodeId) -> Result<Vec<u8>, TgTrunkError> + Send + Sync>;
+    pub type HydrationCallback = Arc<dyn Fn(NodeId) -> Result<Vec<u8>, TgTrunkError> + Send + Sync>;
 
     struct CfSyncFilter {
         fetch: Option<HydrationCallback>,
@@ -51,7 +50,8 @@ mod imp {
             let Some(fetch) = &self.fetch else {
                 return Err(CloudErrorKind::NotSupported);
             };
-            let node_id = parse_node_blob(request.file_blob()).ok_or(CloudErrorKind::InvalidRequest)?;
+            let node_id =
+                parse_node_blob(request.file_blob()).ok_or(CloudErrorKind::InvalidRequest)?;
             let bytes = fetch(node_id).map_err(|_| CloudErrorKind::NetworkUnavailable)?;
             let total = bytes.len() as u64;
             let range = info.required_file_range();
@@ -259,7 +259,9 @@ mod imp {
                 })?;
                 guard
                     .as_ref()
-                    .ok_or_else(|| TgTrunkError::InvalidState("sync root not registered".to_owned()))?
+                    .ok_or_else(|| {
+                        TgTrunkError::InvalidState("sync root not registered".to_owned())
+                    })?
                     .mount_root
                     .clone()
             };
@@ -295,7 +297,10 @@ mod imp {
             Ok(())
         }
 
-        async fn notify_entry_changed(&self, entry: &VirtualMountEntry) -> Result<(), TgTrunkError> {
+        async fn notify_entry_changed(
+            &self,
+            entry: &VirtualMountEntry,
+        ) -> Result<(), TgTrunkError> {
             let mut placeholder = [to_placeholder(entry).overwrite()];
             let mount_root = {
                 let guard = self.state.lock().map_err(|_| {
@@ -303,7 +308,9 @@ mod imp {
                 })?;
                 guard
                     .as_ref()
-                    .ok_or_else(|| TgTrunkError::InvalidState("sync root not registered".to_owned()))?
+                    .ok_or_else(|| {
+                        TgTrunkError::InvalidState("sync root not registered".to_owned())
+                    })?
                     .mount_root
                     .clone()
             };
@@ -350,7 +357,10 @@ mod imp {
         async fn unregister_root(&self) -> Result<(), TgTrunkError> {
             Err(unsupported())
         }
-        async fn publish_entries(&self, _entries: &[VirtualMountEntry]) -> Result<(), TgTrunkError> {
+        async fn publish_entries(
+            &self,
+            _entries: &[VirtualMountEntry],
+        ) -> Result<(), TgTrunkError> {
             Err(unsupported())
         }
         async fn report_hydration_progress(
@@ -370,6 +380,6 @@ mod imp {
     }
 }
 
-pub use imp::WindowsCfapiProvider;
 #[cfg(target_os = "windows")]
 pub use imp::HydrationCallback;
+pub use imp::WindowsCfapiProvider;

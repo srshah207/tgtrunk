@@ -16,8 +16,8 @@ mod desktop {
     use tgtrunk_model::SyncDaemonClient;
     use tgtrunk_tray::icon::render_tray_icon;
     use tgtrunk_tray::{MenuAction, TrayMenuModel, build_tray_menu_model, execute_menu_action};
-    use tray_icon::TrayIconBuilder;
     use tracing::warn;
+    use tray_icon::TrayIconBuilder;
 
     const ID_ALERT: &str = "alert";
     const ID_OPEN_FOLDER: &str = "open_folder";
@@ -56,10 +56,14 @@ mod desktop {
         let open_folder = MenuItem::with_id(ID_OPEN_FOLDER, &model.open_folder_label, true, None);
         let open_dashboard =
             MenuItem::with_id(ID_OPEN_DASHBOARD, &model.open_dashboard_label, true, None);
-        let pause_item =
-            MenuItem::with_id(ID_PAUSE_TOGGLE, &model.pause_toggle_label, true, None);
-        let autostart_item =
-            CheckMenuItem::with_id(ID_AUTOSTART, "Start at login", true, model.autostart_checked, None);
+        let pause_item = MenuItem::with_id(ID_PAUSE_TOGGLE, &model.pause_toggle_label, true, None);
+        let autostart_item = CheckMenuItem::with_id(
+            ID_AUTOSTART,
+            "Start at login",
+            true,
+            model.autostart_checked,
+            None,
+        );
         let close_tray = MenuItem::with_id(ID_CLOSE_TRAY, &model.close_tray_label, true, None);
         let stop_daemon = MenuItem::with_id(ID_STOP_DAEMON, &model.stop_daemon_label, true, None);
 
@@ -129,7 +133,10 @@ mod desktop {
             .context("failed to start tray async runtime")?;
         let endpoint = resolve_ipc_endpoint(&data_dir()?)?;
         let client = rt
-            .block_on(IpcDaemonClient::connect(endpoint, env!("CARGO_PKG_VERSION")))
+            .block_on(IpcDaemonClient::connect(
+                endpoint,
+                env!("CARGO_PKG_VERSION"),
+            ))
             .context("tgtrunkd is not running; start it with `tgtrunk daemon start`")?;
 
         let status = rt.block_on(client.status())?;
@@ -168,10 +175,8 @@ mod desktop {
                             if let Ok(icon) = render_tray_icon(next_model.icon_state) {
                                 let _ = tray.set_icon(Some(icon));
                             }
-                            let _ = tray.set_tooltip(Some(format!(
-                                "TgTrunk · {}",
-                                next_model.status_line
-                            )));
+                            let _ = tray
+                                .set_tooltip(Some(format!("TgTrunk · {}", next_model.status_line)));
                             current_model = next_model;
                         }
                     }
