@@ -11,6 +11,8 @@ pub fn migrations() -> Migrations<'static> {
             .down(include_str!("../migrations/0002_pending_meta.down.sql")),
         M::up(include_str!("../migrations/0003_bindings.up.sql"))
             .down(include_str!("../migrations/0003_bindings.down.sql")),
+        M::up(include_str!("../migrations/0004_autostart_pref.up.sql"))
+            .down(include_str!("../migrations/0004_autostart_pref.down.sql")),
     ])
 }
 
@@ -51,7 +53,7 @@ mod tests {
             .expect("enable foreign keys");
         m.to_latest(&mut conn).expect("migrate to latest");
 
-        assert_eq!(user_version(&conn), 3);
+        assert_eq!(user_version(&conn), 4);
         assert_eq!(
             table_names(&conn),
             vec![
@@ -72,7 +74,7 @@ mod tests {
 
         m.to_latest(&mut conn)
             .expect("re-migrate to latest idempotently");
-        assert_eq!(user_version(&conn), 3);
+        assert_eq!(user_version(&conn), 4);
     }
 
     #[test]
@@ -136,7 +138,7 @@ mod tests {
         )
         .expect("seed local_dismissed_nodes");
 
-        m.to_latest(&mut conn).expect("upgrade v2 -> v3");
+        m.to_version(&mut conn, 3).expect("upgrade v2 -> v3");
         assert_eq!(user_version(&conn), 3);
 
         // Verify channel row preserved checkpoint and pending_meta bytes.
@@ -305,7 +307,7 @@ mod tests {
         assert_eq!(restored_job_id, 7);
 
         // Re-migrate up to v3 idempotently.
-        m.to_latest(&mut conn).expect("re-upgrade v2 -> v3");
+        m.to_version(&mut conn, 3).expect("re-upgrade v2 -> v3");
         assert_eq!(user_version(&conn), 3);
         let re_pending: Option<Vec<u8>> = conn
             .query_row(
@@ -384,5 +386,36 @@ mod tests {
             .query_row("SELECT count(*) FROM sync_bindings", [], |row| row.get(0))
             .expect("count bindings after re-up");
         assert_eq!(binding_count_after, 0);
+    }
+
+    #[test]
+    fn migrations_upgrade_v3_to_v4_start_at_login_and_round_trip() {
+        let m = migrations();
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("enable foreign keys");
+        m.to_version(&mut conn, 3).expect("migrate to v3");
+        m.to_latest(&mut conn).expect("upgrade v3 -> v4");
+        assert_eq!(user_version(&conn), 4);
+        let default_enabled: i64 = conn
+            .query_row(
+                "SELECT start_at_login FROM ui_preferences WHERE singleton_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query default start_at_login");
+        assert_eq!(default_enabled, 1);
+
+        m.to_version(&mut conn, 3).expect("downgrade v4 -> v3");
+        assert_eq!(user_version(&conn), 3);
+        m.to_latest(&mut conn).expect("re-upgrade v3 -> v4");
+        let after_round_trip: i64 = conn
+            .query_row(
+                "SELECT start_at_login FROM ui_preferences WHERE singleton_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query restored start_at_login");
+        assert_eq!(after_round_trip, 1);
     }
 }

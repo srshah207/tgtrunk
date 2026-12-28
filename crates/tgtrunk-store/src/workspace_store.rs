@@ -425,7 +425,8 @@ impl WorkspaceStore for SqliteWorkspaceStore {
         Ok(conn
             .query_row(
                 "SELECT theme, accent, density, corners, default_delete_policy,
-                        last_seen_version, pending_release_notes, previous_version
+                        last_seen_version, pending_release_notes, previous_version,
+                        start_at_login
                  FROM ui_preferences WHERE singleton_id = 1",
                 [],
                 row_to_ui_preferences,
@@ -440,8 +441,8 @@ impl WorkspaceStore for SqliteWorkspaceStore {
         conn.execute(
             "INSERT INTO ui_preferences (
                 singleton_id, theme, accent, density, corners, default_delete_policy,
-                last_seen_version, pending_release_notes, previous_version
-             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                last_seen_version, pending_release_notes, previous_version, start_at_login
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(singleton_id) DO UPDATE SET
                 theme = excluded.theme,
                 accent = excluded.accent,
@@ -450,7 +451,8 @@ impl WorkspaceStore for SqliteWorkspaceStore {
                 default_delete_policy = excluded.default_delete_policy,
                 last_seen_version = excluded.last_seen_version,
                 pending_release_notes = excluded.pending_release_notes,
-                previous_version = excluded.previous_version",
+                previous_version = excluded.previous_version,
+                start_at_login = excluded.start_at_login",
             params![
                 prefs.theme.as_str(),
                 prefs.accent.as_str(),
@@ -460,6 +462,7 @@ impl WorkspaceStore for SqliteWorkspaceStore {
                 prefs.last_seen_version,
                 prefs.pending_release_notes,
                 prefs.previous_version,
+                i64::from(prefs.start_at_login),
             ],
         )
         .map_err(storage_err)?;
@@ -803,6 +806,7 @@ fn row_to_ui_preferences(row: &Row<'_>) -> rusqlite::Result<UiPreferences> {
     let last_seen_version: Option<String> = row.get(5)?;
     let pending_release_notes: Option<String> = row.get(6)?;
     let previous_version: Option<String> = row.get(7)?;
+    let start_at_login: i64 = row.get(8)?;
 
     let delete_policy = str_to_delete_policy(&raw_delete_policy).ok_or_else(|| {
         rusqlite::Error::FromSqlConversionFailure(
@@ -821,6 +825,7 @@ fn row_to_ui_preferences(row: &Row<'_>) -> rusqlite::Result<UiPreferences> {
         last_seen_version,
         pending_release_notes,
         previous_version,
+        start_at_login: start_at_login != 0,
     })
 }
 
@@ -1199,6 +1204,7 @@ mod tests {
             last_seen_version: Some("0.2.0".to_owned()),
             pending_release_notes: Some("Multi-binding sync".to_owned()),
             previous_version: Some("0.1.0".to_owned()),
+            start_at_login: false,
         };
         ws.save_ui_preferences(&custom).expect("save custom prefs");
         assert_eq!(ws.load_ui_preferences().expect("load custom prefs"), custom);
