@@ -5,10 +5,10 @@ use std::sync::Arc;
 use tgtrunk_model::{BindingId, DeletePolicy, SyncBinding, SyncMode, WorkspaceStore};
 
 use super::actions::Action;
-use super::backend::{self, RuntimeMsg};
+use super::backend::{self, RuntimeMsg, clear_dir_contents};
 use super::dispatch::{handle_key_event, submit_add_folder};
-use super::runtime::{LiveContext, UiViews, clear_dir_contents};
-use super::state::{ActiveScreen, AppState, FolderGroupBy, UpdateViewState};
+use super::runtime::{LiveContext, UiViews};
+use super::state::{ActiveScreen, AppState, FolderGroupBy, SettingsCategory, UpdateViewState};
 use super::{now_unix, sign_out_action};
 
 pub async fn dispatch_action(
@@ -19,9 +19,12 @@ pub async fn dispatch_action(
 ) {
     match action {
         Action::Quit => ctx.app_cancel.cancel(),
-        Action::Tick => ctx.reload_cached(state, views),
+        Action::Tick => ctx.schedule_reload(),
         Action::Resize(_, _) | Action::Mouse(_) | Action::Paste(_) => {}
         Action::Navigate(screen) if state.screen != screen => {
+            if state.screen == ActiveScreen::AddFolder {
+                ctx.cancel_add_folder_pending();
+            }
             state.previous_screen = state.screen;
             state.screen = screen;
             if screen == ActiveScreen::AddFolder {
@@ -30,14 +33,23 @@ pub async fn dispatch_action(
         }
         Action::Navigate(_) => {}
         Action::OpenSettings(cat) => {
+            if state.screen == ActiveScreen::AddFolder {
+                ctx.cancel_add_folder_pending();
+            }
             if state.screen != ActiveScreen::Settings {
                 state.previous_screen = state.screen;
                 state.screen = ActiveScreen::Settings;
             }
             state.settings_category = cat;
             views.settings.selected_row = 0;
+            if cat == SettingsCategory::Storage {
+                ctx.schedule_cache_size_refresh();
+            }
         }
         Action::Back => {
+            if state.screen == ActiveScreen::AddFolder {
+                ctx.cancel_add_folder_pending();
+            }
             state.screen = match state.previous_screen {
                 ActiveScreen::Onboarding | ActiveScreen::AddFolder => ActiveScreen::Files,
                 other if other == state.screen => ActiveScreen::Files,
@@ -60,7 +72,7 @@ pub async fn dispatch_action(
         Action::SetStatus(s) => state.bindings = s,
         Action::ApplyBindingEvent(ev) => {
             state.apply_binding_event(&ev, now_unix());
-            ctx.reload_cached(state, views);
+            ctx.schedule_reload();
         }
         Action::SetAccountInfo(info) => state.account_info = info.map(|b| *b),
         Action::SetUpdateState(u) => state.update_state = *u,
@@ -74,16 +86,16 @@ pub async fn dispatch_action(
             let _ = ctx.ws.save_ui_preferences(&state.preferences);
             ctx.refresh_theme(state);
         }
-        Action::TogglePauseBinding(id) => mutate_binding(id, state, views, ctx, |b| {
+        Action::TogglePauseBinding(id) => mutate_binding(id, state, ctx, |b| {
             b.paused = !b.paused;
         }),
-        Action::ToggleBindingSyncMode(id) => mutate_binding(id, state, views, ctx, |b| {
+        Action::ToggleBindingSyncMode(id) => mutate_binding(id, state, ctx, |b| {
             b.sync_mode = match b.sync_mode {
                 SyncMode::Mirror => SyncMode::OnDemand,
                 SyncMode::OnDemand => SyncMode::Mirror,
             };
         }),
-        Action::ToggleBindingDeletePolicy(id) => mutate_binding(id, state, views, ctx, |b| {
+        Action::ToggleBindingDeletePolicy(id) => mutate_binding(id, state, ctx, |b| {
             b.delete_policy = match b.delete_policy {
                 DeletePolicy::KeepRemote => DeletePolicy::Mirror,
                 DeletePolicy::Mirror => DeletePolicy::KeepRemote,
@@ -98,7 +110,7 @@ pub async fn dispatch_action(
                     Err(e) => state.record_warning(e.to_string(), now_unix()),
                 }
             }
-            ctx.reload_cached(state, views);
+            ctx.schedule_reload();
         }
         Action::ConfirmRemoveBinding(id) => {
             let res = match &ctx.coordinator {
@@ -109,7 +121,7 @@ pub async fn dispatch_action(
                 Ok(()) => state.record_notice("Removed folder link", now_unix()),
                 Err(e) => state.record_warning(e.to_string(), now_unix()),
             }
-            ctx.reload_cached(state, views);
+            ctx.schedule_reload();
         }
         Action::TriggerSyncAll => match &ctx.coordinator {
             Some(c) => backend::spawn_sync_all(Arc::clone(c), ctx.msg_tx.clone()),
@@ -146,6 +158,13 @@ pub async fn dispatch_action(
         }
         Action::RollbackUpdate => backend::spawn_rollback_update(ctx.msg_tx.clone()),
         Action::ClearCache => {
+            if state.any_sync_in_flight() {
+                state.record_warning(
+                    "Wait for active transfers to finish or pause sync before clearing cache",
+                    now_unix(),
+                );
+                return;
+            }
             let files_dir = ctx.data_dir.join("tdlib").join("files");
             let tx = ctx.msg_tx.clone();
             tokio::task::spawn_blocking(move || {
@@ -167,7 +186,6 @@ pub async fn dispatch_action(
 fn mutate_binding(
     id: BindingId,
     state: &mut AppState,
-    views: &mut UiViews,
     ctx: &mut LiveContext,
     f: impl FnOnce(&mut SyncBinding),
 ) {
@@ -186,7 +204,7 @@ fn mutate_binding(
     if let Err(err) = res {
         state.record_warning(err.to_string(), now_unix());
     }
-    ctx.reload_cached(state, views);
+    ctx.schedule_reload();
 }
 
 async fn handle_sign_out(state: &mut AppState, views: &mut UiViews, ctx: &mut LiveContext) {
@@ -202,7 +220,11 @@ async fn handle_sign_out(state: &mut AppState, views: &mut UiViews, ctx: &mut Li
         Ok(()) => {
             ctx.coordinator = None;
             ctx.transport = None;
-            backend::spawn_restart_after_sign_out(ctx.data_dir.clone(), ctx.msg_tx.clone());
+            backend::spawn_restart_after_sign_out(
+                ctx.data_dir.clone(),
+                ctx.msg_tx.clone(),
+                ctx.app_cancel.child_token(),
+            );
         }
         Err(err) => {
             ctx.signing_out = false;

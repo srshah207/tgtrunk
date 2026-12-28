@@ -2,15 +2,14 @@
 
 use std::sync::Arc;
 
-use tgtrunk_model::{ChannelRecord, WorkspaceStore};
 use tgtrunk_transport_tdlib::AuthorizationState;
 
 use super::add_folder::{ChannelOption, DryRunCounts};
 use super::backend::{self, RuntimeMsg};
-use super::dispatch::submit_add_folder;
+use super::dispatch::{ensure_channel_row, submit_add_folder, trigger_preview_if_ready};
 use super::now_unix;
 use super::onboarding::AuthSubStep;
-use super::runtime::{LiveContext, UiViews};
+use super::runtime::{LiveContext, UiViews, apply_cached_snapshot};
 use super::state::{ActiveScreen, AppState, UpdateViewState};
 
 pub fn apply_runtime_msg(
@@ -40,27 +39,24 @@ pub fn apply_runtime_msg(
         RuntimeMsg::ChannelCreated {
             channel,
             target_screen,
+            submit_after_create,
         } => {
             let idx = ctx.channels.len();
             ctx.channels.push(ChannelOption {
                 channel_id: channel.id,
                 title: channel.title.clone(),
             });
-            let _ = ctx.ws.upsert_channel(&ChannelRecord {
-                channel_id: channel.id,
-                title: channel.title,
-                checkpoint_msg_id: None,
-                last_loro_vv: None,
-                last_snapshot_edit_date: 0,
-                last_seen_at: Some(now_unix()),
-            });
+            let _ = ensure_channel_row(&ctx.ws, channel.id, &channel.title, now_unix());
             ctx.sync_channel_lists(views);
             views.onboarding.creating_channel = false;
             views.add_folder.creating_channel = false;
             views.add_folder.selected_channel = idx;
             views.onboarding.selected_channel = idx;
-            if ctx.pending_add_after_channel {
-                ctx.pending_add_after_channel = false;
+            let should_submit = submit_after_create
+                && ctx.pending_add_after_channel
+                && state.screen == ActiveScreen::AddFolder;
+            ctx.pending_add_after_channel = false;
+            if should_submit {
                 submit_add_folder(state, views, ctx);
             } else {
                 state.screen = target_screen;
@@ -73,29 +69,46 @@ pub fn apply_runtime_msg(
             ctx.coordinator = Some(coordinator);
             ctx.watch_cancel = Some(watch_cancel);
             state.online = true;
-            ctx.reload_cached(state, views);
+            ctx.schedule_reload();
+            if state.screen == ActiveScreen::AddFolder {
+                trigger_preview_if_ready(views, ctx);
+            }
         }
         RuntimeMsg::BindingEvent(ev) => {
             state.apply_binding_event(&ev, now_unix());
-            ctx.reload_cached(state, views);
+            ctx.schedule_reload();
         }
+        RuntimeMsg::SnapshotLoaded(snap) => {
+            ctx.reload_in_flight = false;
+            apply_cached_snapshot(*snap, state, views);
+            if ctx.reload_pending {
+                ctx.schedule_reload();
+            }
+        }
+        RuntimeMsg::CacheSizeUpdated(bytes) => views.settings.tech.tdlib_cache_bytes = bytes,
         RuntimeMsg::AccountLoaded(info) => state.account_info = info,
-        RuntimeMsg::TitlesRefreshed => ctx.reload_cached(state, views),
-        RuntimeMsg::PreviewReady(p) => {
+        RuntimeMsg::TitlesRefreshed => ctx.schedule_reload(),
+        RuntimeMsg::PreviewReady {
+            generation,
+            preview,
+        } => {
+            if generation != ctx.preview_generation {
+                return;
+            }
             views.add_folder.preview = DryRunCounts {
-                upload: p.uploads,
-                download: p.downloads,
-                skipped_over_limit: p.skipped_too_large.len() + p.skipped_os.len(),
-                cloud: p.cloud_only,
+                upload: preview.uploads,
+                download: preview.downloads,
+                skipped_over_limit: preview.skipped_too_large.len() + preview.skipped_os.len(),
+                cloud: preview.cloud_only,
             };
         }
         RuntimeMsg::TaskOk(m) | RuntimeMsg::Notice(m) => {
             state.record_notice(m, now_unix());
-            ctx.reload_cached(state, views);
+            ctx.schedule_reload();
         }
         RuntimeMsg::TaskErr(m) | RuntimeMsg::Warning(m) => {
             state.record_warning(m, now_unix());
-            ctx.reload_cached(state, views);
+            ctx.schedule_reload();
         }
         RuntimeMsg::UpdateChecked(Ok(Some(r))) => {
             state.update_state = UpdateViewState::Available(r)
@@ -120,7 +133,7 @@ pub fn apply_runtime_msg(
             state.update_state = UpdateViewState::Error(format!("Rollback failed: {e}"));
         }
         RuntimeMsg::CacheCleared(Ok(bytes)) => {
-            ctx.reload_cached(state, views);
+            ctx.schedule_cache_size_refresh();
             state.record_notice(
                 format!("Cleared {} of cache", indicatif::HumanBytes(bytes)),
                 now_unix(),
@@ -169,6 +182,7 @@ fn apply_auth_state(
                     backend::spawn_coordinator_bootstrap(
                         Arc::clone(tr),
                         Arc::clone(&ctx.ws),
+                        None,
                         ctx.app_cancel.clone(),
                         ctx.msg_tx.clone(),
                     );

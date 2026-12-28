@@ -1,0 +1,371 @@
+//! Regression tests for review fixes (sign-out auth stream, onboarding guards,
+//! checkpoint preservation, preview debouncing, cached reload, cache clear safety).
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tgtrunk_model::{
+    BindingId, BindingStatus, ChannelId, ChannelRecord, ChannelSummary, DeletePolicy, DeviceId,
+    DryRunPreview, FileEntry, MessageId, NodeId, RelPath, Sha256Hex, SyncBinding, SyncMode,
+    WorkspaceStore,
+};
+use tgtrunk_store::SqliteWorkspaceStore;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use super::actions::Action;
+use super::actions_exec::dispatch_action;
+use super::add_folder::ChannelOption;
+use super::backend::RuntimeMsg;
+use super::dispatch::{ensure_channel_row, handle_key_event, validate_step2_submit};
+use super::messages::apply_runtime_msg;
+use super::onboarding::AuthSubStep;
+use super::runtime::{
+    CachedSnapshot, LiveContext, UiViews, apply_cached_snapshot, build_file_rows,
+};
+use super::settings::TechnicalPaths;
+use super::state::{ActiveScreen, ActivityItem, AppState, FileStatusKind};
+use super::theme::{ThemeTokens, detect_term_profile};
+
+fn test_harness(
+    temp: &tempfile::TempDir,
+) -> (AppState, UiViews, LiveContext, mpsc::Receiver<RuntimeMsg>) {
+    let ws = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("in-memory ws"));
+    let (msg_tx, msg_rx) = mpsc::channel(32);
+    let state = AppState::new();
+    let tech = TechnicalPaths {
+        data_dir: temp.path().to_path_buf(),
+        db_path: temp.path().join("local.db"),
+        log_path: temp.path().join("tgtrunk.log"),
+        device_id: None,
+        tdlib_cache_bytes: 0,
+    };
+    let views = UiViews::new(&state, tech);
+    let theme = ThemeTokens::from_preferences(&state.preferences, detect_term_profile());
+    let ctx = LiveContext {
+        data_dir: temp.path().to_path_buf(),
+        ws,
+        transport: None,
+        coordinator: None,
+        watch_cancel: None,
+        app_cancel: CancellationToken::new(),
+        msg_tx,
+        channels: Vec::new(),
+        theme,
+        signing_out: false,
+        pending_add_after_channel: false,
+        preview_generation: 0,
+        last_preview_key: None,
+        preview_cancel: None,
+        reload_in_flight: false,
+        reload_pending: false,
+        current_version: "0.1.0",
+    };
+    (state, views, ctx, msg_rx)
+}
+
+fn seed_channel(ws: &SqliteWorkspaceStore, id: i64, title: &str, ck: Option<i64>) -> ChannelRecord {
+    let rec = ChannelRecord {
+        channel_id: ChannelId::new(id),
+        title: title.to_owned(),
+        checkpoint_msg_id: ck.map(MessageId::new),
+        last_loro_vv: ck.map(|_| vec![1, 2, 3, 4]),
+        last_snapshot_edit_date: if ck.is_some() { 42 } else { 0 },
+        last_seen_at: Some(100),
+    };
+    ws.upsert_channel(&rec).expect("upsert channel");
+    rec
+}
+
+fn mk_binding(channel_id: ChannelId, local_root: PathBuf, mode: SyncMode) -> SyncBinding {
+    SyncBinding {
+        binding_id: BindingId::new(),
+        channel_id,
+        local_root,
+        remote_prefix: None,
+        sync_mode: mode,
+        delete_policy: DeletePolicy::KeepRemote,
+        paused: false,
+        created_at: 100,
+    }
+}
+
+fn mk_status(
+    binding: SyncBinding,
+    title: &str,
+    ck: Option<MessageId>,
+    in_flight: bool,
+) -> BindingStatus {
+    BindingStatus {
+        binding,
+        channel_title: title.to_owned(),
+        checkpoint_msg_id: ck,
+        pending_jobs: 0,
+        blocked_deletes: 0,
+        index_unavailable: false,
+        active_transfers: 0,
+        synced_count: 1,
+        sync_in_flight: in_flight,
+    }
+}
+
+#[test]
+fn onboarding_step2_holds_when_disconnected() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut state, mut views, mut ctx, _rx) = test_harness(&temp);
+    state.screen = ActiveScreen::Onboarding;
+    (state.onboarding_step, views.onboarding.step) = (2, 2);
+    views.onboarding.auth_step = AuthSubStep::Phone;
+    views.onboarding.phone = tui_input::Input::new("+15550109999".to_owned());
+
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let _ = handle_key_event(enter, &mut state, &mut views, &mut ctx);
+    assert_eq!(
+        (views.onboarding.step, views.onboarding.auth_step),
+        (2, AuthSubStep::Phone)
+    );
+    assert!(views.onboarding.auth_error.is_some());
+
+    views.onboarding.auth_step = AuthSubStep::Code;
+    views.onboarding.code = tui_input::Input::new("12345".to_owned());
+    let _ = handle_key_event(enter, &mut state, &mut views, &mut ctx);
+    assert_eq!(
+        (views.onboarding.step, views.onboarding.auth_step),
+        (2, AuthSubStep::Code)
+    );
+}
+
+#[test]
+fn step2_validation_rejects_disconnected_and_empty_inputs() {
+    assert!(validate_step2_submit(false, AuthSubStep::Phone, "+1555").is_err());
+    assert!(validate_step2_submit(true, AuthSubStep::Phone, "   ").is_err());
+    assert!(validate_step2_submit(true, AuthSubStep::Code, "").is_err());
+    assert!(validate_step2_submit(true, AuthSubStep::Password, "").is_err());
+    assert!(validate_step2_submit(true, AuthSubStep::Phone, "+15550109999").is_ok());
+}
+
+#[test]
+fn on_demand_file_flips_cloud_to_synced_when_present_locally() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (_state, _views, ctx, _rx) = test_harness(&temp);
+    let ch = seed_channel(&ctx.ws, -100_123, "Docs", Some(10));
+    let binding = mk_binding(ch.channel_id, temp.path().to_path_buf(), SyncMode::OnDemand);
+    ctx.ws.create_binding(&binding).expect("create binding");
+    let bs = ctx.ws.binding_store(binding.binding_id);
+    bs.upsert_synced_file(&FileEntry {
+        node_id: NodeId::new(),
+        rel_path: RelPath::parse("notes.txt").expect("rel"),
+        name: "notes.txt".to_owned(),
+        size: 5,
+        mtime: 100,
+        sha256: Sha256Hex::parse(&"a".repeat(64)).expect("sha"),
+        msg_id: Some(MessageId::new(7)),
+        remote_file_id: Some("rf1".to_owned()),
+        device_id: DeviceId::new(),
+    })
+    .expect("synced file");
+    let status = mk_status(binding, &ch.title, ch.checkpoint_msg_id, false);
+
+    let rows_missing = build_file_rows(&ctx.ws, std::slice::from_ref(&status));
+    assert_eq!(rows_missing[0].status, FileStatusKind::Cloud);
+    assert!(rows_missing[0].local_root.as_os_str().is_empty());
+
+    fs::write(temp.path().join("notes.txt"), b"hello").expect("write");
+    let rows_present = build_file_rows(&ctx.ws, &[status]);
+    assert_eq!(rows_present[0].status, FileStatusKind::Synced);
+    assert_eq!(rows_present[0].local_root, temp.path());
+}
+
+#[tokio::test]
+async fn clear_cache_refuses_when_transfers_or_syncs_active() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let files_dir = temp.path().join("tdlib").join("files");
+    fs::create_dir_all(&files_dir).expect("mkdir");
+    let staged = files_dir.join("active.bin");
+    fs::write(&staged, b"payload").expect("write staged");
+
+    let (mut state, mut views, mut ctx, _rx) = test_harness(&temp);
+    let bid = BindingId::new();
+    state.active_transfers.insert(
+        (bid, "active.bin".to_owned()),
+        ActivityItem {
+            binding_id: bid,
+            channel_title: "Work".to_owned(),
+            local_root: temp.path().to_path_buf(),
+            rel_path: RelPath::parse("active.bin").expect("rel"),
+            done: 1,
+            total: 7,
+            started_at: Instant::now(),
+        },
+    );
+    dispatch_action(Action::ClearCache, &mut state, &mut views, &mut ctx).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(staged.exists() && !state.warnings.is_empty());
+
+    let (mut state2, mut views2, mut ctx2, _rx2) = test_harness(&temp);
+    let binding = mk_binding(
+        ChannelId::new(-100_001),
+        temp.path().to_path_buf(),
+        SyncMode::Mirror,
+    );
+    state2.bindings.push(mk_status(binding, "Work", None, true));
+    dispatch_action(Action::ClearCache, &mut state2, &mut views2, &mut ctx2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(staged.exists() && !state2.warnings.is_empty());
+}
+
+#[tokio::test]
+async fn leaving_add_folder_clears_pending_add_after_channel() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut state, mut views, mut ctx, _rx) = test_harness(&temp);
+    (state.screen, state.previous_screen) = (ActiveScreen::AddFolder, ActiveScreen::Files);
+    ctx.pending_add_after_channel = true;
+    ctx.channels.push(ChannelOption {
+        channel_id: ChannelId::new(-100_005),
+        title: "Existing".to_owned(),
+    });
+
+    dispatch_action(Action::Back, &mut state, &mut views, &mut ctx).await;
+    assert!(!ctx.pending_add_after_channel);
+
+    state.screen = ActiveScreen::AddFolder;
+    ctx.pending_add_after_channel = true;
+    dispatch_action(
+        Action::Navigate(ActiveScreen::Folders),
+        &mut state,
+        &mut views,
+        &mut ctx,
+    )
+    .await;
+    assert!(!ctx.pending_add_after_channel);
+
+    apply_runtime_msg(
+        RuntimeMsg::ChannelCreated {
+            channel: ChannelSummary {
+                id: ChannelId::new(-100_007),
+                title: "Later".to_owned(),
+            },
+            target_screen: ActiveScreen::AddFolder,
+            submit_after_create: true,
+        },
+        &mut state,
+        &mut views,
+        &mut ctx,
+    );
+    assert!(views.add_folder.error.is_none());
+}
+
+#[test]
+fn ensure_channel_row_preserves_existing_checkpoint_metadata() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (_state, _views, ctx, _rx) = test_harness(&temp);
+    let existing = seed_channel(&ctx.ws, -100_555, "Old Title", Some(99));
+    ensure_channel_row(&ctx.ws, existing.channel_id, "New Title", 200).expect("ensure");
+
+    let after = ctx
+        .ws
+        .get_channel(existing.channel_id)
+        .expect("get")
+        .expect("present");
+    assert_eq!(after.title, "New Title");
+    assert_eq!(after.checkpoint_msg_id, Some(MessageId::new(99)));
+    assert_eq!(after.last_loro_vv, Some(vec![1, 2, 3, 4]));
+    assert_eq!(
+        (after.last_snapshot_edit_date, after.last_seen_at),
+        (42, Some(200))
+    );
+
+    let new_id = ChannelId::new(-100_556);
+    ensure_channel_row(&ctx.ws, new_id, "Fresh", 201).expect("insert");
+    let inserted = ctx.ws.get_channel(new_id).expect("get").expect("present");
+    assert_eq!(
+        (inserted.title.as_str(), inserted.checkpoint_msg_id),
+        ("Fresh", None)
+    );
+}
+
+#[test]
+fn paused_delete_files_clears_stale_entries_on_snapshot_apply() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut state, mut views, _ctx, _rx) = test_harness(&temp);
+    let (cleared_bid, kept_bid) = (BindingId::new(), BindingId::new());
+    views
+        .activity
+        .paused_delete_files
+        .insert(cleared_bid, vec!["old.txt".to_owned()]);
+    views
+        .activity
+        .paused_delete_files
+        .insert(kept_bid, vec!["keep.txt".to_owned()]);
+
+    let snap = CachedSnapshot {
+        bindings: Vec::new(),
+        file_rows: Vec::new(),
+        dismissed_counts: Default::default(),
+        paused_delete_files: [(kept_bid, vec!["keep.txt".to_owned()])]
+            .into_iter()
+            .collect(),
+    };
+    apply_cached_snapshot(snap, &mut state, &mut views);
+    assert!(
+        !views
+            .activity
+            .paused_delete_files
+            .contains_key(&cleared_bid)
+    );
+    assert_eq!(
+        views.activity.paused_delete_files.get(&kept_bid),
+        Some(&vec!["keep.txt".to_owned()])
+    );
+}
+
+#[test]
+fn preview_ready_discards_stale_generation_and_applies_current() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut state, mut views, mut ctx, _rx) = test_harness(&temp);
+    ctx.preview_generation = 5;
+    let mk_preview = |uploads, downloads, cloud_only, skipped_too_large| DryRunPreview {
+        uploads,
+        downloads,
+        cloud_only,
+        upload_bytes: 0,
+        download_bytes: 0,
+        cloud_bytes: 0,
+        skipped_too_large,
+        skipped_os: Vec::new(),
+    };
+    apply_runtime_msg(
+        RuntimeMsg::PreviewReady {
+            generation: 4,
+            preview: mk_preview(99, 88, 0, Vec::new()),
+        },
+        &mut state,
+        &mut views,
+        &mut ctx,
+    );
+    assert_eq!(
+        (
+            views.add_folder.preview.upload,
+            views.add_folder.preview.download
+        ),
+        (0, 0)
+    );
+
+    let skipped = vec![(RelPath::parse("big.iso").expect("rel"), 3_000_000_000)];
+    apply_runtime_msg(
+        RuntimeMsg::PreviewReady {
+            generation: 5,
+            preview: mk_preview(3, 2, 1, skipped),
+        },
+        &mut state,
+        &mut views,
+        &mut ctx,
+    );
+    assert_eq!(views.add_folder.preview.upload, 3);
+    assert_eq!(views.add_folder.preview.download, 2);
+    assert_eq!(views.add_folder.preview.cloud, 1);
+    assert_eq!(views.add_folder.preview.skipped_over_limit, 1);
+}

@@ -19,6 +19,8 @@ pub mod state;
 #[cfg(test)]
 mod test_helpers;
 #[cfg(test)]
+mod test_review_fixes;
+#[cfg(test)]
 mod test_runtime;
 #[cfg(test)]
 mod test_screens_late;
@@ -248,9 +250,15 @@ pub async fn run_tui_live(
         theme,
         signing_out: false,
         pending_add_after_channel: false,
+        preview_generation: 0,
+        last_preview_key: None,
+        preview_cancel: None,
+        reload_in_flight: false,
+        reload_pending: false,
         current_version,
     };
-    ctx.reload_cached(&mut state, &mut views);
+    ctx.reload_cached_sync(&mut state, &mut views);
+    ctx.schedule_cache_size_refresh();
     state.screen = if has_credentials && !state.bindings.is_empty() {
         ActiveScreen::Files
     } else {

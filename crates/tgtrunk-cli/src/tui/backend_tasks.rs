@@ -1,39 +1,65 @@
 //! Background sync, fetch, delete-confirm, and release-updater tasks for the live TUI.
 
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tgtrunk_model::{BindingId, ChannelId, DeletePolicy, NodeId, RelPath, SyncMode};
 use tgtrunk_secrets::KeyringSecretStore;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::release_updater::{self, AvailableRelease};
 use crate::{KEYRING_SERVICE, start_tdlib_transport};
 
-use super::backend::{CliCoordinator, RuntimeMsg, UPDATE_REPO_NAME, UPDATE_REPO_OWNER};
+use super::backend::{
+    CliCoordinator, RuntimeMsg, UPDATE_REPO_NAME, UPDATE_REPO_OWNER, spawn_auth_state_forwarder,
+};
+
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(300);
+
+pub struct PreviewRequest {
+    pub generation: u64,
+    pub local_root: PathBuf,
+    pub channel_id: ChannelId,
+    pub remote_prefix: Option<RelPath>,
+    pub sync_mode: SyncMode,
+    pub delete_policy: DeletePolicy,
+}
 
 pub fn spawn_preview_binding(
     coordinator: Arc<CliCoordinator>,
-    local_root: PathBuf,
-    channel_id: ChannelId,
-    remote_prefix: Option<RelPath>,
-    sync_mode: SyncMode,
-    delete_policy: DeletePolicy,
+    req: PreviewRequest,
+    cancel: CancellationToken,
     tx: mpsc::Sender<RuntimeMsg>,
 ) {
     tokio::spawn(async move {
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(PREVIEW_DEBOUNCE) => {}
+        }
         let res = coordinator
             .preview_binding(
-                &local_root,
-                channel_id,
-                remote_prefix.as_ref(),
-                sync_mode,
-                delete_policy,
+                &req.local_root,
+                req.channel_id,
+                req.remote_prefix.as_ref(),
+                req.sync_mode,
+                req.delete_policy,
             )
             .await;
+        if cancel.is_cancelled() {
+            return;
+        }
         match res {
             Ok(preview) => {
-                let _ = tx.send(RuntimeMsg::PreviewReady(preview)).await;
+                let _ = tx
+                    .send(RuntimeMsg::PreviewReady {
+                        generation: req.generation,
+                        preview,
+                    })
+                    .await;
             }
             Err(err) => {
                 let _ = tx
@@ -178,13 +204,62 @@ pub fn spawn_rollback_update(tx: mpsc::Sender<RuntimeMsg>) {
     });
 }
 
-pub fn spawn_restart_after_sign_out(data_dir: PathBuf, tx: mpsc::Sender<RuntimeMsg>) {
+pub fn spawn_restart_after_sign_out(
+    data_dir: PathBuf,
+    tx: mpsc::Sender<RuntimeMsg>,
+    cancel: CancellationToken,
+) {
     tokio::spawn(async move {
         let secrets = KeyringSecretStore::new(KEYRING_SERVICE);
         let restarted = start_tdlib_transport(&secrets, &data_dir)
             .await
             .map(Arc::new)
             .map_err(|e| e.to_string());
-        let _ = tx.send(RuntimeMsg::SignedOut { restarted }).await;
+        if let Ok(tr) = &restarted {
+            let auth_rx = tr.subscribe_auth_states();
+            let initial = tr.authorization_state();
+            let _ = tx
+                .send(RuntimeMsg::SignedOut {
+                    restarted: Ok(Arc::clone(tr)),
+                })
+                .await;
+            spawn_auth_state_forwarder(Arc::clone(tr), auth_rx, initial, tx, cancel);
+        } else {
+            let _ = tx.send(RuntimeMsg::SignedOut { restarted }).await;
+        }
     });
+}
+
+pub fn dir_size_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(ft) if ft.is_dir() => dir_size_bytes(&entry.path()),
+            Ok(ft) if ft.is_file() => entry.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
+pub fn clear_dir_contents(dir: &Path) -> io::Result<u64> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0_u64;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            removed += clear_dir_contents(&path)?;
+            let _ = fs::remove_dir(&path);
+        } else if ft.is_file() {
+            removed += entry.metadata().map_or(0, |m| m.len());
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(removed)
 }

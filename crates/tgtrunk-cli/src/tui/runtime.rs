@@ -1,9 +1,7 @@
 //! Live TUI view bundle, screen rendering, hit-testing, and cached `local.db` loaders.
 
 use std::collections::HashMap;
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
@@ -11,7 +9,10 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::{Clear, Paragraph, Wrap};
-use tgtrunk_model::{BindingId, BindingStatus, ChannelId, ChannelRecord, SyncMode, WorkspaceStore};
+use tgtrunk_model::{
+    BindingId, BindingStatus, ChannelId, ChannelRecord, DeletePolicy, RelPath, SyncMode,
+    WorkspaceStore,
+};
 use tgtrunk_store::SqliteWorkspaceStore;
 use tgtrunk_transport_tdlib::TdlibTransport;
 use tokio::sync::mpsc;
@@ -20,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use super::actions::{Action, HitRegistry, HitTarget};
 use super::activity;
 use super::add_folder::{self, AddFolderState, ChannelOption};
-use super::backend::{CliCoordinator, RuntimeMsg};
+use super::backend::{CliCoordinator, RuntimeMsg, dir_size_bytes};
 use super::files::{self, FilesViewState};
 use super::folders::{self, FoldersViewState};
 use super::onboarding::{self, OnboardingChannel, OnboardingState};
@@ -52,6 +53,22 @@ impl UiViews {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewInputKey {
+    pub local_root: PathBuf,
+    pub channel_id: ChannelId,
+    pub remote_prefix: Option<RelPath>,
+    pub sync_mode: SyncMode,
+    pub delete_policy: DeletePolicy,
+}
+
+pub struct CachedSnapshot {
+    pub bindings: Vec<BindingStatus>,
+    pub file_rows: Vec<FileRow>,
+    pub dismissed_counts: HashMap<BindingId, usize>,
+    pub paused_delete_files: HashMap<BindingId, Vec<String>>,
+}
+
 pub struct LiveContext {
     pub data_dir: PathBuf,
     pub ws: Arc<SqliteWorkspaceStore>,
@@ -64,6 +81,11 @@ pub struct LiveContext {
     pub theme: ThemeTokens,
     pub signing_out: bool,
     pub pending_add_after_channel: bool,
+    pub preview_generation: u64,
+    pub last_preview_key: Option<PreviewInputKey>,
+    pub preview_cancel: Option<CancellationToken>,
+    pub reload_in_flight: bool,
+    pub reload_pending: bool,
     pub current_version: &'static str,
 }
 
@@ -72,29 +94,44 @@ impl LiveContext {
         self.theme = ThemeTokens::from_preferences(&state.preferences, detect_term_profile());
     }
 
-    pub fn reload_cached(&self, state: &mut AppState, views: &mut UiViews) {
-        if let Some(coord) = &self.coordinator {
-            if let Ok(statuses) = coord.list_statuses() {
-                state.bindings = statuses;
-            }
-            for st in &state.bindings {
-                let bid = st.binding.binding_id;
-                let files: Vec<String> = coord
-                    .list_blocked_delete_paths(bid)
-                    .into_iter()
-                    .map(|p| p.to_string())
-                    .collect();
-                if !files.is_empty() {
-                    views.activity.paused_delete_files.insert(bid, files);
-                }
-            }
-        } else if let Ok(statuses) = load_statuses_from_store(&self.ws) {
-            state.bindings = statuses;
+    pub fn cancel_add_folder_pending(&mut self) {
+        self.pending_add_after_channel = false;
+        self.last_preview_key = None;
+        if let Some(cancel) = self.preview_cancel.take() {
+            cancel.cancel();
         }
-        state.file_rows = build_file_rows(&self.ws, &state.bindings);
-        views.folders.dismissed_counts = dismissed_counts(&self.ws, &state.bindings);
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+    }
+
+    pub fn reload_cached_sync(&self, state: &mut AppState, views: &mut UiViews) {
+        if let Some(snap) = load_cached_snapshot(&self.ws, self.coordinator.as_deref()) {
+            apply_cached_snapshot(snap, state, views);
+        }
+    }
+
+    pub fn schedule_reload(&mut self) {
+        if self.reload_in_flight {
+            self.reload_pending = true;
+            return;
+        }
+        self.reload_in_flight = true;
+        self.reload_pending = false;
+        let ws = Arc::clone(&self.ws);
+        let coord = self.coordinator.clone();
+        let tx = self.msg_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(snap) = load_cached_snapshot(&ws, coord.as_deref()) {
+                let _ = tx.blocking_send(RuntimeMsg::SnapshotLoaded(Box::new(snap)));
+            }
+        });
+    }
+
+    pub fn schedule_cache_size_refresh(&self) {
         let files_dir = self.data_dir.join("tdlib").join("files");
-        views.settings.tech.tdlib_cache_bytes = dir_size_bytes(&files_dir);
+        let tx = self.msg_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = tx.blocking_send(RuntimeMsg::CacheSizeUpdated(dir_size_bytes(&files_dir)));
+        });
     }
 
     pub fn sync_channel_lists(&self, views: &mut UiViews) {
@@ -108,6 +145,45 @@ impl LiveContext {
             .collect();
         views.add_folder.channels = self.channels.clone();
     }
+}
+
+pub fn load_cached_snapshot(
+    ws: &SqliteWorkspaceStore,
+    coordinator: Option<&CliCoordinator>,
+) -> Option<CachedSnapshot> {
+    let bindings = match coordinator {
+        Some(coord) => coord.list_statuses().ok()?,
+        None => load_statuses_from_store(ws).ok()?,
+    };
+    let mut paused_delete_files = HashMap::new();
+    if let Some(coord) = coordinator {
+        for st in &bindings {
+            let bid = st.binding.binding_id;
+            let files: Vec<String> = coord
+                .list_blocked_delete_paths(bid)
+                .into_iter()
+                .map(|p| p.to_string())
+                .collect();
+            if !files.is_empty() {
+                paused_delete_files.insert(bid, files);
+            }
+        }
+    }
+    let file_rows = build_file_rows(ws, &bindings);
+    let dismissed_counts = dismissed_counts(ws, &bindings);
+    Some(CachedSnapshot {
+        bindings,
+        file_rows,
+        dismissed_counts,
+        paused_delete_files,
+    })
+}
+
+pub fn apply_cached_snapshot(snap: CachedSnapshot, state: &mut AppState, views: &mut UiViews) {
+    state.bindings = snap.bindings;
+    state.file_rows = snap.file_rows;
+    views.folders.dismissed_counts = snap.dismissed_counts;
+    views.activity.paused_delete_files = snap.paused_delete_files;
 }
 
 pub fn load_statuses_from_store(ws: &SqliteWorkspaceStore) -> anyhow::Result<Vec<BindingStatus>> {
@@ -148,18 +224,19 @@ pub fn build_file_rows(ws: &SqliteWorkspaceStore, statuses: &[BindingStatus]) ->
             continue;
         };
         for f in files {
+            let local_missing = st.binding.sync_mode == SyncMode::OnDemand
+                && f.msg_id.is_some()
+                && !st.binding.local_root.join(f.rel_path.as_str()).exists();
             let status = if skipped.contains(&f.node_id) {
                 FileStatusKind::Skipped
             } else if st.sync_in_flight && pending_len > 0 {
                 FileStatusKind::Pending(pending_len)
-            } else if st.binding.sync_mode == SyncMode::OnDemand && f.msg_id.is_some() {
+            } else if local_missing {
                 FileStatusKind::Cloud
             } else {
                 FileStatusKind::Synced
             };
-            let local_root = if status == FileStatusKind::Cloud
-                && !st.binding.local_root.join(f.rel_path.as_str()).exists()
-            {
+            let local_root = if status == FileStatusKind::Cloud {
                 PathBuf::new()
             } else {
                 st.binding.local_root.clone()
@@ -203,40 +280,6 @@ pub fn dismissed_counts(
             (n > 0).then_some((st.binding.binding_id, n))
         })
         .collect()
-}
-
-pub fn dir_size_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|entry| match entry.file_type() {
-            Ok(ft) if ft.is_dir() => dir_size_bytes(&entry.path()),
-            Ok(ft) if ft.is_file() => entry.metadata().map_or(0, |m| m.len()),
-            _ => 0,
-        })
-        .sum()
-}
-
-pub fn clear_dir_contents(dir: &Path) -> io::Result<u64> {
-    if !dir.exists() {
-        return Ok(0);
-    }
-    let mut removed = 0_u64;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let ft = entry.file_type()?;
-        if ft.is_dir() {
-            removed += clear_dir_contents(&path)?;
-            let _ = fs::remove_dir(&path);
-        } else if ft.is_file() {
-            removed += entry.metadata().map_or(0, |m| m.len());
-            fs::remove_file(&path)?;
-        }
-    }
-    Ok(removed)
 }
 
 pub fn render_screen(

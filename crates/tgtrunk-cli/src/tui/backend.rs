@@ -8,8 +8,8 @@ use tgtrunk_engine::{EngineConfig, MultiBindingCoordinator};
 use tgtrunk_fs::{EchoGuard, LocalFs};
 use tgtrunk_meta::LoroMetadataStore;
 use tgtrunk_model::{
-    AccountInfo, BindingEvent, ChannelSummary, DeviceId, DryRunPreview, FileSystem, MetadataStore,
-    TgTrunkError, Transport, WorkspaceStore,
+    AccountInfo, BindingEvent, BindingId, ChannelSummary, DeviceId, DryRunPreview, FileSystem,
+    MetadataStore, TgTrunkError, Transport, WorkspaceStore,
 };
 use tgtrunk_secrets::{KEY_API_HASH, KEY_API_ID, KeyringSecretStore};
 use tgtrunk_store::SqliteWorkspaceStore;
@@ -21,10 +21,11 @@ use crate::release_updater::AvailableRelease;
 use crate::{KEYRING_SERVICE, SystemClock, peer_id_from_device, start_tdlib_transport};
 
 pub use super::backend_tasks::{
-    spawn_apply_update, spawn_confirm_deletes, spawn_fetch_node, spawn_preview_binding,
-    spawn_restart_after_sign_out, spawn_rollback_update, spawn_sync_all, spawn_sync_binding,
-    spawn_update_check,
+    PreviewRequest, clear_dir_contents, dir_size_bytes, spawn_apply_update, spawn_confirm_deletes,
+    spawn_fetch_node, spawn_preview_binding, spawn_restart_after_sign_out, spawn_rollback_update,
+    spawn_sync_all, spawn_sync_binding, spawn_update_check,
 };
+use super::runtime::CachedSnapshot;
 use super::state::ActiveScreen;
 
 pub type CliFsFactory = Box<dyn Fn(&Path) -> Arc<dyn FileSystem> + Send + Sync>;
@@ -50,15 +51,21 @@ pub enum RuntimeMsg {
     ChannelCreated {
         channel: ChannelSummary,
         target_screen: ActiveScreen,
+        submit_after_create: bool,
     },
     CoordinatorReady {
         coordinator: Arc<CliCoordinator>,
         watch_cancel: CancellationToken,
     },
     BindingEvent(Box<BindingEvent>),
+    SnapshotLoaded(Box<CachedSnapshot>),
+    CacheSizeUpdated(u64),
     AccountLoaded(Option<AccountInfo>),
     TitlesRefreshed,
-    PreviewReady(DryRunPreview),
+    PreviewReady {
+        generation: u64,
+        preview: DryRunPreview,
+    },
     TaskOk(String),
     TaskErr(String),
     UpdateChecked(Result<Option<AvailableRelease>, String>),
@@ -115,44 +122,72 @@ pub fn spawn_tdlib_connect(
                 return;
             }
         };
-        let mut auth_rx = transport.subscribe_auth_states();
+        let auth_rx = transport.subscribe_auth_states();
         let initial = transport.authorization_state();
         let _ = tx
             .send(RuntimeMsg::TransportReady(Arc::clone(&transport)))
             .await;
-        if let Some(st) = initial {
-            let is_done = matches!(st, AuthorizationState::Closed);
-            let _ = tx.send(RuntimeMsg::AuthState(st)).await;
-            if is_done {
-                return;
-            }
+        spawn_auth_state_forwarder(transport, auth_rx, initial, tx, cancel);
+    });
+}
+
+pub(crate) fn spawn_auth_state_forwarder(
+    transport: Arc<TdlibTransport>,
+    auth_rx: broadcast::Receiver<AuthorizationState>,
+    initial: Option<AuthorizationState>,
+    tx: mpsc::Sender<RuntimeMsg>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(forward_auth_states(
+        initial,
+        auth_rx,
+        move || transport.authorization_state(),
+        tx,
+        cancel,
+    ));
+}
+
+pub(crate) async fn forward_auth_states<F>(
+    initial: Option<AuthorizationState>,
+    mut auth_rx: broadcast::Receiver<AuthorizationState>,
+    current_state: F,
+    tx: mpsc::Sender<RuntimeMsg>,
+    cancel: CancellationToken,
+) where
+    F: Fn() -> Option<AuthorizationState>,
+{
+    if let Some(st) = initial {
+        let is_done = matches!(st, AuthorizationState::Closed);
+        let _ = tx.send(RuntimeMsg::AuthState(st)).await;
+        if is_done {
+            return;
         }
-        loop {
-            tokio::select! {
-                () = cancel.cancelled() => break,
-                res = tokio::time::timeout(AUTH_POLL_TIMEOUT, auth_rx.recv()) => match res {
-                    Ok(Ok(st)) => {
+    }
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            res = tokio::time::timeout(AUTH_POLL_TIMEOUT, auth_rx.recv()) => match res {
+                Ok(Ok(st)) => {
+                    let is_closed = matches!(st, AuthorizationState::Closed);
+                    let _ = tx.send(RuntimeMsg::AuthState(st)).await;
+                    if is_closed {
+                        break;
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    if let Some(st) = current_state() {
                         let is_closed = matches!(st, AuthorizationState::Closed);
                         let _ = tx.send(RuntimeMsg::AuthState(st)).await;
                         if is_closed {
                             break;
                         }
                     }
-                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
-                        if let Some(st) = transport.authorization_state() {
-                            let is_closed = matches!(st, AuthorizationState::Closed);
-                            let _ = tx.send(RuntimeMsg::AuthState(st)).await;
-                            if is_closed {
-                                break;
-                            }
-                        }
-                    }
-                    Ok(Err(broadcast::error::RecvError::Closed)) => break,
-                    Err(_) => {}
                 }
+                Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                Err(_) => {}
             }
         }
-    });
+    }
 }
 
 pub fn save_api_credentials(api_id: &str, api_hash: &str) -> Result<(), String> {
@@ -189,6 +224,7 @@ pub fn spawn_create_channel(
     transport: Arc<TdlibTransport>,
     title: String,
     target_screen: ActiveScreen,
+    submit_after_create: bool,
     tx: mpsc::Sender<RuntimeMsg>,
 ) {
     tokio::spawn(async move {
@@ -198,6 +234,7 @@ pub fn spawn_create_channel(
                     .send(RuntimeMsg::ChannelCreated {
                         channel,
                         target_screen,
+                        submit_after_create,
                     })
                     .await;
             }
@@ -215,6 +252,7 @@ pub fn spawn_create_channel(
 pub fn spawn_coordinator_bootstrap(
     transport: Arc<TdlibTransport>,
     ws: Arc<SqliteWorkspaceStore>,
+    initial_sync_binding: Option<BindingId>,
     app_cancel: CancellationToken,
     tx: mpsc::Sender<RuntimeMsg>,
 ) {
@@ -268,6 +306,9 @@ pub fn spawn_coordinator_bootstrap(
                 watch_cancel,
             })
             .await;
+        if let Some(binding_id) = initial_sync_binding {
+            spawn_sync_binding(Arc::clone(&coordinator), binding_id, tx.clone());
+        }
         if let Ok(info) = coordinator.account_info().await {
             let _ = tx.send(RuntimeMsg::AccountLoaded(Some(info))).await;
         }

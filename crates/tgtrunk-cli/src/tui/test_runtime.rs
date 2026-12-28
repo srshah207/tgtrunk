@@ -11,8 +11,11 @@ use tgtrunk_model::{
     TransferProgress, Transport, UiPreferences, WorkspaceStore,
 };
 use tgtrunk_store::SqliteWorkspaceStore;
+use tgtrunk_transport_tdlib::AuthorizationState;
 use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
 
+use super::backend::{RuntimeMsg, forward_auth_states};
 use super::onboarding::{AuthSubStep, OnboardingState};
 use super::state::{ActiveScreen, AppState, UpdateViewState};
 use super::{detect_post_update_state, mark_version_seen, sign_out_action};
@@ -256,4 +259,48 @@ async fn sign_out_action_preserves_bindings_and_api_keys_and_opens_step_2() {
         secrets.get("api_hash").expect("get api_hash").as_deref(),
         Some("a".repeat(32).as_str())
     );
+}
+
+#[tokio::test]
+async fn auth_state_forwarder_streams_relogin_states_and_stops_on_closed() {
+    let (auth_tx, auth_rx) = broadcast::channel(8);
+    let (msg_tx, mut msg_rx) = mpsc::channel(16);
+    let handle = tokio::spawn(forward_auth_states(
+        Some(AuthorizationState::WaitPhoneNumber),
+        auth_rx,
+        || Some(AuthorizationState::Ready),
+        msg_tx,
+        CancellationToken::new(),
+    ));
+    auth_tx.send(AuthorizationState::Ready).expect("send ready");
+    auth_tx
+        .send(AuthorizationState::Closed)
+        .expect("send closed");
+    handle.await.expect("forwarder exited on Closed");
+
+    let mut seen = Vec::new();
+    while let Ok(RuntimeMsg::AuthState(st)) = msg_rx.try_recv() {
+        seen.push(st);
+    }
+    assert!(matches!(
+        seen.as_slice(),
+        [
+            AuthorizationState::WaitPhoneNumber,
+            AuthorizationState::Ready,
+            AuthorizationState::Closed
+        ]
+    ));
+
+    let (_auth_tx2, auth_rx2) = broadcast::channel(4);
+    let (msg_tx2, _msg_rx2) = mpsc::channel(4);
+    let cancel2 = CancellationToken::new();
+    let handle2 = tokio::spawn(forward_auth_states(
+        None,
+        auth_rx2,
+        || None,
+        msg_tx2,
+        cancel2.clone(),
+    ));
+    cancel2.cancel();
+    handle2.await.expect("forwarder exited on cancel");
 }

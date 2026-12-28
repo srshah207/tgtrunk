@@ -4,13 +4,17 @@ use std::fs;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use tgtrunk_model::{BindingId, ChannelRecord, RelPath, WorkspaceStore, strip_verbatim_prefix};
+use tgtrunk_model::{
+    BindingId, ChannelId, ChannelRecord, RelPath, TgTrunkError, WorkspaceStore,
+    strip_verbatim_prefix,
+};
+use tgtrunk_store::SqliteWorkspaceStore;
 
 use super::actions::Action;
-use super::add_folder::{self, DryRunCounts};
-use super::backend::{self, RuntimeMsg};
+use super::add_folder::{self, AddFolderField, DryRunCounts};
+use super::backend::{self, PreviewRequest, RuntimeMsg};
 use super::onboarding::{self, AuthSubStep};
-use super::runtime::{LiveContext, UiViews};
+use super::runtime::{LiveContext, PreviewInputKey, UiViews};
 use super::state::{ActiveScreen, AppState};
 use super::{activity, files, folders, now_unix, settings};
 
@@ -49,10 +53,14 @@ pub fn handle_key_event(
         ActiveScreen::Files => files::handle_key(key, state, &mut views.files),
         ActiveScreen::Folders => folders::handle_key(key, state, &mut views.folders),
         ActiveScreen::AddFolder => {
+            let was_creating = views.add_folder.creating_channel
+                && views.add_folder.focused == AddFolderField::TelegramChannel;
             let act = add_folder::handle_key(key, &mut views.add_folder, &ctx.theme);
-            if act.is_none() && views.add_folder.can_submit() && !views.add_folder.creating_channel
-            {
-                trigger_preview(views, ctx);
+            if was_creating && !views.add_folder.creating_channel {
+                ctx.pending_add_after_channel = false;
+            }
+            if act.is_none() {
+                trigger_preview_if_ready(views, ctx);
             }
             act
         }
@@ -97,35 +105,34 @@ fn handle_onboarding_key(
         state.onboarding_step = views.onboarding.step;
         return None;
     }
-    if prev_step == 2
-        && key.code == KeyCode::Enter
-        && let Some(tr) = ctx.transport.clone()
-    {
+    if prev_step == 2 && key.code == KeyCode::Enter {
+        // Hold step/sub-step until TDLib emits AuthorizationState updates.
+        views.onboarding.step = 2;
+        views.onboarding.auth_step = prev_auth;
+        state.onboarding_step = 2;
+        let field_val = match prev_auth {
+            AuthSubStep::Phone => phone_val,
+            AuthSubStep::Code => code_val,
+            AuthSubStep::Password => pw_val,
+        };
+        if let Err(msg) = validate_step2_submit(ctx.transport.is_some(), prev_auth, &field_val) {
+            views.onboarding.auth_error = Some(msg);
+            return None;
+        }
+        let tr = ctx.transport.clone()?;
+        views.onboarding.auth_error = None;
         let tx = ctx.msg_tx.clone();
-        if prev_auth == AuthSubStep::Phone && !phone_val.is_empty() {
-            views.onboarding.auth_step = AuthSubStep::Phone;
-            tokio::spawn(async move {
-                if let Err(err) = tr.submit_phone(&phone_val).await {
-                    let _ = tx.send(RuntimeMsg::AuthError(err.to_string())).await;
-                }
-            });
-            return None;
-        }
-        if matches!(prev_auth, AuthSubStep::Code | AuthSubStep::Password) {
-            views.onboarding.step = 2;
-            let is_code = prev_auth == AuthSubStep::Code;
-            tokio::spawn(async move {
-                let res = if is_code {
-                    tr.submit_code(&code_val).await
-                } else {
-                    tr.submit_password(&pw_val).await
-                };
-                if let Err(err) = res {
-                    let _ = tx.send(RuntimeMsg::AuthError(err.to_string())).await;
-                }
-            });
-            return None;
-        }
+        tokio::spawn(async move {
+            let res = match prev_auth {
+                AuthSubStep::Phone => tr.submit_phone(&field_val).await,
+                AuthSubStep::Code => tr.submit_code(&field_val).await,
+                AuthSubStep::Password => tr.submit_password(&field_val).await,
+            };
+            if let Err(err) = res {
+                let _ = tx.send(RuntimeMsg::AuthError(err.to_string())).await;
+            }
+        });
+        return None;
     }
     if prev_step == 3 && matches!(act, Some(Action::Navigate(ActiveScreen::AddFolder))) {
         if creating && !new_title.is_empty() {
@@ -134,6 +141,7 @@ fn handle_onboarding_key(
                     Arc::clone(tr),
                     new_title,
                     ActiveScreen::AddFolder,
+                    false,
                     ctx.msg_tx.clone(),
                 );
                 return None;
@@ -143,14 +151,7 @@ fn handle_onboarding_key(
             .channels
             .get(views.onboarding.selected_channel)
         {
-            let _ = ctx.ws.upsert_channel(&ChannelRecord {
-                channel_id: ch.channel_id,
-                title: ch.title.clone(),
-                checkpoint_msg_id: None,
-                last_loro_vv: None,
-                last_snapshot_edit_date: 0,
-                last_seen_at: Some(now_unix()),
-            });
+            let _ = ensure_channel_row(&ctx.ws, ch.channel_id, &ch.title, now_unix());
             ctx.sync_channel_lists(views);
             views.add_folder.selected_channel = views.onboarding.selected_channel;
         }
@@ -159,7 +160,51 @@ fn handle_onboarding_key(
     act
 }
 
-fn trigger_preview(views: &UiViews, ctx: &LiveContext) {
+pub(super) fn validate_step2_submit(
+    has_transport: bool,
+    auth_step: AuthSubStep,
+    value: &str,
+) -> Result<(), String> {
+    if !has_transport {
+        return Err("Still connecting to Telegram — wait a moment.".to_owned());
+    }
+    let label = match auth_step {
+        AuthSubStep::Phone => "phone number",
+        AuthSubStep::Code => "login code",
+        AuthSubStep::Password => "two-step password",
+    };
+    if value.trim().is_empty() {
+        return Err(format!("Enter your {label} first."));
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_channel_row(
+    ws: &SqliteWorkspaceStore,
+    channel_id: ChannelId,
+    title: &str,
+    now: i64,
+) -> Result<(), TgTrunkError> {
+    match ws.get_channel(channel_id)? {
+        None => ws.upsert_channel(&ChannelRecord {
+            channel_id,
+            title: title.to_owned(),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            last_seen_at: Some(now),
+        }),
+        Some(existing) if !title.trim().is_empty() && existing.title != title => {
+            ws.update_channel_title(channel_id, title, now)
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+pub(super) fn trigger_preview_if_ready(views: &mut UiViews, ctx: &mut LiveContext) {
+    if !views.add_folder.can_submit() || views.add_folder.creating_channel {
+        return;
+    }
     let Some(coord) = &ctx.coordinator else {
         return;
     };
@@ -171,20 +216,53 @@ fn trigger_preview(views: &UiViews, ctx: &LiveContext) {
     else {
         return;
     };
+    let sub = views.add_folder.subfolder_input.value().trim();
+    let prefix = if sub.is_empty() {
+        None
+    } else {
+        let Ok(p) = RelPath::parse(sub) else {
+            return;
+        };
+        Some(p)
+    };
     if !root.is_dir() {
+        if let Some(c) = ctx.preview_cancel.take() {
+            c.cancel();
+        }
+        ctx.last_preview_key = None;
+        ctx.preview_generation = ctx.preview_generation.wrapping_add(1);
+        views.add_folder.preview = DryRunCounts::default();
         return;
     }
-    let sub = views.add_folder.subfolder_input.value().trim();
-    let prefix = (!sub.is_empty())
-        .then(|| RelPath::parse(sub).ok())
-        .flatten();
+    let key = PreviewInputKey {
+        local_root: root.clone(),
+        channel_id: ch.channel_id,
+        remote_prefix: prefix.clone(),
+        sync_mode: views.add_folder.sync_mode,
+        delete_policy: views.add_folder.delete_policy,
+    };
+    if ctx.last_preview_key.as_ref() == Some(&key) {
+        return;
+    }
+    if let Some(c) = ctx.preview_cancel.take() {
+        c.cancel();
+    }
+    ctx.preview_generation = ctx.preview_generation.wrapping_add(1);
+    let generation = ctx.preview_generation;
+    ctx.last_preview_key = Some(key);
+    let cancel = ctx.app_cancel.child_token();
+    ctx.preview_cancel = Some(cancel.clone());
     backend::spawn_preview_binding(
         Arc::clone(coord),
-        root,
-        ch.channel_id,
-        prefix,
-        views.add_folder.sync_mode,
-        views.add_folder.delete_policy,
+        PreviewRequest {
+            generation,
+            local_root: root,
+            channel_id: ch.channel_id,
+            remote_prefix: prefix,
+            sync_mode: views.add_folder.sync_mode,
+            delete_policy: views.add_folder.delete_policy,
+        },
+        cancel,
         ctx.msg_tx.clone(),
     );
 }
@@ -221,6 +299,7 @@ pub(super) fn submit_add_folder(state: &mut AppState, views: &mut UiViews, ctx: 
                     Arc::clone(tr),
                     title,
                     ActiveScreen::AddFolder,
+                    true,
                     ctx.msg_tx.clone(),
                 );
             }
@@ -238,18 +317,19 @@ pub(super) fn submit_add_folder(state: &mut AppState, views: &mut UiViews, ctx: 
         return;
     };
     let (mode, policy) = (views.add_folder.sync_mode, views.add_folder.delete_policy);
-    if let Some(coord) = &ctx.coordinator {
+    if let Some(coord) = ctx.coordinator.clone() {
         match coord.add_binding(&root, ch.channel_id, &ch.title, prefix, mode, policy) {
             Ok(b) => {
                 views.add_folder.error = None;
                 views.add_folder.preview = DryRunCounts::default();
-                ctx.reload_cached(state, views);
+                ctx.cancel_add_folder_pending();
+                ctx.schedule_reload();
                 state.screen = ActiveScreen::Files;
-                backend::spawn_sync_binding(Arc::clone(coord), b.binding_id, ctx.msg_tx.clone());
+                backend::spawn_sync_binding(coord, b.binding_id, ctx.msg_tx.clone());
             }
             Err(err) => views.add_folder.error = Some(err.to_string()),
         }
-    } else if let Some(tr) = &ctx.transport {
+    } else if let Some(tr) = ctx.transport.clone() {
         let binding = tgtrunk_model::SyncBinding {
             binding_id: BindingId::new(),
             channel_id: ch.channel_id,
@@ -260,24 +340,19 @@ pub(super) fn submit_add_folder(state: &mut AppState, views: &mut UiViews, ctx: 
             paused: false,
             created_at: now_unix(),
         };
-        let _ = ctx.ws.upsert_channel(&ChannelRecord {
-            channel_id: ch.channel_id,
-            title: ch.title,
-            checkpoint_msg_id: None,
-            last_loro_vv: None,
-            last_snapshot_edit_date: 0,
-            last_seen_at: Some(now_unix()),
-        });
+        let _ = ensure_channel_row(&ctx.ws, ch.channel_id, &ch.title, now_unix());
         if let Err(err) = ctx.ws.create_binding(&binding) {
             views.add_folder.error = Some(err.to_string());
             return;
         }
         views.add_folder.error = None;
-        ctx.reload_cached(state, views);
+        ctx.cancel_add_folder_pending();
+        ctx.schedule_reload();
         state.screen = ActiveScreen::Files;
         backend::spawn_coordinator_bootstrap(
-            Arc::clone(tr),
+            tr,
             Arc::clone(&ctx.ws),
+            Some(binding.binding_id),
             ctx.app_cancel.clone(),
             ctx.msg_tx.clone(),
         );
