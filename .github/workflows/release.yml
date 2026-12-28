@@ -79,10 +79,11 @@ jobs:
             exit 1
           fi
           tdlib_dir=$(dirname "$tdlib_lib")
-          cp -P "$tdlib_dir"/$lib_glob "$stage_dir/"
+          # Dereference symlinks so release zips hold regular files on every OS.
+          cp -L "$tdlib_dir"/$lib_glob "$stage_dir/"
 
           archive="dist/tgtrunk-${version}-${{ matrix.target }}.zip"
-          (cd "$stage_dir" && zip -r -y "../$(basename "$archive")" .)
+          (cd "$stage_dir" && zip -r "../$(basename "$archive")" .)
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-${{ matrix.target }}

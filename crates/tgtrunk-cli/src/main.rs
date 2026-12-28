@@ -1250,23 +1250,6 @@ fn run_init_command(
     drop(ws);
 
     if in_wizard {
-        // Keep legacy app_state populated so `tgtrunk tui` boots cleanly until Tasks 8-11.
-        let store = SqliteLocalStore::open(&db_path)
-            .with_context(|| format!("failed to open '{}'", db_path.display()))?;
-        let mut state = store
-            .load_app_state()
-            .context("failed to read local app state")?
-            .unwrap_or_else(default_app_state);
-        if state.sync_root.is_none() {
-            state.channel_id = Some(binding.channel_id);
-            state.sync_root = Some(binding.local_root.clone());
-            store
-                .save_app_state(&state)
-                .context("failed to update legacy app state")?;
-        }
-    }
-
-    if in_wizard {
         cliclack::log::success(format!(
             "Saved binding: {} -> {channel_title}",
             display_path(&binding.local_root)

@@ -66,9 +66,16 @@ pub fn required_tdlib_libs() -> &'static [&'static str] {
     }
 }
 
-/// Returns the default backup directory path beside an installed executable.
+/// Returns the sibling `<install-dir-name>.bak` backup directory path.
 pub fn backup_dir_for(install_dir: &Path) -> PathBuf {
-    install_dir.join(BACKUP_DIR_NAME)
+    match (install_dir.parent(), install_dir.file_name()) {
+        (Some(parent), Some(name)) => {
+            let mut backup_name = name.to_os_string();
+            backup_name.push(".bak");
+            parent.join(backup_name)
+        }
+        _ => install_dir.join(BACKUP_DIR_NAME),
+    }
 }
 
 /// Parses a `sha256sum` manifest and returns the lowercase hex digest matching `asset_name`.
@@ -106,12 +113,9 @@ pub fn check_latest_release(
         .context("failed to configure GitHub release query")?
         .fetch()
         .context("failed to fetch GitHub releases")?;
-    let current = current_version.strip_prefix('v').unwrap_or(current_version);
     let target = self_update::get_target();
 
-    let Some(release) = releases.into_vec().into_iter().find(|candidate| {
-        self_update::version::bump_is_greater(current, candidate.version()).unwrap_or(false)
-    }) else {
+    let Some(release) = select_latest_newer_release(releases.into_vec(), current_version) else {
         return Ok(None);
     };
 
@@ -144,6 +148,37 @@ pub fn check_latest_release(
         checksums_url: checksums_asset.download_url().to_owned(),
         release_notes: release.body().unwrap_or_default().to_owned(),
     }))
+}
+
+#[allow(dead_code)] // Consumed by check_latest_release (Settings updater flow in Task 11).
+fn normalize_version(version: &str) -> &str {
+    version.strip_prefix('v').unwrap_or(version)
+}
+
+#[allow(dead_code)] // Consumed by check_latest_release (Settings updater flow in Task 11).
+fn select_latest_newer_release(
+    releases: Vec<self_update::update::Release>,
+    current_version: &str,
+) -> Option<self_update::update::Release> {
+    let current = normalize_version(current_version);
+    let mut best: Option<self_update::update::Release> = None;
+    for candidate in releases {
+        let candidate_ver = normalize_version(candidate.version());
+        if candidate_ver
+            .split('+')
+            .next()
+            .is_some_and(|base| base.contains('-'))
+        {
+            continue;
+        }
+        let baseline = best
+            .as_ref()
+            .map_or(current, |selected| normalize_version(selected.version()));
+        if self_update::version::bump_is_greater(baseline, candidate_ver).unwrap_or(false) {
+            best = Some(candidate);
+        }
+    }
+    best
 }
 
 /// Streams `path` in bounded chunks and verifies its SHA-256 digest matches `expected_hex`.
@@ -353,7 +388,16 @@ fn validate_and_list_bundle(dir: &Path) -> Result<Vec<OsString>> {
         .with_context(|| format!("failed to list bundle directory '{}'", dir.display()))?
     {
         let entry = entry?;
-        if entry.file_type()?.is_file() {
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            let path = entry.path();
+            let meta = fs::metadata(&path).with_context(|| {
+                format!("bundle contains dangling symlink '{}'", path.display())
+            })?;
+            if meta.is_file() {
+                files.push(entry.file_name());
+            }
+        } else if file_type.is_file() {
             files.push(entry.file_name());
         }
     }
@@ -613,5 +657,125 @@ mod tests {
         assert!(backup_dir.exists());
         cleanup_backup_if_healthy(&backup_dir).expect("cleanup must succeed");
         assert!(!backup_dir.exists());
+    }
+
+    #[test]
+    fn backup_dir_for_returns_sibling_bak_and_falls_back_when_no_file_name() {
+        let nested = Path::new("apps").join("tgtrunk");
+        assert_eq!(
+            backup_dir_for(&nested),
+            Path::new("apps").join("tgtrunk.bak")
+        );
+        assert_eq!(
+            backup_dir_for(Path::new("tgtrunk")),
+            PathBuf::from("tgtrunk.bak")
+        );
+        assert_eq!(
+            backup_dir_for(Path::new(".")),
+            Path::new(".").join(BACKUP_DIR_NAME)
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            backup_dir_for(Path::new("/")),
+            Path::new("/").join(BACKUP_DIR_NAME)
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            backup_dir_for(Path::new(r"C:\")),
+            Path::new(r"C:\").join(BACKUP_DIR_NAME)
+        );
+    }
+
+    fn make_release(version: &str) -> self_update::update::Release {
+        self_update::update::Release::builder()
+            .version(version)
+            .name(format!("v{version}"))
+            .build()
+            .expect("build release")
+    }
+
+    #[test]
+    fn select_latest_newer_release_picks_highest_non_prerelease_semver() {
+        let releases = vec![
+            make_release("0.3.0-alpha.1"),
+            make_release("0.2.0"),
+            make_release("0.4.0"),
+        ];
+        let picked = select_latest_newer_release(releases, "0.1.0").expect("should pick v0.4.0");
+        assert_eq!(picked.version(), "0.4.0");
+
+        let with_v_prefix = vec![
+            make_release("0.4.0"),
+            make_release("0.2.0"),
+            make_release("0.5.0-rc.1"),
+        ];
+        let picked_v =
+            select_latest_newer_release(with_v_prefix, "v0.1.0").expect("should pick v0.4.0");
+        assert_eq!(picked_v.version(), "0.4.0");
+
+        let none_newer = vec![
+            make_release("0.1.0"),
+            make_release("0.0.9"),
+            make_release("0.2.0-beta.1"),
+        ];
+        assert!(select_latest_newer_release(none_newer, "0.1.0").is_none());
+
+        let with_build_metadata = vec![make_release("0.2.0+build-1")];
+        let picked_meta = select_latest_newer_release(with_build_metadata, "0.1.0")
+            .expect("build metadata with hyphen is not a prerelease");
+        assert_eq!(picked_meta.version(), "0.2.0+build-1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swap_and_rollback_preserve_symlinked_tdlib_lib_and_reject_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let libs = required_tdlib_libs();
+        if libs.is_empty() {
+            return;
+        }
+        let lib_name = libs[0];
+        let versioned_name = format!("{lib_name}.1.8.0");
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let install_dir = root.path().join("install");
+        let staged_dir = root.path().join("staged");
+        let backup_dir = backup_dir_for(&install_dir);
+        fs::create_dir_all(&install_dir).expect("create install dir");
+        fs::create_dir_all(&staged_dir).expect("create staged dir");
+        seed_install(&install_dir, b"old-exe", b"old-tdlib");
+
+        fs::write(staged_dir.join(executable_name()), b"new-exe").expect("write staged exe");
+        fs::write(staged_dir.join(&versioned_name), b"new-tdlib").expect("write versioned lib");
+        symlink(&versioned_name, staged_dir.join(lib_name)).expect("symlink tdlib lib");
+
+        swap_install_dir_with_backup(&install_dir, &staged_dir, &backup_dir)
+            .expect("swap with symlinked tdlib lib must succeed");
+        assert_eq!(
+            fs::read(install_dir.join(lib_name)).expect("read symlinked lib after swap"),
+            b"new-tdlib"
+        );
+        assert!(
+            backup_dir.is_dir(),
+            "sibling .bak dir must exist after swap"
+        );
+
+        rollback_from_backup(&install_dir, &backup_dir).expect("rollback must succeed");
+        assert_eq!(
+            fs::read(install_dir.join(lib_name)).expect("read lib after rollback"),
+            b"old-tdlib"
+        );
+
+        fs::create_dir_all(&staged_dir).expect("recreate staged dir");
+        fs::write(staged_dir.join(executable_name()), b"new-exe").expect("write staged exe");
+        fs::write(staged_dir.join(lib_name), b"new-tdlib").expect("write staged lib");
+        symlink("missing.so", staged_dir.join("extra.so")).expect("create dangling symlink");
+        let err = swap_install_dir_with_backup(&install_dir, &staged_dir, &backup_dir)
+            .expect_err("dangling symlink must be rejected");
+        assert!(
+            err.to_string().contains("dangling symlink"),
+            "unexpected error: {err}"
+        );
     }
 }
