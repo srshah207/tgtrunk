@@ -1,4 +1,4 @@
-//! Configures Windows 8 MiB stack reserve and copies `tdlib-rs` runtime DLLs beside `tgtrunk.exe`.
+// Configures Windows 8 MiB stack reserve and copies `tdlib-rs` runtime DLLs beside binaries.
 
 use std::fs;
 use std::path::{Path, PathBuf};

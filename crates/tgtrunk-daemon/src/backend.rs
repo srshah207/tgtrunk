@@ -1,0 +1,797 @@
+//! `CoordinatorDaemonBackend` serving `tgtrunk-ipc` commands over one owned TDLib/SQLite runtime.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use tgtrunk_engine::{EngineConfig, MultiBindingCoordinator};
+use tgtrunk_fs::{EchoGuard, LocalFs};
+use tgtrunk_ipc::DaemonRequestHandler;
+use tgtrunk_meta::LoroMetadataStore;
+use tgtrunk_model::{
+    AccountInfo, BindingId, CachedFileEntry, ChannelId, ChannelRecord, Clock, DaemonAuthStep,
+    DaemonCommand, DaemonEvent, DaemonHandshake, DaemonHealth, DaemonProtocolVersion,
+    DaemonResponse, DaemonStatus, DeviceId, FileSystem, MetadataStore, SecretStore, TgTrunkError,
+    Transport, WorkspaceStore,
+};
+use tgtrunk_secrets::{KEY_API_HASH, KEY_API_ID, KeyringSecretStore, get_or_create_tdlib_db_key};
+use tgtrunk_store::SqliteWorkspaceStore;
+use tgtrunk_transport_tdlib::{AuthorizationState, TdlibConfig, TdlibTransport};
+use tokio::sync::{RwLock, broadcast};
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+
+use crate::autostart::{AutoStartRegistrar, apply_autostart_preference};
+
+pub const KEYRING_SERVICE: &str = "tgtrunk";
+const AUTH_WAIT_POLL: Duration = Duration::from_secs(120);
+
+type DaemonFsFactory = Box<dyn Fn(&Path) -> Arc<dyn FileSystem> + Send + Sync>;
+type DaemonMetaFactory =
+    Box<dyn Fn() -> Result<Arc<dyn MetadataStore>, TgTrunkError> + Send + Sync>;
+pub type DaemonCoordinator = MultiBindingCoordinator<
+    TdlibTransport,
+    SqliteWorkspaceStore,
+    SystemClock,
+    DaemonFsFactory,
+    DaemonMetaFactory,
+>;
+
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_unix(&self) -> i64 {
+        i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        )
+        .unwrap_or(i64::MAX)
+    }
+}
+
+struct RuntimeState {
+    transport: Option<Arc<TdlibTransport>>,
+    coordinator: Option<Arc<DaemonCoordinator>>,
+    watch_cancel: Option<CancellationToken>,
+    auth_step: DaemonAuthStep,
+    account_info: Option<AccountInfo>,
+    active_transfers: usize,
+}
+
+/// Single-process owner coordinating TDLib, SQLite, autostart, and IPC fan-out.
+#[derive(Clone)]
+pub struct CoordinatorDaemonBackend {
+    data_dir: PathBuf,
+    version: String,
+    ws: Arc<SqliteWorkspaceStore>,
+    autostart: Arc<dyn AutoStartRegistrar>,
+    runtime: Arc<RwLock<RuntimeState>>,
+    events: broadcast::Sender<DaemonEvent>,
+    shutdown: CancellationToken,
+}
+
+impl CoordinatorDaemonBackend {
+    pub fn new(
+        data_dir: PathBuf,
+        version: impl Into<String>,
+        ws: Arc<SqliteWorkspaceStore>,
+        autostart: Arc<dyn AutoStartRegistrar>,
+        shutdown: CancellationToken,
+    ) -> Self {
+        let (events, _) = broadcast::channel(128);
+        Self {
+            data_dir,
+            version: version.into(),
+            ws,
+            autostart,
+            runtime: Arc::new(RwLock::new(RuntimeState {
+                transport: None,
+                coordinator: None,
+                watch_cancel: None,
+                auth_step: DaemonAuthStep::Starting,
+                account_info: None,
+                active_transfers: 0,
+            })),
+            events,
+            shutdown,
+        }
+    }
+
+    /// Starts TDLib automatically when API credentials already exist in the OS keychain.
+    pub async fn bootstrap(self: &Arc<Self>) {
+        let secrets = KeyringSecretStore::new(KEYRING_SERVICE);
+        let has_creds = secrets.get(KEY_API_ID).ok().flatten().is_some()
+            && secrets.get(KEY_API_HASH).ok().flatten().is_some();
+        if !has_creds {
+            self.set_auth_step(DaemonAuthStep::NeedsCredentials, None)
+                .await;
+            return;
+        }
+        if let Err(err) = self.start_transport(&secrets).await {
+            self.set_auth_step(DaemonAuthStep::NeedsCredentials, Some(err.to_string()))
+                .await;
+        }
+    }
+
+    /// Cancels active watchers and closes TDLib cleanly before releasing `tgtrunkd.lock`.
+    pub async fn stop_services(&self) {
+        let (wc, tr) = {
+            let mut rt = self.runtime.write().await;
+            (rt.watch_cancel.take(), rt.transport.take())
+        };
+        if let Some(cancel) = wc {
+            cancel.cancel();
+        }
+        let _ = tr;
+    }
+
+    async fn start_transport(
+        self: &Arc<Self>,
+        secrets: &dyn SecretStore,
+    ) -> Result<(), TgTrunkError> {
+        let api_id: i32 = secrets
+            .get(KEY_API_ID)?
+            .ok_or_else(|| TgTrunkError::SecretStore("missing api_id".to_owned()))?
+            .parse()
+            .map_err(|_| TgTrunkError::SecretStore("invalid api_id".to_owned()))?;
+        let api_hash = secrets
+            .get(KEY_API_HASH)?
+            .ok_or_else(|| TgTrunkError::SecretStore("missing api_hash".to_owned()))?;
+        let db_encryption_key_hex = get_or_create_tdlib_db_key(secrets)?;
+        let cfg = TdlibConfig {
+            api_id,
+            api_hash,
+            db_dir: self.data_dir.join("tdlib").join("db"),
+            files_dir: self.data_dir.join("tdlib").join("files"),
+            db_encryption_key_hex,
+        };
+        let transport = Arc::new(TdlibTransport::start(cfg).await?);
+        let auth_rx = transport.subscribe_auth_states();
+        let initial = transport.authorization_state();
+        self.runtime.write().await.transport = Some(Arc::clone(&transport));
+
+        let backend = Arc::clone(self);
+        let cancel = self.shutdown.child_token();
+        tokio::spawn(async move {
+            backend
+                .forward_auth_loop(initial, auth_rx, transport, cancel)
+                .await;
+        });
+        Ok(())
+    }
+
+    async fn forward_auth_loop(
+        self: &Arc<Self>,
+        initial: Option<AuthorizationState>,
+        mut auth_rx: broadcast::Receiver<AuthorizationState>,
+        transport: Arc<TdlibTransport>,
+        cancel: CancellationToken,
+    ) {
+        if let Some(st) = initial {
+            let done = matches!(st, AuthorizationState::Closed);
+            self.handle_auth_state(st, &transport).await;
+            if done {
+                return;
+            }
+        }
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                res = tokio::time::timeout(AUTH_WAIT_POLL, auth_rx.recv()) => match res {
+                    Ok(Ok(st)) => {
+                        let done = matches!(st, AuthorizationState::Closed);
+                        self.handle_auth_state(st, &transport).await;
+                        if done {
+                            break;
+                        }
+                    }
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                        if let Some(st) = transport.authorization_state() {
+                            self.handle_auth_state(st, &transport).await;
+                        }
+                    }
+                    Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    async fn handle_auth_state(
+        self: &Arc<Self>,
+        state: AuthorizationState,
+        transport: &Arc<TdlibTransport>,
+    ) {
+        let step = match state {
+            AuthorizationState::WaitPhoneNumber => DaemonAuthStep::WaitPhone,
+            AuthorizationState::WaitCode(_) => DaemonAuthStep::WaitCode,
+            AuthorizationState::WaitPassword(_) => DaemonAuthStep::WaitPassword,
+            AuthorizationState::Ready => DaemonAuthStep::Ready,
+            AuthorizationState::Closed => DaemonAuthStep::Closed,
+            _ => DaemonAuthStep::Starting,
+        };
+        self.set_auth_step(step, None).await;
+        if step == DaemonAuthStep::Ready {
+            self.ensure_coordinator(Arc::clone(transport)).await;
+        }
+    }
+
+    async fn set_auth_step(&self, step: DaemonAuthStep, error: Option<String>) {
+        self.runtime.write().await.auth_step = step;
+        let _ = self
+            .events
+            .send(DaemonEvent::AuthStateChanged { step, error });
+    }
+
+    async fn ensure_coordinator(self: &Arc<Self>, transport: Arc<TdlibTransport>) {
+        let existing = self.runtime.read().await.coordinator.clone();
+        if existing.is_some() {
+            return;
+        }
+        let device_id = match self.ws.load_device_id() {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                let id = DeviceId::new();
+                let _ = self.ws.save_device_id(id);
+                id
+            }
+            Err(err) => {
+                warn!("failed to load device id: {err}");
+                return;
+            }
+        };
+        let peer_id = (device_id.as_uuid().as_u128() as u64).max(1);
+        let fs_factory: DaemonFsFactory = Box::new(|root: &Path| {
+            Arc::new(LocalFs::new(root.to_path_buf(), Arc::new(EchoGuard::new())))
+                as Arc<dyn FileSystem>
+        });
+        let meta_factory: DaemonMetaFactory = Box::new(move || {
+            Ok(Arc::new(LoroMetadataStore::new(peer_id)?) as Arc<dyn MetadataStore>)
+        });
+        let coord = Arc::new(MultiBindingCoordinator::new(
+            transport,
+            Arc::clone(&self.ws),
+            Arc::new(SystemClock),
+            fs_factory,
+            meta_factory,
+            EngineConfig::default(),
+        ));
+        let wc = self.shutdown.child_token();
+        {
+            let mut rt = self.runtime.write().await;
+            rt.coordinator = Some(Arc::clone(&coord));
+            rt.watch_cancel = Some(wc.clone());
+        }
+        let mut ev_rx = coord.subscribe();
+        let ev_tx = self.events.clone();
+        let ev_cancel = wc.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = ev_cancel.cancelled() => break,
+                    res = ev_rx.recv() => match res {
+                        Ok(ev) => { let _ = ev_tx.send(DaemonEvent::Binding(Box::new(ev))); }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let _ = ev_tx.send(DaemonEvent::ResyncRequired);
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        });
+        let watch_coord = Arc::clone(&coord);
+        tokio::spawn(async move {
+            if let Err(err) = watch_coord.watch(wc).await {
+                warn!("daemon watch exited: {err}");
+            }
+        });
+        if let Ok(info) = coord.account_info().await {
+            self.runtime.write().await.account_info = Some(info);
+        }
+        let _ = coord.refresh_channel_titles().await;
+    }
+
+    async fn build_status(&self) -> DaemonStatus {
+        let rt = self.runtime.read().await;
+        let bindings = self
+            .coordinator_or_store_statuses(rt.coordinator.as_deref())
+            .unwrap_or_default();
+        let paused_deletes_total: usize = bindings.iter().map(|b| b.blocked_deletes).sum();
+        let syncing = bindings.iter().any(|b| b.sync_in_flight);
+        let all_paused = !bindings.is_empty() && bindings.iter().all(|b| b.binding.paused);
+        let health = if matches!(
+            rt.auth_step,
+            DaemonAuthStep::NeedsCredentials
+                | DaemonAuthStep::WaitPhone
+                | DaemonAuthStep::WaitCode
+                | DaemonAuthStep::WaitPassword
+        ) {
+            DaemonHealth::NeedsAuth
+        } else if rt.auth_step == DaemonAuthStep::Starting {
+            DaemonHealth::Starting
+        } else if syncing {
+            DaemonHealth::Syncing
+        } else if all_paused {
+            DaemonHealth::Paused
+        } else {
+            DaemonHealth::Running
+        };
+        let cache_dir = self.data_dir.join("tdlib").join("files");
+        let tdlib_cache_bytes = dir_size_bytes(&cache_dir);
+        DaemonStatus {
+            protocol_version: DaemonProtocolVersion::CURRENT,
+            daemon_version: self.version.clone(),
+            pid: std::process::id(),
+            health,
+            auth_step: rt.auth_step,
+            autostart_enabled: self.autostart.is_enabled().unwrap_or_else(|_| {
+                self.ws
+                    .load_ui_preferences()
+                    .map_or(true, |p| p.start_at_login)
+            }),
+            account_info: rt.account_info.clone(),
+            bindings_count: bindings.len(),
+            active_transfers: rt.active_transfers,
+            paused_deletes_total,
+            tdlib_cache_bytes,
+        }
+    }
+
+    fn coordinator_or_store_statuses(
+        &self,
+        coord: Option<&DaemonCoordinator>,
+    ) -> Result<Vec<tgtrunk_model::BindingStatus>, TgTrunkError> {
+        if let Some(c) = coord {
+            return c.list_statuses();
+        }
+        let channels = self
+            .ws
+            .list_channels()?
+            .into_iter()
+            .map(|c| (c.channel_id, c))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut out = Vec::new();
+        for binding in self.ws.list_bindings()? {
+            let store = self.ws.binding_store(binding.binding_id);
+            let ch = channels.get(&binding.channel_id);
+            out.push(tgtrunk_model::BindingStatus {
+                checkpoint_msg_id: ch.and_then(|c| c.checkpoint_msg_id),
+                channel_title: ch
+                    .map(|c| c.title.clone())
+                    .unwrap_or_else(|| "Untitled channel".to_owned()),
+                pending_jobs: store.list_pending_jobs()?.len(),
+                blocked_deletes: 0,
+                index_unavailable: false,
+                active_transfers: 0,
+                synced_count: store.list_synced_files()?.len(),
+                sync_in_flight: false,
+                binding,
+            });
+        }
+        Ok(out)
+    }
+
+    fn ensure_channel_row(&self, channel_id: ChannelId, title: &str) -> Result<(), TgTrunkError> {
+        let now = SystemClock.now_unix();
+        match self.ws.get_channel(channel_id)? {
+            None => self.ws.upsert_channel(&ChannelRecord {
+                channel_id,
+                title: if title.trim().is_empty() {
+                    "Untitled channel".to_owned()
+                } else {
+                    title.to_owned()
+                },
+                checkpoint_msg_id: None,
+                last_loro_vv: None,
+                last_snapshot_edit_date: 0,
+                last_seen_at: Some(now),
+            }),
+            Some(existing) if !title.trim().is_empty() && existing.title != title => {
+                self.ws.update_channel_title(channel_id, title, now)
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn list_cached_files(
+        &self,
+        binding_id: BindingId,
+    ) -> Result<Vec<CachedFileEntry>, TgTrunkError> {
+        let Some(binding) = self.ws.get_binding(binding_id)? else {
+            return Ok(Vec::new());
+        };
+        let store = self.ws.binding_store(binding_id);
+        let skipped: HashSet<_> = store.list_os_skipped()?;
+        let files = store.list_synced_files()?;
+        let out = files
+            .into_iter()
+            .map(|entry| {
+                let local_present = binding.local_root.join(entry.rel_path.as_str()).exists();
+                let os_skipped = skipped.contains(&entry.node_id);
+                CachedFileEntry {
+                    entry,
+                    blocked_delete: false,
+                    os_skipped,
+                    local_present,
+                }
+            })
+            .collect();
+        Ok(out)
+    }
+}
+
+fn err_reply(err: impl ToString) -> DaemonResponse {
+    DaemonResponse::Error {
+        message: err.to_string(),
+        version_mismatch: None,
+    }
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.file_type().is_file())
+        .fold(0_u64, |acc, entry| {
+            acc.saturating_add(entry.metadata().map_or(0, |m| m.len()))
+        })
+}
+
+fn clear_dir_contents(dir: &Path) -> Result<(), TgTrunkError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir).map_err(|e| TgTrunkError::Filesystem(e.to_string()))? {
+        let path = entry
+            .map_err(|e| TgTrunkError::Filesystem(e.to_string()))?
+            .path();
+        if path.is_dir() {
+            fs::remove_dir_all(&path).map_err(|e| TgTrunkError::Filesystem(e.to_string()))?;
+        } else {
+            fs::remove_file(&path).map_err(|e| TgTrunkError::Filesystem(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl DaemonRequestHandler for CoordinatorDaemonBackend {
+    async fn handle_command(&self, cmd: DaemonCommand) -> DaemonResponse {
+        match cmd {
+            DaemonCommand::Handshake(_) => DaemonResponse::Handshake(DaemonHandshake {
+                protocol_version: DaemonProtocolVersion::CURRENT,
+                daemon_version: self.version.clone(),
+                pid: std::process::id(),
+            }),
+            DaemonCommand::Status => DaemonResponse::Status(self.build_status().await),
+            DaemonCommand::ListBindings => {
+                let coord = self.runtime.read().await.coordinator.clone();
+                match self.coordinator_or_store_statuses(coord.as_deref()) {
+                    Ok(list) => DaemonResponse::Bindings(list),
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::ListCachedFiles { binding_id } => {
+                match self.list_cached_files(binding_id) {
+                    Ok(files) => DaemonResponse::CachedFiles(files),
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::ListDismissedCounts => match self.ws.list_bindings() {
+                Ok(bindings) => {
+                    let counts = bindings
+                        .into_iter()
+                        .filter_map(|b| {
+                            let n = self
+                                .ws
+                                .binding_store(b.binding_id)
+                                .list_local_dismissed()
+                                .ok()?
+                                .len();
+                            (n > 0).then_some((b.binding_id, n))
+                        })
+                        .collect();
+                    DaemonResponse::DismissedCounts(counts)
+                }
+                Err(err) => err_reply(err),
+            },
+            DaemonCommand::GetUiPreferences => match self.ws.load_ui_preferences() {
+                Ok(prefs) => DaemonResponse::UiPreferences(prefs),
+                Err(err) => err_reply(err),
+            },
+            DaemonCommand::SaveUiPreferences(prefs) => match self.ws.save_ui_preferences(&prefs) {
+                Ok(()) => DaemonResponse::Ack,
+                Err(err) => err_reply(err),
+            },
+            DaemonCommand::SetAutostart { enabled } => {
+                match apply_autostart_preference(self.ws.as_ref(), self.autostart.as_ref(), enabled)
+                {
+                    Ok(v) => DaemonResponse::Autostart(v),
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::SyncAll => {
+                let Some(coord) = self.runtime.read().await.coordinator.clone() else {
+                    return err_reply("Telegram not connected yet");
+                };
+                tokio::spawn(async move {
+                    let _ = coord.sync_all().await;
+                });
+                DaemonResponse::Ack
+            }
+            DaemonCommand::SyncBinding { binding_id } => {
+                let Some(coord) = self.runtime.read().await.coordinator.clone() else {
+                    return err_reply("Telegram not connected yet");
+                };
+                tokio::spawn(async move {
+                    let _ = coord.sync_binding(binding_id).await;
+                });
+                DaemonResponse::Ack
+            }
+            DaemonCommand::FetchNode {
+                binding_id,
+                node_id,
+            } => {
+                let Some(coord) = self.runtime.read().await.coordinator.clone() else {
+                    return err_reply("Telegram not connected yet");
+                };
+                tokio::spawn(async move {
+                    let _ = coord.fetch_node(binding_id, node_id).await;
+                });
+                DaemonResponse::Ack
+            }
+            DaemonCommand::ConfirmBlockedDeletes { binding_id } => {
+                let Some(coord) = self.runtime.read().await.coordinator.clone() else {
+                    return err_reply("Telegram not connected yet");
+                };
+                tokio::spawn(async move {
+                    let _ = coord.confirm_blocked_deletes(binding_id).await;
+                });
+                DaemonResponse::Ack
+            }
+            DaemonCommand::SetPaused { binding_id, paused } => {
+                let res = match self.runtime.read().await.coordinator.clone() {
+                    Some(c) => c.set_paused(binding_id, paused),
+                    None => self.ws.get_binding(binding_id).and_then(|opt| {
+                        let Some(mut b) = opt else {
+                            return Err(TgTrunkError::NotFound("binding not found".to_owned()));
+                        };
+                        b.paused = paused;
+                        self.ws.update_binding(&b)
+                    }),
+                };
+                match res {
+                    Ok(()) => DaemonResponse::Ack,
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::SetAllPaused { paused } => {
+                let bindings = match self.ws.list_bindings() {
+                    Ok(list) => list,
+                    Err(err) => return err_reply(err),
+                };
+                let coord = self.runtime.read().await.coordinator.clone();
+                for mut b in bindings {
+                    let res = match &coord {
+                        Some(c) => c.set_paused(b.binding_id, paused),
+                        None => {
+                            b.paused = paused;
+                            self.ws.update_binding(&b)
+                        }
+                    };
+                    if let Err(err) = res {
+                        return err_reply(err);
+                    }
+                }
+                DaemonResponse::Ack
+            }
+            DaemonCommand::PreviewBinding(draft) => {
+                let Some(coord) = self.runtime.read().await.coordinator.clone() else {
+                    return err_reply("Telegram not connected yet");
+                };
+                match coord
+                    .preview_binding(
+                        &draft.local_root,
+                        draft.channel_id,
+                        draft.remote_prefix.as_ref(),
+                        draft.mode,
+                        draft.delete_policy,
+                    )
+                    .await
+                {
+                    Ok(preview) => DaemonResponse::Preview(preview),
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::CreateBinding(draft) => {
+                if let Err(err) = self.ensure_channel_row(draft.channel_id, &draft.channel_title) {
+                    return err_reply(err);
+                }
+                let res = match self.runtime.read().await.coordinator.clone() {
+                    Some(c) => c.add_binding(
+                        &draft.local_root,
+                        draft.channel_id,
+                        &draft.channel_title,
+                        draft.remote_prefix,
+                        draft.mode,
+                        draft.delete_policy,
+                    ),
+                    None => {
+                        let binding = tgtrunk_model::SyncBinding {
+                            binding_id: BindingId::new(),
+                            channel_id: draft.channel_id,
+                            local_root: draft.local_root,
+                            remote_prefix: draft.remote_prefix,
+                            sync_mode: draft.mode,
+                            delete_policy: draft.delete_policy,
+                            paused: false,
+                            created_at: SystemClock.now_unix(),
+                        };
+                        self.ws.create_binding(&binding).map(|()| binding)
+                    }
+                };
+                match res {
+                    Ok(binding) => DaemonResponse::Binding(binding),
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::UpdateBindingRules {
+                binding_id,
+                mode,
+                delete_policy,
+            } => {
+                let res = match self.runtime.read().await.coordinator.clone() {
+                    Some(c) => c
+                        .update_binding_rules(binding_id, mode, delete_policy)
+                        .map(|_| ()),
+                    None => self.ws.get_binding(binding_id).and_then(|opt| {
+                        let Some(mut b) = opt else {
+                            return Err(TgTrunkError::NotFound("binding not found".to_owned()));
+                        };
+                        b.sync_mode = mode;
+                        b.delete_policy = delete_policy;
+                        self.ws.update_binding(&b)
+                    }),
+                };
+                match res {
+                    Ok(()) => DaemonResponse::Ack,
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::ResyncDismissed { binding_id } => {
+                let Some(coord) = self.runtime.read().await.coordinator.clone() else {
+                    return err_reply("Telegram not connected yet");
+                };
+                match coord.clear_dismissed_nodes(binding_id) {
+                    Ok(_) => DaemonResponse::Ack,
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::RemoveBinding { binding_id } => {
+                let res = match self.runtime.read().await.coordinator.clone() {
+                    Some(c) => c.remove_binding(binding_id).map(|()| true),
+                    None => self.ws.delete_binding(binding_id).map(|()| true),
+                };
+                match res {
+                    Ok(removed) => DaemonResponse::BindingRemoved(removed),
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::CreateChannel { title } => {
+                let Some(tr) = self.runtime.read().await.transport.clone() else {
+                    return err_reply("Telegram not connected yet");
+                };
+                match tr.create_private_channel(title.trim()).await {
+                    Ok(ch) => {
+                        let _ = self.ensure_channel_row(ch.id, &ch.title);
+                        DaemonResponse::Channel(ch)
+                    }
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::ClearCache => {
+                let coord = self.runtime.read().await.coordinator.clone();
+                let busy = coord
+                    .as_deref()
+                    .and_then(|c| c.list_statuses().ok())
+                    .is_some_and(|list| {
+                        list.iter()
+                            .any(|b| b.sync_in_flight || b.active_transfers > 0)
+                    });
+                if busy {
+                    return err_reply("pause or wait for active transfers before clearing cache");
+                }
+                let cache_dir = self.data_dir.join("tdlib").join("files");
+                match clear_dir_contents(&cache_dir) {
+                    Ok(()) => DaemonResponse::CacheCleared(dir_size_bytes(&cache_dir)),
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::OnboardingSubmitCredentials { api_id, api_hash } => {
+                let secrets = KeyringSecretStore::new(KEYRING_SERVICE);
+                if let Err(err) = secrets.set(KEY_API_ID, &api_id.to_string()) {
+                    return err_reply(err);
+                }
+                if let Err(err) = secrets.set(KEY_API_HASH, api_hash.trim()) {
+                    return err_reply(err);
+                }
+                match Arc::new(self.clone()).start_transport(&secrets).await {
+                    Ok(()) => DaemonResponse::Ack,
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::OnboardingSubmitPhone { phone } => {
+                let Some(tr) = self.runtime.read().await.transport.clone() else {
+                    return err_reply("Telegram not connected yet");
+                };
+                match tr.submit_phone(phone.trim()).await {
+                    Ok(()) => DaemonResponse::Ack,
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::OnboardingSubmitCode { code } => {
+                let Some(tr) = self.runtime.read().await.transport.clone() else {
+                    return err_reply("Telegram not connected yet");
+                };
+                match tr.submit_code(code.trim()).await {
+                    Ok(()) => DaemonResponse::Ack,
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::OnboardingSubmitPassword { password } => {
+                let Some(tr) = self.runtime.read().await.transport.clone() else {
+                    return err_reply("Telegram not connected yet");
+                };
+                match tr.submit_password(&password).await {
+                    Ok(()) => DaemonResponse::Ack,
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::ListTelegramChannels => {
+                let Some(tr) = self.runtime.read().await.transport.clone() else {
+                    return err_reply("Telegram not connected yet");
+                };
+                match tr.list_channels().await {
+                    Ok(list) => DaemonResponse::Channels(list),
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::SignOut => {
+                let (wc, tr) = {
+                    let mut rt = self.runtime.write().await;
+                    rt.coordinator = None;
+                    rt.account_info = None;
+                    (rt.watch_cancel.take(), rt.transport.take())
+                };
+                if let Some(cancel) = wc {
+                    cancel.cancel();
+                }
+                if let Some(transport) = tr
+                    && let Err(err) = transport.log_out().await
+                {
+                    return err_reply(err);
+                }
+                self.set_auth_step(DaemonAuthStep::WaitPhone, None).await;
+                let secrets = KeyringSecretStore::new(KEYRING_SERVICE);
+                match Arc::new(self.clone()).start_transport(&secrets).await {
+                    Ok(()) => DaemonResponse::Ack,
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::ShutdownForUpdate => {
+                let _ = self.events.send(DaemonEvent::ShuttingDown);
+                self.shutdown.cancel();
+                DaemonResponse::Ack
+            }
+        }
+    }
+
+    fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent> {
+        self.events.subscribe()
+    }
+}

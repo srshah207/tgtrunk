@@ -1,0 +1,37 @@
+[package]
+name = "tgtrunk-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "tgtrunkd"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+auto-launch.workspace = true
+directories.workspace = true
+serde_json.workspace = true
+tgtrunk-engine = { path = "../tgtrunk-engine" }
+tgtrunk-fs = { path = "../tgtrunk-fs" }
+tgtrunk-ipc = { path = "../tgtrunk-ipc" }
+tgtrunk-meta = { path = "../tgtrunk-meta" }
+tgtrunk-model = { path = "../tgtrunk-model" }
+tgtrunk-secrets = { path = "../tgtrunk-secrets" }
+tgtrunk-store = { path = "../tgtrunk-store" }
+tgtrunk-transport-tdlib = { path = "../tgtrunk-transport-tdlib" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
