@@ -74,6 +74,10 @@ impl OnboardingState {
             .parse::<i32>()
             .is_ok_and(|v| v > 0)
     }
+    pub fn api_hash_valid(&self) -> bool {
+        let r = self.api_hash.value().trim();
+        r.len() == API_HASH_LEN && r.bytes().all(|b| b.is_ascii_hexdigit())
+    }
     fn active_input(&mut self) -> Option<&mut Input> {
         match (self.step, self.step1_field, self.auth_step) {
             (1, Step1Field::ApiId, _) => Some(&mut self.api_id),
@@ -90,9 +94,11 @@ impl OnboardingState {
 fn fg(c: Color) -> Style {
     Style::default().fg(c)
 }
+
 fn bold(c: Color) -> Style {
     fg(c).add_modifier(Modifier::BOLD)
 }
+
 fn box_str(v: &str, ph: &str, w: u16) -> String {
     let s = if v.is_empty() { ph } else { v };
     format!(
@@ -118,19 +124,15 @@ pub fn render(
         Block::default().style(Style::default().bg(t.chrome)),
         rows[0],
     );
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::raw(" "),
-            Span::styled("Connect Telegram", bold(t.text)),
-        ])),
-        hdr[0],
-    );
+    let title = Line::from(vec![
+        Span::raw(" "),
+        Span::styled("Connect Telegram", bold(t.text)),
+    ]);
+    f.render_widget(Paragraph::new(title), hdr[0]);
     let mut dots = vec![Span::styled(format!("Step {step} of 3 "), t.muted_style())];
     for i in 1..=3_u8 {
-        dots.push(Span::styled(
-            if i == step { "● " } else { "○ " },
-            fg(if i <= step { t.accent } else { t.border_strong }),
-        ));
+        let c = if i <= step { t.accent } else { t.border_strong };
+        dots.push(Span::styled(if i == step { "● " } else { "○ " }, fg(c)));
     }
     f.render_widget(
         Paragraph::new(Line::from(dots)).alignment(Alignment::Right),
@@ -141,16 +143,14 @@ pub fn render(
         let p = Paragraph::new(lines).block(t.panel_block().title(title));
         f.render_widget(p.wrap(Wrap { trim: false }), r);
     };
-    let body = rows[1];
-    let w = body.width;
-    let hi = fg(t.text).bg(t.raised);
+    let (body, w, hi) = (rows[1], rows[1].width, fg(t.text).bg(t.raised));
     let hints: &[(&str, &str)] = match step {
         2 => {
-            let pw_mask = "•".repeat(ui.password.value().chars().count());
+            let pw = "•".repeat(ui.password.value().chars().count());
             let (lbl, val, ph) = match ui.auth_step {
                 AuthSubStep::Phone => ("Phone number", ui.phone.value(), "+1 555 010 9999"),
                 AuthSubStep::Code => ("Login code", ui.code.value(), "12345"),
-                AuthSubStep::Password => ("Two-step password", pw_mask.as_str(), "Password"),
+                AuthSubStep::Password => ("Two-step password", pw.as_str(), "Password"),
             };
             let left = MAX_AUTH_ATTEMPTS.saturating_sub(ui.auth_attempts);
             let tries = format!(
@@ -201,11 +201,13 @@ pub fn render(
                 }
             }
             if ui.creating_channel {
-                let b = box_str(ui.new_channel_title.value(), "Personal Sync", w);
                 lines.extend([
                     Line::raw(""),
                     Line::styled("New channel title", fg(t.accent)),
-                    Line::styled(b, hi),
+                    Line::styled(
+                        box_str(ui.new_channel_title.value(), "Personal Sync", w),
+                        hi,
+                    ),
                 ]);
             }
             panel(f, body, " Private channel ", lines);
@@ -232,27 +234,27 @@ pub fn render(
                 ),
             ];
             panel(f, cols[0], " Guide ", guide);
-            let cw = cols[1].width;
-            let h_len = ui.api_hash.value().trim().len();
-            let id_ok = ui.api_id_valid();
-            let h_ok = h_len == API_HASH_LEN;
-            let f_on = ui.step1_field;
-            let (id_l, id_v) = if f_on == Step1Field::ApiId {
+            let (cw, h_len, id_ok, h_ok) = (
+                cols[1].width,
+                ui.api_hash.value().trim().len(),
+                ui.api_id_valid(),
+                ui.api_hash_valid(),
+            );
+            let (id_l, id_v) = if ui.step1_field == Step1Field::ApiId {
                 (bold(t.accent), hi)
             } else {
                 (fg(t.sub), fg(t.sub).bg(t.base))
             };
-            let (h_l, h_v) = if f_on == Step1Field::ApiHash {
+            let (h_l, h_v) = if ui.step1_field == Step1Field::ApiHash {
                 (bold(t.accent), hi)
             } else {
                 (fg(t.sub), fg(t.sub).bg(t.base))
             };
-            let btn = if f_on == Step1Field::Continue {
+            let btn = if ui.step1_field == Step1Field::Continue {
                 t.primary_button_style()
             } else {
                 hi
             };
-            let mask = "•".repeat(h_len.min(API_HASH_LEN));
             let mut form = vec![
                 Line::from(vec![
                     Span::styled("API ID", id_l),
@@ -267,7 +269,14 @@ pub fn render(
                         if h_ok { fg(t.ok) } else { t.muted_style() },
                     ),
                 ]),
-                Line::styled(box_str(&mask, "32-char hex string", cw), h_v),
+                Line::styled(
+                    box_str(
+                        &"•".repeat(h_len.min(API_HASH_LEN)),
+                        "32-char hex string",
+                        cw,
+                    ),
+                    h_v,
+                ),
                 Line::raw(""),
                 Line::from(Span::styled("  Continue  ", btn)),
             ];
@@ -297,15 +306,22 @@ pub fn handle_key(key: KeyEvent, ui: &mut OnboardingState) -> Option<Action> {
         (Step1Field::Continue, true) | (Step1Field::ApiHash, false) => Step1Field::ApiId,
     };
     match (ui.step, key.code) {
-        (1, KeyCode::Char('o'))
-            if key.modifiers.is_empty() && ui.step1_field == Step1Field::Continue =>
-        {
-            let _ = open::that_detached(TELEGRAM_APPS_URL);
-            return Some(Action::Notice(format!("Opened {TELEGRAM_APPS_URL}")));
+        // `'o'` is never valid in numeric API ID or hex API hash, so allow it from any Step 1 field.
+        (1, KeyCode::Char('o')) if key.modifiers.is_empty() => {
+            return match open::that_detached(TELEGRAM_APPS_URL) {
+                Ok(()) => Some(Action::Notice(format!("Opened {TELEGRAM_APPS_URL}"))),
+                Err(err) => Some(Action::Warning(format!("Could not open browser: {err}"))),
+            };
         }
         (1, KeyCode::Tab | KeyCode::Down) => ui.step1_field = cycle(ui.step1_field, true),
         (1, KeyCode::BackTab | KeyCode::Up) => ui.step1_field = cycle(ui.step1_field, false),
-        (1, KeyCode::Enter) => (ui.step, ui.auth_error) = (2, None),
+        (1, KeyCode::Enter) => {
+            if ui.api_id_valid() && ui.api_hash_valid() {
+                (ui.step, ui.auth_error) = (2, None);
+            } else {
+                ui.auth_error = Some("Enter a positive API ID and 32-char hex API hash.".into());
+            }
+        }
         (2, KeyCode::Esc) => ui.step = 1,
         (2, KeyCode::Enter) if ui.auth_step == AuthSubStep::Phone => {
             ui.auth_step = AuthSubStep::Code
@@ -332,68 +348,4 @@ pub fn handle_key(key: KeyEvent, ui: &mut OnboardingState) -> Option<Action> {
         }
     }
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use termprofile::TermProfile;
-    use tgtrunk_model::UiPreferences;
-
-    fn snap(ui: &OnboardingState, w: u16, h: u16) -> String {
-        let t = ThemeTokens::from_preferences(&UiPreferences::default(), TermProfile::TrueColor);
-        let (mut hits, mut term) = (
-            HitRegistry::default(),
-            Terminal::new(TestBackend::new(w, h)).expect("term"),
-        );
-        term.draw(|f| render(f, f.area(), ui, &t, &mut hits))
-            .expect("draw");
-        term.backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|c| c.symbol())
-            .collect()
-    }
-
-    #[test]
-    fn onboarding_steps_render_copy_hide_ids_and_navigate() {
-        let mut ui = OnboardingState {
-            api_id: Input::new("12345678".into()),
-            api_hash: Input::new("0123456789abcdef".into()),
-            ..OnboardingState::new()
-        };
-        let keys = [
-            "Connect Telegram",
-            "Step 1 of 3",
-            "my.telegram.org/apps",
-            crate::os_keychain_name(),
-            "16/32",
-            "✓",
-            "Continue",
-        ];
-        for (w, h) in [(80, 24), (120, 36)] {
-            let out = snap(&ui, w, h);
-            assert!(keys.iter().all(|s| out.contains(s)), "{w}x{h} missing copy");
-            assert!(!out.contains('!') && !out.contains("0123456789abcdef"));
-        }
-        (ui.step, ui.auth_step, ui.auth_attempts) = (2, AuthSubStep::Code, 1);
-        let s2 = snap(&ui, 80, 24);
-        assert!(s2.contains("Step 2 of 3") && s2.contains("1/3") && !s2.contains('!'));
-        ui.step = 3;
-        ui.channels.push(OnboardingChannel {
-            channel_id: ChannelId::new(-1006062023612),
-            title: "Personal".into(),
-        });
-        let s3 = snap(&ui, 80, 24);
-        assert!(s3.contains("Step 3 of 3") && s3.contains("Personal"));
-        assert!(!s3.contains("-1006062023612") && !s3.contains('!'));
-        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        assert!(matches!(
-            handle_key(enter, &mut ui),
-            Some(Action::Navigate(ActiveScreen::AddFolder))
-        ));
-    }
 }

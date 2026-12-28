@@ -7,7 +7,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint as C, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
 use tui_input::Input;
 use tui_input::backend::crossterm::EventHandler;
 
@@ -20,6 +20,7 @@ use super::widgets::{format_relative_age, render_shell, truncate_text};
 pub struct FilesViewState {
     pub search: Input,
     pub searching: bool,
+    pub table_state: TableState,
 }
 
 fn filtered_rows(state: &AppState, view: &FilesViewState) -> Vec<FileRow> {
@@ -45,12 +46,18 @@ fn status_cell(status: FileStatusKind, t: &ThemeTokens) -> (String, Style) {
     }
 }
 
+fn top_rule(t: &ThemeTokens) -> Block<'static> {
+    Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(t.hairline))
+}
+
 /// Renders the `2A` Files screen inside the shared navigation shell.
 pub fn render(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
-    view: &FilesViewState,
+    view: &mut FilesViewState,
     t: &ThemeTokens,
     hits: &mut HitRegistry,
     now_unix: i64,
@@ -58,6 +65,8 @@ pub fn render(
     hits.clear();
     let rows = filtered_rows(state, view);
     let sel_idx = state.selected_file.min(rows.len().saturating_sub(1));
+    view.table_state
+        .select((!rows.is_empty()).then_some(sel_idx));
     let selected = rows.get(sel_idx);
     let mut hints = vec![("/", "Search"), ("a", "Add"), ("i", "Info"), ("?", "Help")];
     if selected.is_some_and(|r| r.status == FileStatusKind::Cloud) {
@@ -65,12 +74,17 @@ pub fn render(
     }
 
     render_shell(frame, area, state, t, hits, &hints, |f, body, h| {
+        let pad = t.panel_padding();
         let xfer_h = u16::from(!state.active_transfers.is_empty());
-        let drawer_h = if state.show_technical_info { 6 } else { 0 };
+        let drawer_h = if state.show_technical_info {
+            6_u16.saturating_add(pad.top).saturating_add(pad.bottom)
+        } else {
+            0
+        };
         let parts = Layout::vertical([
             C::Length(1),
             C::Min(4),
-            C::Length(2),
+            C::Length(3),
             C::Length(drawer_h),
             C::Length(xfer_h),
         ])
@@ -90,7 +104,7 @@ pub fn render(
         let clipped = truncate_text(&txt, usize::from(parts[0].width));
         f.render_widget(Paragraph::new(clipped).style(st), parts[0]);
 
-        render_table(f, parts[1], &rows, sel_idx, t, h);
+        render_table(f, parts[1], &rows, &mut view.table_state, t, h);
         render_peek(f, parts[2], selected, t, now_unix);
         if state.show_technical_info {
             render_drawer(f, parts[3], selected, t);
@@ -105,17 +119,11 @@ pub fn render(
     });
 }
 
-fn top_rule(t: &ThemeTokens) -> Block<'static> {
-    Block::default()
-        .borders(Borders::TOP)
-        .border_style(Style::default().fg(t.hairline))
-}
-
 fn render_table(
     frame: &mut Frame<'_>,
     area: Rect,
     rows: &[FileRow],
-    sel_idx: usize,
+    table_state: &mut TableState,
     t: &ThemeTokens,
     hits: &mut HitRegistry,
 ) {
@@ -128,20 +136,14 @@ fn render_table(
 
     let body: Vec<Row<'_>> = rows
         .iter()
-        .enumerate()
-        .map(|(idx, r)| {
-            let y = area.y.saturating_add(1).saturating_add(idx as u16);
-            if y < area.bottom() {
-                hits.push(Rect::new(area.x, y, area.width, 1), HitTarget::FileRow(idx));
-            }
-            let bg = if idx == sel_idx { t.raised } else { t.base };
+        .map(|r| {
             let (lbl, st) = status_cell(r.status, t);
             Row::new([
                 Cell::from(r.name.as_str()),
                 Cell::from(r.channel_label()).style(Style::default().fg(t.sub)),
                 Cell::from(Line::from(lbl).alignment(Alignment::Right)).style(st),
             ])
-            .style(Style::default().bg(bg).fg(t.text))
+            .style(Style::default().bg(t.base).fg(t.text))
         })
         .collect();
 
@@ -149,8 +151,22 @@ fn render_table(
     let table = Table::new(body, widths)
         .header(hdr)
         .column_spacing(1)
+        .row_highlight_style(Style::default().bg(t.raised).fg(t.text))
         .block(top_rule(t));
-    frame.render_widget(table, area);
+    frame.render_stateful_widget(table, area, table_state);
+
+    let offset = table_state.offset();
+    for idx in offset..rows.len() {
+        // Offset by 2 rows for `Borders::TOP` + table header row.
+        let y = area
+            .y
+            .saturating_add(2)
+            .saturating_add((idx - offset) as u16);
+        if y >= area.bottom() {
+            break;
+        }
+        hits.push(Rect::new(area.x, y, area.width, 1), HitTarget::FileRow(idx));
+    }
 }
 
 fn render_peek(
@@ -182,8 +198,8 @@ fn render_peek(
         } else {
             ""
         };
-        let bottom = truncate_text(&format!("{root}{also}{dl}"), usize::from(area.width));
         let top_clip = truncate_text(&top, usize::from(area.width.saturating_sub(22)));
+        let bottom = truncate_text(&format!("{root}{also}{dl}"), usize::from(area.width));
         vec![
             Line::from(vec![
                 Span::styled(top_clip, Style::default().fg(t.text)),
@@ -210,7 +226,7 @@ fn render_drawer(frame: &mut Frame<'_>, area: Rect, sel: Option<&FileRow>, t: &T
             .checkpoint_msg_id
             .map_or_else(|| "none".to_owned(), |id| id.0.to_string());
         let local = if r.local_root.as_os_str().is_empty() {
-            "not downloaded".to_owned()
+            format!("not downloaded ({})", r.rel_path.as_str())
         } else {
             crate::display_path(&r.local_root.join(r.rel_path.as_str()))
         };
@@ -230,10 +246,8 @@ fn render_drawer(frame: &mut Frame<'_>, area: Rect, sel: Option<&FileRow>, t: &T
     } else {
         vec![Line::styled("No file selected", t.muted_style())]
     };
-    frame.render_widget(
-        Paragraph::new(lines).block(t.panel_block().title(" Technical info ")),
-        area,
-    );
+    let block = t.panel_block().title(" Technical info ");
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 /// Handles keyboard navigation, search, technical info toggle, and cloud downloads on `2A`.
@@ -281,119 +295,5 @@ pub fn handle_key(
             })
         }
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use crossterm::event::KeyModifiers;
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use termprofile::TermProfile;
-    use tgtrunk_model::{
-        BindingId, ChannelId, MessageId, NodeId, RelPath, Sha256Hex, UiPreferences,
-    };
-
-    use super::*;
-
-    fn row(ch: &str, id: i64, root: &str, path: &str, status: FileStatusKind) -> FileRow {
-        let name = path.rsplit('/').next().unwrap_or(path).to_owned();
-        FileRow {
-            node_id: NodeId::new(),
-            binding_id: BindingId::new(),
-            rel_path: RelPath::parse(path).expect("path"),
-            local_root: PathBuf::from(root),
-            name,
-            size: 524_288,
-            modified_unix: 1_000,
-            primary_channel_title: ch.to_owned(),
-            channel_id: ChannelId::new(id),
-            other_channels: Vec::new(),
-            status,
-            msg_id: Some(MessageId::new(42)),
-            sha256: Some(Sha256Hex::parse(&"a".repeat(64)).expect("sha")),
-            checkpoint_msg_id: Some(MessageId::new(50)),
-            skip_reason: None,
-        }
-    }
-
-    fn snap(state: &AppState, view: &FilesViewState, w: u16, h: u16) -> String {
-        let t = ThemeTokens::from_preferences(&UiPreferences::default(), TermProfile::TrueColor);
-        let mut hits = HitRegistry::default();
-        let mut term = Terminal::new(TestBackend::new(w, h)).expect("term");
-        term.draw(|f| render(f, f.area(), state, view, &t, &mut hits, 1_120))
-            .expect("draw");
-        term.backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|c| c.symbol())
-            .collect()
-    }
-
-    #[test]
-    fn files_screen_dedups_hides_ids_shows_cloud_download_and_toggles_drawer() {
-        let mut state = AppState {
-            screen: ActiveScreen::Files,
-            online: true,
-            ..AppState::new()
-        };
-        state.file_rows = vec![
-            row(
-                "Personal",
-                -1006062023612,
-                r"D:\Photos",
-                "Trips/beach.jpg",
-                FileStatusKind::Synced,
-            ),
-            row(
-                "Family",
-                -1009999888877,
-                r"D:\Photos",
-                "Trips/beach.jpg",
-                FileStatusKind::Synced,
-            ),
-            row(
-                "Work",
-                -1006062023612,
-                "",
-                "Archive/plan.pdf",
-                FileStatusKind::Cloud,
-            ),
-        ];
-        let mut view = FilesViewState::default();
-        for (w, h) in [(80, 24), (120, 36)] {
-            let out = snap(&state, &view, w, h);
-            for s in [
-                "TgTrunk",
-                "Personal +1",
-                "Cloud",
-                "Technical info",
-                "Search",
-            ] {
-                assert!(out.contains(s), "{w}x{h} missing {s}");
-            }
-            assert!(
-                !out.contains("-1006062023612")
-                    && !out.contains('!')
-                    && !out.contains("+ Add folder")
-            );
-        }
-        state.selected_file = 1;
-        assert!(snap(&state, &view, 80, 24).contains("[d] Download"));
-        let key = KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE);
-        assert!(matches!(
-            handle_key(key, &mut state, &mut view),
-            Some(Action::ToggleTechnicalInfo)
-        ));
-        state.show_technical_info = true;
-        let drawer = snap(&state, &view, 120, 36);
-        assert!(
-            drawer.contains("Technical info")
-                && drawer.contains("-1006062023612")
-                && drawer.contains("42")
-        );
     }
 }

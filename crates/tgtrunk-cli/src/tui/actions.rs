@@ -76,6 +76,10 @@ pub enum Action {
     UpdatePreferences(Box<UiPreferences>),
     ResetAppearance,
     TogglePauseBinding(BindingId),
+    ToggleBindingSyncMode(BindingId),
+    ToggleBindingDeletePolicy(BindingId),
+    ClearDismissedNodes(BindingId),
+    ConfirmRemoveBinding(BindingId),
     TriggerSyncAll,
     TriggerSyncBinding(BindingId),
     FetchNode {

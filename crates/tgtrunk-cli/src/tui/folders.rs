@@ -2,6 +2,7 @@
 #![allow(dead_code)] // Consumed by live TUI loop in Task 11.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::mpsc::{self, Receiver};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
@@ -10,7 +11,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use tgtrunk_model::{BindingId, BindingStatus, DeletePolicy, SyncMode};
-use tui_confirm_dialog::{ConfirmDialog, ConfirmDialogState};
+use tui_confirm_dialog::{ConfirmDialog, ConfirmDialogState, Listener};
 use tui_tree_widget::{Tree, TreeItem, TreeState};
 
 use super::actions::{Action, HitRegistry};
@@ -24,6 +25,7 @@ pub struct FoldersViewState {
     pub rules_open: bool,
     pub dismissed_counts: HashMap<BindingId, usize>,
     pub confirm_remove: ConfirmDialogState,
+    confirm_rx: Receiver<Listener>,
     pub pending_remove_binding: Option<BindingId>,
 }
 
@@ -35,14 +37,34 @@ impl Default for FoldersViewState {
 
 impl FoldersViewState {
     pub fn new() -> Self {
-        let msg = "Local files and Telegram messages stay untouched.";
+        let (tx, rx) = mpsc::channel();
+        let mut confirm = ConfirmDialogState::new(
+            1,
+            "Remove folder link",
+            "Local files and Telegram messages stay untouched.",
+        );
+        confirm.with_listener(Some(tx));
         Self {
             tree_state: TreeState::default(),
             rules_open: false,
             dismissed_counts: HashMap::new(),
-            confirm_remove: ConfirmDialogState::new(1, "Remove folder link", msg),
+            confirm_remove: confirm,
+            confirm_rx: rx,
             pending_remove_binding: None,
         }
+    }
+
+    /// Resolves the active leaf `BindingId` directly from tree selection (returns `None` on headers).
+    pub fn selected_binding_id(&self, state: &AppState) -> Option<BindingId> {
+        let leaf = self.tree_state.selected().last()?;
+        if leaf.starts_with("group:") {
+            return None;
+        }
+        state
+            .bindings
+            .iter()
+            .find(|b| b.binding.binding_id.to_string() == *leaf)
+            .map(|b| b.binding.binding_id)
     }
 }
 
@@ -124,26 +146,30 @@ pub fn render(
         FolderGroupBy::ByFolder => "[g] By channel",
         FolderGroupBy::ByChannel => "[g] By folder",
     };
+    let active_id = view.selected_binding_id(state);
+    let has_dismissed = active_id
+        .and_then(|id| view.dismissed_counts.get(&id).copied())
+        .is_some_and(|n| n > 0);
+    let pad = t.panel_padding();
+    let sheet_h = if view.rules_open {
+        (5_u16 + u16::from(has_dismissed))
+            .saturating_add(pad.top)
+            .saturating_add(pad.bottom)
+    } else {
+        0
+    };
+
     render_shell(frame, area, state, t, hits, &hints, |f, body, _| {
-        let parts = Layout::vertical([
-            C::Length(1),
-            C::Min(4),
-            C::Length(if view.rules_open { 6 } else { 0 }),
-        ])
-        .split(body);
+        let parts = Layout::vertical([C::Length(1), C::Min(4), C::Length(sheet_h)]).split(body);
         let hdr = Layout::horizontal([C::Min(12), C::Length(16)]).split(parts[0]);
         let bold = Style::default().fg(t.text).add_modifier(Modifier::BOLD);
         f.render_widget(Paragraph::new(Line::styled(" Folders", bold)), hdr[0]);
-        f.render_widget(
-            Paragraph::new(Line::styled(flip, Style::default().fg(t.accent)))
-                .alignment(Alignment::Right),
-            hdr[1],
-        );
-        let items = build_tree(
-            state,
-            state.folder_group_by,
-            usize::from(parts[1].width.saturating_sub(4)),
-        );
+        let flip_p = Paragraph::new(Line::styled(flip, Style::default().fg(t.accent)))
+            .alignment(Alignment::Right);
+        f.render_widget(flip_p, hdr[1]);
+
+        let row_w = usize::from(parts[1].width.saturating_sub(4));
+        let items = build_tree(state, state.folder_group_by, row_w);
         for item in &items {
             view.tree_state.open(vec![item.identifier().clone()]);
         }
@@ -155,16 +181,14 @@ pub fn render(
                 .bg(t.raised)
                 .fg(t.text)
                 .add_modifier(Modifier::BOLD);
-            f.render_stateful_widget(
-                tree.block(blk)
-                    .style(Style::default().fg(t.text))
-                    .highlight_style(hi),
-                parts[1],
-                &mut view.tree_state,
-            );
+            let w = tree
+                .block(blk)
+                .style(Style::default().fg(t.text))
+                .highlight_style(hi);
+            f.render_stateful_widget(w, parts[1], &mut view.tree_state);
         }
         if view.rules_open {
-            render_rules(f, parts[2], state, view, t);
+            render_rules(f, parts[2], state, view, active_id, t);
         }
     });
 
@@ -182,13 +206,15 @@ pub fn render(
 }
 
 fn render_rules(
-    frame: &mut Frame<'_>,
+    f: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
     view: &FoldersViewState,
+    active_id: Option<BindingId>,
     t: &ThemeTokens,
 ) {
-    let lines = if let Some(b) = state.bindings.get(state.selected_folder) {
+    let found = active_id.and_then(|id| state.bindings.iter().find(|b| b.binding.binding_id == id));
+    let lines = if let Some(b) = found {
         let mode = if b.binding.sync_mode == SyncMode::Mirror {
             "Two-way"
         } else {
@@ -226,9 +252,9 @@ fn render_rules(
         }
         out
     } else {
-        vec![Line::styled("No folder link selected", t.muted_style())]
+        vec![Line::styled("Select a folder link row", t.muted_style())]
     };
-    frame.render_widget(
+    f.render_widget(
         Paragraph::new(lines).block(t.panel_block().title(" Rules ")),
         area,
     );
@@ -242,157 +268,67 @@ pub fn handle_key(
 ) -> Option<Action> {
     if view.confirm_remove.is_opened() {
         view.confirm_remove.handle(&key);
-        return None;
+        return match view.confirm_rx.try_recv() {
+            Ok((_, Some(true))) => view
+                .pending_remove_binding
+                .take()
+                .map(Action::ConfirmRemoveBinding),
+            Ok((_, Some(false) | None)) => {
+                view.pending_remove_binding = None;
+                None
+            }
+            Err(_) => None,
+        };
     }
+    let active_id = view.selected_binding_id(state);
     if view.rules_open {
         return match key.code {
             KeyCode::Esc | KeyCode::Char('e') => {
                 view.rules_open = false;
                 None
             }
+            KeyCode::Char('m') => active_id.map(Action::ToggleBindingSyncMode),
+            KeyCode::Char('d') => active_id.map(Action::ToggleBindingDeletePolicy),
+            KeyCode::Char('r') => active_id.map(Action::ClearDismissedNodes),
             KeyCode::Char('x') => {
-                view.pending_remove_binding = state
-                    .bindings
-                    .get(state.selected_folder)
-                    .map(|b| b.binding.binding_id);
-                view.confirm_remove.open();
+                if let Some(id) = active_id {
+                    view.pending_remove_binding = Some(id);
+                    view.confirm_remove.open();
+                }
                 None
             }
             _ => None,
         };
     }
-    let cur = state.bindings.get(state.selected_folder);
     match key.code {
         KeyCode::Char('g') => Some(Action::ToggleFolderGroupBy),
         KeyCode::Char('e') => {
-            view.rules_open = true;
+            if active_id.is_some() {
+                view.rules_open = true;
+            }
             None
         }
-        KeyCode::Char('p') => cur.map(|b| Action::TogglePauseBinding(b.binding.binding_id)),
-        KeyCode::Char('o') => cur.map(|b| {
-            let _ = open::that_detached(&b.binding.local_root);
-            Action::Notice(format!(
-                "Opened {}",
-                crate::display_path(&b.binding.local_root)
-            ))
-        }),
+        KeyCode::Char('p') => active_id.map(Action::TogglePauseBinding),
+        KeyCode::Char('o') => {
+            let b = state
+                .bindings
+                .iter()
+                .find(|b| Some(b.binding.binding_id) == active_id)?;
+            let shown = crate::display_path(&b.binding.local_root);
+            match open::that_detached(&b.binding.local_root) {
+                Ok(()) => Some(Action::Notice(format!("Opened {shown}"))),
+                Err(err) => Some(Action::Warning(format!("Could not open {shown}: {err}"))),
+            }
+        }
         KeyCode::Char('a') => Some(Action::Navigate(ActiveScreen::AddFolder)),
         KeyCode::Up | KeyCode::Char('k') => {
-            state.selected_folder = state.selected_folder.saturating_sub(1);
             view.tree_state.key_up();
             None
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            state.selected_folder =
-                (state.selected_folder + 1).min(state.bindings.len().saturating_sub(1));
             view.tree_state.key_down();
             None
         }
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use crossterm::event::KeyModifiers;
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use termprofile::TermProfile;
-    use tgtrunk_model::{ChannelId, SyncBinding, UiPreferences};
-
-    use super::*;
-
-    fn mk(
-        title: &str,
-        root: &str,
-        mode: SyncMode,
-        policy: DeletePolicy,
-        paused: bool,
-    ) -> BindingStatus {
-        BindingStatus {
-            binding: SyncBinding {
-                binding_id: BindingId::new(),
-                channel_id: ChannelId::new(-1006062023612),
-                local_root: PathBuf::from(root),
-                remote_prefix: None,
-                sync_mode: mode,
-                delete_policy: policy,
-                paused,
-                created_at: 0,
-            },
-            channel_title: title.to_owned(),
-            checkpoint_msg_id: None,
-            pending_jobs: 0,
-            blocked_deletes: 0,
-            index_unavailable: false,
-            active_transfers: 0,
-            synced_count: 10,
-            sync_in_flight: false,
-        }
-    }
-
-    fn snap(state: &AppState, view: &mut FoldersViewState, w: u16, h: u16) -> String {
-        let t = ThemeTokens::from_preferences(&UiPreferences::default(), TermProfile::TrueColor);
-        let mut hits = HitRegistry::default();
-        let mut term = Terminal::new(TestBackend::new(w, h)).expect("term");
-        term.draw(|f| render(f, f.area(), state, view, &t, &mut hits))
-            .expect("draw");
-        term.backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|c| c.symbol())
-            .collect()
-    }
-
-    #[test]
-    fn folders_screen_rules_sheet_flip_and_confirm_modal() {
-        let (m, d) = (SyncMode::Mirror, DeletePolicy::KeepRemote);
-        let mut state = AppState {
-            screen: ActiveScreen::Folders,
-            ..AppState::new()
-        };
-        state.bindings = vec![
-            mk("Personal", r"D:\Photos", m, d, false),
-            mk("Family", r"D:\Photos", m, DeletePolicy::Mirror, true),
-            mk("Archive", r"D:\Archive", SyncMode::OnDemand, d, false),
-        ];
-        let mut view = FoldersViewState::new();
-        for (w, h) in [(80, 24), (120, 36)] {
-            let out = snap(&state, &mut view, w, h);
-            for s in [
-                "Folders",
-                "By channel",
-                "Keep Telegram",
-                "Delete both",
-                "Browse only",
-                "Paused",
-            ] {
-                assert!(out.contains(s), "{w}x{h} missing {s}");
-            }
-            assert!(!out.contains("-1006062023612") && !out.contains('!'));
-        }
-        let g = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE);
-        assert!(matches!(
-            handle_key(g, &mut state, &mut view),
-            Some(Action::ToggleFolderGroupBy)
-        ));
-        state.folder_group_by = FolderGroupBy::ByChannel;
-        assert!(snap(&state, &mut view, 80, 24).contains("By folder"));
-        view.dismissed_counts
-            .insert(state.bindings[0].binding.binding_id, 4);
-        view.rules_open = true;
-        assert!(
-            snap(&state, &mut view, 120, 36)
-                .contains("4 previously removed files stay kept in Telegram")
-        );
-        view.confirm_remove.open();
-        let modal = snap(&state, &mut view, 120, 36);
-        assert!(
-            modal.contains("Local files and Telegram messages stay untouched")
-                && !modal.contains('!')
-        );
     }
 }

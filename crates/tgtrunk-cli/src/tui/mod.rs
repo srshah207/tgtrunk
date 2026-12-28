@@ -5,6 +5,8 @@ pub mod files;
 pub mod folders;
 pub mod onboarding;
 pub mod state;
+#[cfg(test)]
+mod test_helpers;
 pub mod theme;
 mod transitional;
 pub mod widgets;
