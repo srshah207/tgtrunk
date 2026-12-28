@@ -1,0 +1,32 @@
+[package]
+name = "tgtrunk-ipc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+test-support = []
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+interprocess.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tgtrunk-model = { path = "../tgtrunk-model" }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tgtrunk-ipc = { path = ".", features = ["test-support"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tempfile.workspace = true
+uuid.workspace = true

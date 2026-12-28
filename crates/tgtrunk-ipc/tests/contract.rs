@@ -1,0 +1,176 @@
+//! Shared contract tests run against both `FakeDaemonClient` and loopback `interprocess` sockets.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tgtrunk_ipc::{
+    DaemonRequestHandler, FakeDaemonClient, IpcDaemonClient, IpcDaemonServer, IpcEndpoint,
+    MAX_FRAME_BYTES, read_frame, write_frame,
+};
+use tgtrunk_model::{
+    DaemonCommand, DaemonEvent, DaemonHealth, DaemonProtocolVersion, DaemonResponse,
+    SyncDaemonClient, TgTrunkError,
+};
+use tokio::io::duplex;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+struct TestHandler {
+    version: String,
+    protocol: DaemonProtocolVersion,
+    events: broadcast::Sender<DaemonEvent>,
+    shutdown: CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl DaemonRequestHandler for TestHandler {
+    async fn handle_command(&self, cmd: DaemonCommand) -> DaemonResponse {
+        match cmd {
+            DaemonCommand::Handshake(_) => {
+                DaemonResponse::Handshake(tgtrunk_model::DaemonHandshake {
+                    protocol_version: self.protocol,
+                    daemon_version: self.version.clone(),
+                    pid: std::process::id(),
+                })
+            }
+            DaemonCommand::Status => DaemonResponse::Status(tgtrunk_model::DaemonStatus {
+                protocol_version: self.protocol,
+                daemon_version: self.version.clone(),
+                pid: std::process::id(),
+                health: DaemonHealth::Running,
+                auth_step: tgtrunk_model::DaemonAuthStep::Ready,
+                autostart_enabled: true,
+                account_info: None,
+                bindings_count: 0,
+                active_transfers: 0,
+                paused_deletes_total: 0,
+                tdlib_cache_bytes: 0,
+            }),
+            DaemonCommand::SetAutostart { enabled } => DaemonResponse::Autostart(enabled),
+            DaemonCommand::ShutdownForUpdate => {
+                let _ = self.events.send(DaemonEvent::ShuttingDown);
+                self.shutdown.cancel();
+                DaemonResponse::Ack
+            }
+            _ => DaemonResponse::Ack,
+        }
+    }
+
+    fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent> {
+        self.events.subscribe()
+    }
+}
+
+fn unique_test_endpoint(temp: &tempfile::TempDir, name: &str) -> IpcEndpoint {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = temp;
+        let id = uuid::Uuid::new_v4();
+        IpcEndpoint::from_test_name(format!("tgtrunk-test-{name}-{id}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        IpcEndpoint::from_test_path(temp.path().join(format!("{name}.sock")))
+    }
+}
+
+#[tokio::test]
+async fn framing_rejects_oversized_frames() {
+    let (mut client, mut server) = duplex(64);
+    let len_bytes = ((MAX_FRAME_BYTES + 1) as u32).to_le_bytes();
+    tokio::spawn(async move {
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut server, &len_bytes).await;
+    });
+    let res: Result<DaemonResponse, TgTrunkError> = read_frame(&mut client).await;
+    assert!(res.is_err());
+
+    let (mut tx, mut rx) = duplex(1024);
+    let cmd = DaemonCommand::Status;
+    write_frame(&mut tx, &cmd).await.expect("write frame");
+    let decoded: DaemonCommand = read_frame(&mut rx).await.expect("read frame");
+    assert_eq!(decoded, cmd);
+}
+
+#[tokio::test]
+async fn fake_and_loopback_clients_share_contract_and_fan_out_events() {
+    let fake = FakeDaemonClient::new(env!("CARGO_PKG_VERSION"));
+    let hs = fake.handshake().await.expect("fake handshake");
+    assert_eq!(hs.protocol_version, DaemonProtocolVersion::CURRENT);
+    assert!(!fake.set_autostart(false).await.expect("fake autostart"));
+    assert!(!fake.status().await.expect("fake status").autostart_enabled);
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let endpoint = unique_test_endpoint(&temp, "fanout");
+    let (events, _) = broadcast::channel(2);
+    let cancel = CancellationToken::new();
+    let handler = Arc::new(TestHandler {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol: DaemonProtocolVersion::CURRENT,
+        events: events.clone(),
+        shutdown: cancel.clone(),
+    });
+    let server = IpcDaemonServer::bind(endpoint.clone(), handler, cancel.clone())
+        .await
+        .expect("bind server");
+    let srv_task = tokio::spawn(server.run());
+
+    let c1 = IpcDaemonClient::connect(endpoint.clone(), env!("CARGO_PKG_VERSION"))
+        .await
+        .expect("connect c1");
+    let c2 = IpcDaemonClient::connect(endpoint, env!("CARGO_PKG_VERSION"))
+        .await
+        .expect("connect c2");
+
+    let mut rx1 = c1.subscribe_events().await.expect("sub c1");
+    let mut rx2 = c2.subscribe_events().await.expect("sub c2");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Overflow capacity (2) so subscriber lags and server emits ResyncRequired.
+    for _ in 0..8 {
+        let _ = events.send(DaemonEvent::ResyncRequired);
+    }
+    let ev1 = tokio::time::timeout(Duration::from_secs(2), rx1.recv())
+        .await
+        .expect("c1 event")
+        .expect("c1 open");
+    let ev2 = tokio::time::timeout(Duration::from_secs(2), rx2.recv())
+        .await
+        .expect("c2 event")
+        .expect("c2 open");
+    assert_eq!(ev1, DaemonEvent::ResyncRequired);
+    assert_eq!(ev2, DaemonEvent::ResyncRequired);
+
+    assert!(!c1.set_autostart(false).await.expect("rpc"));
+    c1.shutdown_for_update().await.expect("shutdown");
+    tokio::time::timeout(Duration::from_secs(2), srv_task)
+        .await
+        .expect("server exited")
+        .expect("server join")
+        .expect("server ok");
+}
+
+#[tokio::test]
+async fn handshake_rejects_version_mismatch() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let endpoint = unique_test_endpoint(&temp, "mismatch");
+    let (events, _) = broadcast::channel(4);
+    let cancel = CancellationToken::new();
+    let handler = Arc::new(TestHandler {
+        version: "9.9.9".to_owned(),
+        protocol: DaemonProtocolVersion::CURRENT,
+        events,
+        shutdown: cancel.clone(),
+    });
+    let server = IpcDaemonServer::bind(endpoint.clone(), handler, cancel.clone())
+        .await
+        .expect("bind server");
+    let srv_task = tokio::spawn(server.run());
+
+    let err = IpcDaemonClient::connect(endpoint, "0.1.0")
+        .await
+        .expect_err("must reject mismatch");
+    assert!(matches!(err, TgTrunkError::DaemonVersionMismatch { .. }));
+
+    cancel.cancel();
+    let _ = srv_task.await;
+}

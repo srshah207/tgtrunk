@@ -9,6 +9,8 @@ members = [
   "crates/tgtrunk-sync",
   "crates/tgtrunk-transport-tdlib",
   "crates/tgtrunk-engine",
+  "crates/tgtrunk-ipc",
+  "crates/tgtrunk-daemon",
   "crates/tgtrunk-cli",
 ]
 
@@ -35,6 +37,7 @@ opt-level = 2
 [workspace.dependencies]
 anyhow = "1.0"
 async-trait = "0.1"
+auto-launch = "0.6.1"
 base64 = "0.23"
 clap = { version = "4.6", features = ["derive"] }
 cliclack = "0.5"
@@ -44,6 +47,7 @@ futures-core = "0.3"
 getrandom = "0.4"
 hex = "0.4"
 indicatif = "0.18"
+interprocess = { version = "2.4.3", features = ["tokio"] }
 jiff = { version = "1.1", default-features = false, features = ["std"] }
 keyring = "4.2"
 loro = "1.21"
@@ -57,6 +61,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 rusqlite_migration = "2.9"
 self_update = { version = "1.4.0", default-features = false, features = ["archive-zip", "compression-zip-deflate", "github", "reqwest", "rustls"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.11"
 tdlib-rs = { version = "1.4", features = ["download-tdlib"] }
 tempfile = "3.27"
