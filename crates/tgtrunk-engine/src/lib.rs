@@ -2,6 +2,7 @@
 
 mod coordinator;
 mod engine;
+pub mod mount_state;
 mod subtree_filter;
 
 pub use coordinator::MultiBindingCoordinator;

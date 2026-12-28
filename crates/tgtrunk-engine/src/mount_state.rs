@@ -1,0 +1,201 @@
+//! Pure virtual-mount state machine, ownership marker guard, folder naming, and LRU eviction.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use tgtrunk_model::{
+    BindingId, ChannelId, DeletePolicy, HydrationState, MOUNT_MARKER_FILE, MountDisplayName,
+    MountNodeState, NodeId, RelPath, TgTrunkError,
+};
+
+const UNTITLED_CHANNEL_TITLE: &str = "Untitled channel";
+
+/// Minimal label input used to compute collision-free top-level mount folder names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountBindingLabel {
+    pub binding_id: BindingId,
+    pub channel_title: String,
+    pub remote_prefix: Option<RelPath>,
+}
+
+/// Lifecycle transition events for one virtual-mount placeholder entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HydrationEvent {
+    StartHydrate,
+    FinishHydrate,
+    FailHydrate,
+    Pin,
+    Unpin,
+    Dehydrate,
+}
+
+/// Action planned when a user deletes a file inside the virtual mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountAction {
+    HideLocallyDismissed,
+    EnqueueMirrorDelete,
+}
+
+/// Verifies `root` is empty/new or holds `.tgtrunk-mount`, creating and marking it if absent.
+pub fn ensure_owned_mount_root(root: &Path) -> Result<(), TgTrunkError> {
+    let marker = root.join(MOUNT_MARKER_FILE);
+    if !root.exists() {
+        fs::create_dir_all(root).map_err(|e| TgTrunkError::Filesystem(e.to_string()))?;
+        fs::write(&marker, b"tgtrunk-mount\n")
+            .map_err(|e| TgTrunkError::Filesystem(e.to_string()))?;
+        return Ok(());
+    }
+    if marker.is_file() {
+        return Ok(());
+    }
+    let is_empty = fs::read_dir(root)
+        .map_err(|e| TgTrunkError::Filesystem(e.to_string()))?
+        .next()
+        .is_none();
+    if !is_empty {
+        return Err(TgTrunkError::InvalidState(format!(
+            "refusing to mount over non-empty directory '{}' lacking {MOUNT_MARKER_FILE}",
+            root.display()
+        )));
+    }
+    fs::write(&marker, b"tgtrunk-mount\n").map_err(|e| TgTrunkError::Filesystem(e.to_string()))
+}
+
+/// Computes deterministic top-level folder names using channel titles (never numeric channel IDs).
+pub fn compute_mount_folder_names(
+    bindings: &[MountBindingLabel],
+) -> HashMap<BindingId, MountDisplayName> {
+    let mut used = HashSet::<String>::new();
+    let mut result = HashMap::with_capacity(bindings.len());
+
+    for item in bindings {
+        let base_title = if item.channel_title.trim().is_empty() {
+            UNTITLED_CHANNEL_TITLE
+        } else {
+            item.channel_title.trim()
+        };
+        let sanitized_base = sanitize_folder_label(base_title);
+        let candidate = match &item.remote_prefix {
+            Some(prefix) => {
+                let tail = prefix.as_str().replace('/', " - ");
+                format!("{sanitized_base} - {}", sanitize_folder_label(&tail))
+            }
+            None => sanitized_base,
+        };
+        let mut final_name = candidate.clone();
+        let mut suffix = 2_usize;
+        while used.contains(&final_name.to_ascii_lowercase()) {
+            final_name = format!("{candidate} ({suffix})");
+            suffix += 1;
+        }
+        used.insert(final_name.to_ascii_lowercase());
+        if let Ok(display) = MountDisplayName::parse(&final_name) {
+            result.insert(item.binding_id, display);
+        }
+    }
+    result
+}
+
+/// Replaces OS-hostile punctuation while keeping channel names readable across Windows/macOS/Linux.
+fn sanitize_folder_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0' => '-',
+            other => other,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        UNTITLED_CHANNEL_TITLE.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Applies one hydration lifecycle transition, rejecting unsafe transitions such as dehydrating a pinned file.
+pub fn transition_hydration(
+    current: HydrationState,
+    event: HydrationEvent,
+) -> Result<HydrationState, TgTrunkError> {
+    use HydrationEvent as E;
+    use HydrationState as S;
+
+    match (current, event) {
+        (S::Cloud | S::Error, E::StartHydrate) => Ok(S::Hydrating),
+        (S::Hydrating, E::FinishHydrate) => Ok(S::Synced),
+        (S::Hydrating, E::FailHydrate) => Ok(S::Error),
+        (S::Synced | S::Cloud | S::Error, E::Pin) => Ok(S::PinnedOffline),
+        (S::PinnedOffline, E::Unpin) => Ok(S::Synced),
+        (S::Synced | S::Error, E::Dehydrate) => Ok(S::Cloud),
+        (S::PinnedOffline, E::Dehydrate) => Err(TgTrunkError::InvalidState(
+            "cannot dehydrate a file pinned for offline access".to_owned(),
+        )),
+        (S::DirtyLocal, E::Dehydrate) => Err(TgTrunkError::InvalidState(
+            "cannot dehydrate a file with pending local edits".to_owned(),
+        )),
+        (state, ev) => Err(TgTrunkError::InvalidState(format!(
+            "invalid hydration transition: {state:?} + {ev:?}"
+        ))),
+    }
+}
+
+/// Maps binding delete policy to mount delete behavior without bypassing `KeepRemote`.
+pub const fn plan_mount_delete(policy: DeletePolicy) -> MountAction {
+    match policy {
+        DeletePolicy::KeepRemote => MountAction::HideLocallyDismissed,
+        DeletePolicy::Mirror => MountAction::EnqueueMirrorDelete,
+    }
+}
+
+/// Allows same-channel renames/moves and blocks cross-channel moves (separate Loro logs/msg IDs).
+pub fn plan_mount_rename(
+    from_channel: ChannelId,
+    to_channel: ChannelId,
+) -> Result<(), TgTrunkError> {
+    if from_channel != to_channel {
+        return Err(TgTrunkError::InvalidState(
+            "cross-channel moves are not supported; copy between channel folders instead"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Selects oldest clean, unpinned `Synced` entries to dehydrate until cache fits `max_cache_bytes`.
+pub fn select_lru_evictions(
+    entries: &[MountNodeState],
+    max_cache_bytes: u64,
+) -> Vec<(BindingId, NodeId)> {
+    let mut total_bytes: u64 = entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.hydration_state,
+                HydrationState::Synced | HydrationState::PinnedOffline | HydrationState::DirtyLocal
+            )
+        })
+        .fold(0_u64, |acc, e| acc.saturating_add(e.size_bytes));
+    if total_bytes <= max_cache_bytes {
+        return Vec::new();
+    }
+
+    let mut candidates: Vec<&MountNodeState> = entries
+        .iter()
+        .filter(|e| {
+            e.hydration_state == HydrationState::Synced && !e.pinned_offline && !e.dirty_local
+        })
+        .collect();
+    candidates.sort_by_key(|e| (e.updated_at, e.node_id));
+
+    let mut evict = Vec::new();
+    for entry in candidates {
+        if total_bytes <= max_cache_bytes {
+            break;
+        }
+        evict.push((entry.binding_id, entry.node_id));
+        total_bytes = total_bytes.saturating_sub(entry.size_bytes);
+    }
+    evict
+}
