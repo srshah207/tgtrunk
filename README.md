@@ -10,7 +10,8 @@ N:M channel↔folder sync, `OnDemand` ("Browse only") mode, verified release-bun
 - **Local IPC contract:** `tgtrunk-ipc` (`interprocess` named pipe on Windows / `0600` Unix socket on macOS & Linux) with length-prefixed (`u32` LE) typed JSON frames
 - **Telegram engine:** `tdlib-rs` (official C++ TDLib)
 - **Shared metadata & checkpoint log:** `loro` (`LoroTree` CRDT + pinned `snapshot.loro` + `delta-*.loro`)
-- **Local state:** `rusqlite` (`local.db`, machine-only, reversible migrations `0001`–`0004`)
+- **Local state:** `rusqlite` (`local.db`, machine-only, reversible migrations `0001`–`0005`; `0005_mount_state` makes `local_root` nullable for mount-only bindings and persists `mount_node_state`)
+- **System tray & virtual mounts (`M3`/`M3.5a`):** stateless `tgtrunk-tray` (`tray-icon` + `muda`) over `tgtrunk-ipc`; `$0` `VirtualDriveProvider` adapters (`tgtrunk-mount-windows` via `cfapi` + root-only `desktop.ini` + `HKCU` menu, `tgtrunk-mount-linux` via `fuser`, macOS `~/TgTrunk` Finder Tags & Spotlight Comments)
 - **N:M coordinator:** `MultiBindingCoordinator` shares one `Transport` and one `ChannelSession` per channel across any number of local folders (with optional `remote_prefix` subtrees)
 
 ## CLI Usage
@@ -37,8 +38,9 @@ Default screens display channel **titles** only; numeric IDs, `msg_id`, SHA-256,
 1. **M1:** Modular Rust workspace + headless CLI (`tgtrunk-cli`)
 2. **M2:** Multi-device join, conflict copies, mass-delete guard, caption recovery, OS filename checks
 3. **M2.5:** N:M bindings, `OnDemand` mode, verified release-bundle updater, shared `tgtrunk-ipc` local-socket IPC, windowless `tgtrunkd` background daemon with `auto-launch` login startup, and `tgtrunk daemon` CLI routing *(TUI thin-client migration deferred pending TUI redesign)*
-4. **M3:** Tauri v2 desktop app (Windows, macOS, Linux) with system tray
-5. **M4+:** Cross-platform installers/CI and mobile path (Android, iOS)
+4. **M3:** Stateless `tgtrunk-tray` system tray (`tray-icon` + `muda` over `tgtrunk-ipc`, bundled alongside `tgtrunk` and `tgtrunkd`) *(Tauri v2 desktop window follows later)*
+5. **M3.5a:** Separate `$0` virtual `TgTrunk` mount (read/hydrate/pin/free-space, `KeepRemote` hide-delete, same-channel rename; Windows `cfapi`, Linux `fuser`, macOS `~/TgTrunk` Finder Tags/Comments)
+6. **M4+:** `M3.5b` write-back uploads, cross-platform installers/CI, and mobile path (Android, iOS)
 
 ## Docs
 - Design spec: [docs/superpowers/specs/2026-12-27-gdrive-tui-nm-design.md](docs/superpowers/specs/2026-12-27-gdrive-tui-nm-design.md)

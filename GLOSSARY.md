@@ -26,3 +26,10 @@ Canonical terms for `TgTrunk`. Use these exact words in code, captions, docs, an
 - **Named Pipe / Unix Domain Socket:** OS local-socket transport backing `tgtrunk-ipc` — `\\.\pipe\tgtrunk-<hash>` on Windows; `0600` `tgtrunkd.sock` inside a `0700` dir on macOS/Linux.
 - **Lockfile (`tgtrunkd.lock`):** Exclusive advisory file lock acquired via `std::fs::File::try_lock()` guaranteeing a single `tgtrunkd` owner per `data_dir` (owner metadata sits beside it in `tgtrunkd.json`).
 - **Auto-start (`start_at_login`):** Per-OS login startup registration managed by `tgtrunkd` via `auto-launch` and persisted in `ui_preferences.start_at_login` (default `true`, migration `0004`).
+- **System Tray (`tgtrunk-tray`):** Stateless OS tray binary built with `tray-icon` + `muda` talking solely to `tgtrunkd` over `tgtrunk-ipc`. Closing the tray icon leaves `tgtrunkd` running.
+
+## Virtual Mount (`M3.5a`)
+- **Virtual Mount (`~/TgTrunk` / `%USERPROFILE%\TgTrunk`):** Separate `$0` OS-integrated folder presenting bound channels by title (never numeric IDs). Uses one canonical path per binding (`sync_bindings.local_root IS NULL` for mount-only bindings, migration `0005`).
+- **`VirtualDriveProvider`:** In-process port trait in `tgtrunk-model` hosted inside `tgtrunkd` for Windows `cfapi` (`tgtrunk-mount-windows`), Linux FUSE 3 (`tgtrunk-mount-linux`), and macOS Finder Tags/Comments (`macos_mount`).
+- **Hydration State (`HydrationState`):** Persisted per-node virtual mount lifecycle (`Cloud`, `Hydrating`, `Synced`, `PinnedOffline`, `DirtyLocal`, `Error`) stored in `mount_node_state` (`0005`).
+- **Ownership Marker (`.tgtrunk-mount`):** Marker file required before mounting over an existing non-empty `TgTrunk` directory so user folders are never overwritten.

@@ -22,6 +22,12 @@ Concrete facts and lessons learned while designing `TgTrunk`. Prune entries when
 - **Stdlib `std::fs::File::try_lock()`:** Available on stable Rust (`1.100`) with zero extra lockfile crate dependencies; OS releases the lock automatically if `tgtrunkd` crashes.
 - **`interprocess` `0BSD` transitive dependencies:** `interprocess 2.4.3` pulls in `0BSD`-licensed transitive deps (e.g. via `0BSD OR Apache-2.0`); `0BSD` is explicitly allowlisted in `deny.toml` so `cargo deny check licenses` passes cleanly.
 - **macOS `sun_path` limit (103 usable bytes):** `sockaddr_un.sun_path` holds 104 bytes including the trailing NUL byte, so `resolve_ipc_endpoint` rejects Unix socket paths over 103 bytes on macOS with `TgTrunkError::InvalidPath`.
+- **Windows named-pipe SDDL (`OW` vs real user SID):** `OW` (`OWNER RIGHTS`) rejects even the pipe creator with `ERROR_ACCESS_DENIED (5)`. Build `D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)` from `%SystemRoot%\System32\whoami.exe /user /fo csv /nh` (avoid Git Bash's `whoami.exe` on `PATH`).
+
+## System Tray & `$0` Virtual Mount Facts (`M3` / `M3.5a`)
+- **Windows `$0` CFAPI & root-only `desktop.ini`:** `cloud-filter 0.0.6` `Connection<F>` disconnects callbacks on drop without calling `SyncRootId::unregister()`, keeping placeholders and pinned files intact across restarts. Write `desktop.ini` solely in the mount root folder (never in synced subfolders) and register Explorer `"Open in TgTrunk"` strictly under `HKCU\Software\Classes`.
+- **macOS `$0` without paid File Provider:** Skip the `$99/yr` Apple File Provider entitlement; `~/TgTrunk` applies Finder Tags (`com.apple.metadata:_kMDItemUserTags` XML plist) and Spotlight Comments (`com.apple.metadata:kMDItemFinderComment`) via `/usr/bin/xattr`.
+- **Windows `MAX_PATH` inside nested worktrees:** Long worktree paths exceed 260 chars in MinGW `dlltool.exe`; pass a short `--target-dir` (and `-j 4` to avoid transient `lld` crashes).
 
 ## Workspace & Docs Discipline
 - **Do not run `/init` or paste long style essays into `AGENTS.md`:** keep root `AGENTS.md` as a slim index with task-matched context pointers (per `aihero.dev` + `humanlayer.dev`).
