@@ -126,18 +126,38 @@ mod desktop {
         handles.autostart_item.set_checked(model.autostart_checked);
     }
 
+    fn connect_with_retry(
+        rt: &tokio::runtime::Runtime,
+        endpoint: tgtrunk_ipc::IpcEndpoint,
+    ) -> Result<IpcDaemonClient> {
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match rt.block_on(IpcDaemonClient::connect(
+                endpoint.clone(),
+                env!("CARGO_PKG_VERSION"),
+            )) {
+                Ok(client) => return Ok(client),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 4 {
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                }
+            }
+        }
+        Err(anyhow::anyhow!(
+            "tgtrunkd is not running; start it with `tgtrunk daemon start`: {}",
+            last_err.map_or_else(|| "unknown error".to_owned(), |e| e.to_string())
+        ))
+    }
+
     pub fn run() -> Result<()> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .context("failed to start tray async runtime")?;
         let endpoint = resolve_ipc_endpoint(&data_dir()?)?;
-        let client = rt
-            .block_on(IpcDaemonClient::connect(
-                endpoint,
-                env!("CARGO_PKG_VERSION"),
-            ))
-            .context("tgtrunkd is not running; start it with `tgtrunk daemon start`")?;
+        let client = connect_with_retry(&rt, endpoint)?;
 
         let status = rt.block_on(client.status())?;
         let mut current_model = build_tray_menu_model(&status);
@@ -161,7 +181,12 @@ mod desktop {
                 match rt.block_on(execute_menu_action(&client, action)) {
                     Ok(res) if res.should_exit_tray => break,
                     Ok(_) => last_refresh = std::time::Instant::now() - REFRESH_INTERVAL,
-                    Err(err) => warn!("tray action failed: {err}"),
+                    Err(err) => {
+                        handles
+                            .autostart_item
+                            .set_checked(current_model.autostart_checked);
+                        warn!("tray action failed: {err}");
+                    }
                 }
             }
 

@@ -26,14 +26,20 @@ fn ensure_owned_mount_root_accepts_empty_or_marked_and_refuses_unowned() {
     let err = ensure_owned_mount_root(&unowned).expect_err("must refuse non-empty unowned dir");
     assert!(err.to_string().contains(MOUNT_MARKER_FILE));
     assert!(unowned.join("personal.txt").is_file());
+
+    let file_root = temp.path().join("NotADir");
+    fs::write(&file_root, b"file").expect("create regular file");
+    assert!(ensure_owned_mount_root(&file_root).is_err());
 }
 
 #[test]
 fn compute_mount_folder_names_disambiguates_without_numeric_channel_ids() {
-    let b1 = BindingId::new();
-    let b2 = BindingId::new();
-    let b3 = BindingId::new();
-    let b4 = BindingId::new();
+    let b1: BindingId = "00000000-0000-4000-8000-000000000001".parse().expect("b1");
+    let b2: BindingId = "00000000-0000-4000-8000-000000000002".parse().expect("b2");
+    let b3: BindingId = "00000000-0000-4000-8000-000000000003".parse().expect("b3");
+    let b4: BindingId = "00000000-0000-4000-8000-000000000004".parse().expect("b4");
+    let b5: BindingId = "00000000-0000-4000-8000-000000000005".parse().expect("b5");
+    let b6: BindingId = "00000000-0000-4000-8000-000000000006".parse().expect("b6");
     let names = compute_mount_folder_names(&[
         MountBindingLabel {
             binding_id: b1,
@@ -55,11 +61,23 @@ fn compute_mount_folder_names_disambiguates_without_numeric_channel_ids() {
             channel_title: "   ".to_owned(),
             remote_prefix: None,
         },
+        MountBindingLabel {
+            binding_id: b5,
+            channel_title: "CON".to_owned(),
+            remote_prefix: None,
+        },
+        MountBindingLabel {
+            binding_id: b6,
+            channel_title: "Channel -100555".to_owned(),
+            remote_prefix: None,
+        },
     ]);
     assert_eq!(names[&b1].as_str(), "Courses");
     assert_eq!(names[&b2].as_str(), "Courses - Math");
     assert_eq!(names[&b3].as_str(), "Courses (2)");
     assert_eq!(names[&b4].as_str(), "Untitled channel");
+    assert_eq!(names[&b5].as_str(), "_CON");
+    assert_eq!(names[&b6].as_str(), "Untitled channel (2)");
 }
 
 #[test]

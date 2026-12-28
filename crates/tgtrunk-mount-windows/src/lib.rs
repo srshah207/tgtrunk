@@ -8,9 +8,8 @@ pub use desktop_ini::write_root_desktop_ini;
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use std::collections::HashMap;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
@@ -24,20 +23,20 @@ mod imp {
     };
     use cloud_filter::utility::WriteAt;
     use tgtrunk_model::{
-        HydrationState, MountRootConfig, NodeId, TgTrunkError, VirtualDriveProvider,
-        VirtualMountEntry,
+        HydrationState, MOUNT_MARKER_FILE, MountRootConfig, NodeId, TgTrunkError,
+        VirtualDriveProvider, VirtualMountEntry,
     };
 
     const PROVIDER_NAME: &str = "TgTrunk";
     const ACCOUNT_NAME: &str = "default";
     const CFAPI_CHUNK_BYTES: usize = 4096;
 
-    /// Callback invoked synchronously by `cfapi` when Explorer opens a dehydrated placeholder.
-    pub type HydrationCallback = Arc<dyn Fn(NodeId) -> Result<Vec<u8>, TgTrunkError> + Send + Sync>;
+    /// Streams one bounded chunk at `offset` into `dst` (never buffers whole files in RAM).
+    pub type HydrationCallback =
+        Arc<dyn Fn(NodeId, u64, &mut [u8]) -> Result<usize, TgTrunkError> + Send + Sync>;
 
     struct CfSyncFilter {
         fetch: Option<HydrationCallback>,
-        progress: Arc<Mutex<HashMap<NodeId, (u64, u64)>>>,
     }
 
     impl SyncFilter for CfSyncFilter {
@@ -52,26 +51,24 @@ mod imp {
             };
             let node_id =
                 parse_node_blob(request.file_blob()).ok_or(CloudErrorKind::InvalidRequest)?;
-            let bytes = fetch(node_id).map_err(|_| CloudErrorKind::NetworkUnavailable)?;
-            let total = bytes.len() as u64;
+            let total = request.file_size();
             let range = info.required_file_range();
-            let start = usize::try_from(range.start).unwrap_or(0).min(bytes.len());
-            let end = usize::try_from(range.end)
-                .unwrap_or(bytes.len())
-                .min(bytes.len());
+            let end = range.end.min(total);
             // CFAPI requires 4 KiB-aligned writes unless the chunk ends at EOF.
-            let mut offset = (start / CFAPI_CHUNK_BYTES) * CFAPI_CHUNK_BYTES;
+            let mut offset = (range.start / CFAPI_CHUNK_BYTES as u64) * CFAPI_CHUNK_BYTES as u64;
+            let mut buf = [0_u8; CFAPI_CHUNK_BYTES];
             while offset < end {
-                let next = (offset + CFAPI_CHUNK_BYTES).min(bytes.len());
-                ticket
-                    .write_at(&bytes[offset..next], offset as u64)
-                    .map_err(|_| CloudErrorKind::Unsuccessful)?;
-                let completed = next as u64;
-                let _ = ticket.report_progress(total, completed);
-                if let Ok(mut map) = self.progress.lock() {
-                    map.insert(node_id, (completed, total));
+                let want = usize::try_from((total - offset).min(CFAPI_CHUNK_BYTES as u64))
+                    .unwrap_or(CFAPI_CHUNK_BYTES);
+                let n = fetch(node_id, offset, &mut buf[..want]).map_err(map_hydration_err)?;
+                if n == 0 {
+                    break;
                 }
-                offset = next;
+                ticket
+                    .write_at(&buf[..n], offset)
+                    .map_err(|_| CloudErrorKind::Unsuccessful)?;
+                offset = offset.saturating_add(n as u64);
+                let _ = ticket.report_progress(total, offset.min(total));
             }
             Ok(())
         }
@@ -104,6 +101,14 @@ mod imp {
         }
     }
 
+    fn map_hydration_err(err: TgTrunkError) -> CloudErrorKind {
+        match err {
+            TgTrunkError::NotFound(_) => CloudErrorKind::InvalidRequest,
+            TgTrunkError::UnsupportedOs { .. } => CloudErrorKind::NotSupported,
+            _ => CloudErrorKind::NetworkUnavailable,
+        }
+    }
+
     struct ProviderState {
         mount_root: PathBuf,
         sync_root_id: SyncRootId,
@@ -114,7 +119,6 @@ mod imp {
     pub struct WindowsCfapiProvider {
         state: Mutex<Option<ProviderState>>,
         fetch: Option<HydrationCallback>,
-        progress: Arc<Mutex<HashMap<NodeId, (u64, u64)>>>,
         provider_suffix: String,
     }
 
@@ -123,7 +127,6 @@ mod imp {
             Self {
                 state: Mutex::new(None),
                 fetch: None,
-                progress: Arc::new(Mutex::new(HashMap::new())),
                 provider_suffix: ACCOUNT_NAME.to_owned(),
             }
         }
@@ -134,7 +137,7 @@ mod imp {
             self
         }
 
-        /// Attaches a hydration callback invoked when Explorer reads a dehydrated placeholder.
+        /// Attaches a bounded-chunk hydration callback invoked when Explorer reads a placeholder.
         pub fn with_hydration_callback(mut self, fetch: HydrationCallback) -> Self {
             self.fetch = Some(fetch);
             self
@@ -153,6 +156,35 @@ mod imp {
         fn default() -> Self {
             Self::new()
         }
+    }
+
+    fn ensure_owned_dir(root: &Path) -> Result<(), TgTrunkError> {
+        let marker = root.join(MOUNT_MARKER_FILE);
+        if !root.exists() {
+            fs::create_dir_all(root).map_err(|e| TgTrunkError::Filesystem(e.to_string()))?;
+            return fs::write(&marker, b"tgtrunk-mount\n")
+                .map_err(|e| TgTrunkError::Filesystem(e.to_string()));
+        }
+        if !root.is_dir() {
+            return Err(TgTrunkError::InvalidState(format!(
+                "mount root '{}' exists but is not a directory",
+                root.display()
+            )));
+        }
+        if marker.is_file() {
+            return Ok(());
+        }
+        let is_empty = fs::read_dir(root)
+            .map_err(|e| TgTrunkError::Filesystem(e.to_string()))?
+            .next()
+            .is_none();
+        if !is_empty {
+            return Err(TgTrunkError::InvalidState(format!(
+                "refusing to mount over non-empty directory '{}' lacking {MOUNT_MARKER_FILE}",
+                root.display()
+            )));
+        }
+        fs::write(&marker, b"tgtrunk-mount\n").map_err(|e| TgTrunkError::Filesystem(e.to_string()))
     }
 
     fn parse_node_blob(blob: &[u8]) -> Option<NodeId> {
@@ -180,9 +212,20 @@ mod imp {
         ph
     }
 
+    fn ensure_parent_dirs(mount_root: &Path, rel_path: &str) -> Result<(), TgTrunkError> {
+        if let Some(parent) = Path::new(rel_path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(mount_root.join(parent))
+                .map_err(|err| TgTrunkError::Filesystem(err.to_string()))?;
+        }
+        Ok(())
+    }
+
     #[async_trait]
     impl VirtualDriveProvider for WindowsCfapiProvider {
         async fn register_root(&self, cfg: &MountRootConfig) -> Result<(), TgTrunkError> {
+            ensure_owned_dir(&cfg.mount_root)?;
             let sync_root_id = self.build_sync_root_id()?;
             if !sync_root_id.is_registered().map_err(win_err)? {
                 let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tgtrunk.exe"));
@@ -203,7 +246,6 @@ mod imp {
 
             let filter = CfSyncFilter {
                 fetch: self.fetch.clone(),
-                progress: Arc::clone(&self.progress),
             };
             let connection = Session::new()
                 .block_implicit_hydration()
@@ -268,14 +310,8 @@ mod imp {
             if entries.is_empty() {
                 return Ok(());
             }
-            // Ensure parent directories exist before batch-creating placeholders.
             for entry in entries {
-                if let Some(parent) = std::path::Path::new(entry.mount_rel_path.as_str()).parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    fs::create_dir_all(mount_root.join(parent))
-                        .map_err(|err| TgTrunkError::Filesystem(err.to_string()))?;
-                }
+                ensure_parent_dirs(&mount_root, entry.mount_rel_path.as_str())?;
             }
             let mut placeholders: Vec<PlaceholderFile> =
                 entries.iter().map(to_placeholder).collect();
@@ -287,13 +323,10 @@ mod imp {
 
         async fn report_hydration_progress(
             &self,
-            node_id: NodeId,
-            done: u64,
-            total: u64,
+            _node_id: NodeId,
+            _done: u64,
+            _total: u64,
         ) -> Result<(), TgTrunkError> {
-            if let Ok(mut map) = self.progress.lock() {
-                map.insert(node_id, (done, total));
-            }
             Ok(())
         }
 
@@ -301,7 +334,6 @@ mod imp {
             &self,
             entry: &VirtualMountEntry,
         ) -> Result<(), TgTrunkError> {
-            let mut placeholder = [to_placeholder(entry).overwrite()];
             let mount_root = {
                 let guard = self.state.lock().map_err(|_| {
                     TgTrunkError::InvalidState("cfapi state lock poisoned".to_owned())
@@ -314,6 +346,8 @@ mod imp {
                     .mount_root
                     .clone()
             };
+            ensure_parent_dirs(&mount_root, entry.mount_rel_path.as_str())?;
+            let mut placeholder = [to_placeholder(entry).overwrite()];
             placeholder
                 .as_mut_slice()
                 .create(&mount_root)

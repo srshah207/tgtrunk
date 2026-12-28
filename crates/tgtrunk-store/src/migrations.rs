@@ -442,9 +442,47 @@ mod tests {
             [],
         )
         .expect("seed mirror binding");
-        m.to_latest(&mut conn).expect("upgrade v4 -> v5");
+        // Seed all 4 FK child tables to prove table rebuild preserves rows instead of cascading.
+        conn.execute(
+            "INSERT INTO synced_files (binding_id, node_id, rel_path, name, size, mtime, sha256, device_id)
+             VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'n1', 'a.txt', 'a.txt', 1, 1, 'aa', 'dev1')",
+            [],
+        )
+        .expect("seed synced_files");
+        conn.execute(
+            "INSERT INTO transfer_queue (binding_id, kind, node_id, rel_path)
+             VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'upload', 'n1', 'a.txt')",
+            [],
+        )
+        .expect("seed transfer_queue");
+        conn.execute(
+            "INSERT INTO os_skipped_nodes (binding_id, node_id, rel_path, reason)
+             VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'n2', 'CON', 'reserved')",
+            [],
+        )
+        .expect("seed os_skipped_nodes");
+        conn.execute(
+            "INSERT INTO local_dismissed_nodes (binding_id, node_id, rel_path)
+             VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'n3', 'gone.txt')",
+            [],
+        )
+        .expect("seed local_dismissed_nodes");
+
+        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn)
+            .expect("upgrade v4 -> v5 with FK guard");
         assert_eq!(user_version(&conn), 5);
         assert!(table_names(&conn).contains(&"mount_node_state".to_owned()));
+        for table in [
+            "synced_files",
+            "transfer_queue",
+            "os_skipped_nodes",
+            "local_dismissed_nodes",
+        ] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .expect("count child rows");
+            assert_eq!(count, 1, "{table} rows must survive v4 -> v5 rebuild");
+        }
 
         conn.execute(
             "INSERT INTO sync_bindings (binding_id, channel_id, local_root, remote_prefix_norm, sync_mode)
@@ -452,6 +490,16 @@ mod tests {
             [],
         )
         .expect("insert mount-only binding with NULL local_root");
+        let dup = conn.execute(
+            "INSERT INTO sync_bindings (binding_id, channel_id, local_root, remote_prefix_norm, sync_mode)
+             VALUES ('cccccccc-cccc-4ccc-8ccc-cccccccccccc', -100555, NULL, '', 'on_demand')",
+            [],
+        );
+        assert!(
+            dup.is_err(),
+            "partial unique index must reject duplicate mount-only rows"
+        );
+
         conn.execute(
             "INSERT INTO mount_node_state (
                 binding_id, node_id, hydration_state, pinned_offline, dirty_local,
@@ -461,7 +509,11 @@ mod tests {
         )
         .expect("insert mount_node_state");
 
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("fk off");
         m.to_version(&mut conn, 4).expect("downgrade v5 -> v4");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("fk on");
         assert_eq!(user_version(&conn), 4);
         assert!(!table_names(&conn).contains(&"mount_node_state".to_owned()));
         let kept: i64 = conn
@@ -469,7 +521,7 @@ mod tests {
             .expect("count preserved mirror bindings");
         assert_eq!(kept, 1);
 
-        m.to_latest(&mut conn).expect("re-upgrade v4 -> v5");
+        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn).expect("re-upgrade v4 -> v5");
         assert_eq!(user_version(&conn), 5);
     }
 }

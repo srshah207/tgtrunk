@@ -43,6 +43,42 @@ impl SqliteWorkspaceStore {
         Ok(())
     }
 
+    /// Loads one mount-only binding by ID without scanning all bindings.
+    pub fn get_mount_only_binding(
+        &self,
+        binding_id: BindingId,
+    ) -> Result<Option<MountBindingRecord>, TgTrunkError> {
+        let conn = lock_connection(&self.conn)?;
+        conn.query_row(
+            "SELECT binding_id, channel_id, remote_prefix, sync_mode, delete_policy, paused, created_at
+             FROM sync_bindings
+             WHERE binding_id = ?1 AND local_root IS NULL",
+            params![binding_id.to_string()],
+            row_to_mount_binding,
+        )
+        .optional()
+        .map_err(storage_err)
+    }
+
+    /// Updates paused flag on a mount-only binding (`local_root IS NULL`).
+    pub fn set_mount_binding_paused(
+        &self,
+        binding_id: BindingId,
+        paused: bool,
+    ) -> Result<(), TgTrunkError> {
+        let conn = lock_connection(&self.conn)?;
+        let changed = conn
+            .execute(
+                "UPDATE sync_bindings SET paused = ?1 WHERE binding_id = ?2 AND local_root IS NULL",
+                params![i64::from(paused), binding_id.to_string()],
+            )
+            .map_err(storage_err)?;
+        if changed == 0 {
+            return Err(TgTrunkError::NotFound("mount binding not found".to_owned()));
+        }
+        Ok(())
+    }
+
     /// Lists all mount-only bindings (`local_root IS NULL`).
     pub fn list_mount_only_bindings(&self) -> Result<Vec<MountBindingRecord>, TgTrunkError> {
         let conn = lock_connection(&self.conn)?;
@@ -206,6 +242,13 @@ fn row_to_mount_node_state(row: &Row<'_>) -> rusqlite::Result<MountNodeState> {
         .parse::<HydrationState>()
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, Type::Text, e.into()))?;
 
+    let size_bytes = u64::try_from(size).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            6,
+            Type::Integer,
+            "mount node size_bytes must be non-negative".into(),
+        )
+    })?;
     Ok(MountNodeState {
         binding_id,
         node_id,
@@ -213,7 +256,7 @@ fn row_to_mount_node_state(row: &Row<'_>) -> rusqlite::Result<MountNodeState> {
         pinned_offline: pinned != 0,
         dirty_local: dirty != 0,
         staged_path: staged.map(PathBuf::from),
-        size_bytes: u64::try_from(size).unwrap_or(0),
+        size_bytes,
         last_error,
         updated_at,
     })

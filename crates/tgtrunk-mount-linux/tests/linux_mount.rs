@@ -45,6 +45,17 @@ fn inode_table_maps_paths_deterministically_and_blocks_cross_channel_rename() {
 
     assert!(table.validate_rename(b1, b1).is_ok());
     assert!(table.validate_rename(b1, b2).is_err());
+
+    let dir = make_entry(b1, "Courses/Sub", true);
+    let child = make_entry(b1, "Courses/Sub/note.txt", false);
+    let dir_ino = table.upsert_entry(dir);
+    let child_ino = table.upsert_entry(child);
+    assert_eq!(table.parent_inode_of(child_ino), dir_ino);
+    table
+        .rename_subtree("Courses/Sub", "Courses/Renamed")
+        .expect("subtree rename");
+    assert!(table.lookup_path("Courses/Renamed/note.txt").is_some());
+    assert!(table.lookup_path("Courses/Sub/note.txt").is_none());
 }
 
 #[cfg(target_os = "linux")]

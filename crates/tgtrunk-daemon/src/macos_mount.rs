@@ -22,6 +22,19 @@ pub fn format_finder_tags_plist(channel_title: &str, hydration_label: &str) -> V
     .into_bytes()
 }
 
+/// Formats XML plist bytes for `com.apple.metadata:kMDItemFinderComment` (Finder ignores raw text).
+pub fn format_spotlight_comment_plist(channel_title: &str, hydration_label: &str) -> Vec<u8> {
+    let comment = escape_xml(&format_spotlight_comment(channel_title, hydration_label));
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <string>{comment}</string>\n\
+         </plist>\n"
+    )
+    .into_bytes()
+}
+
 /// Formats a concise Spotlight comment shown in Finder Info / Comments column.
 pub fn format_spotlight_comment(channel_title: &str, hydration_label: &str) -> String {
     format!(
@@ -75,7 +88,9 @@ mod imp {
         MountRootConfig, NodeId, TgTrunkError, VirtualDriveProvider, VirtualMountEntry,
     };
 
-    use super::{format_finder_tags_plist, format_spotlight_comment, hydration_display_label};
+    use super::{
+        format_finder_tags_plist, format_spotlight_comment_plist, hydration_display_label,
+    };
 
     const XATTR_USER_TAGS: &str = "com.apple.metadata:_kMDItemUserTags";
     const XATTR_FINDER_COMMENT: &str = "com.apple.metadata:kMDItemFinderComment";
@@ -98,10 +113,11 @@ mod imp {
         let label = hydration_display_label(entry.hydration_state);
         let tags_plist = format_finder_tags_plist(&entry.channel_title, label);
         let tags_str = String::from_utf8_lossy(&tags_plist);
-        let comment = format_spotlight_comment(&entry.channel_title, label);
+        let comment_plist = format_spotlight_comment_plist(&entry.channel_title, label);
+        let comment_str = String::from_utf8_lossy(&comment_plist);
 
         let tag_status = Command::new("/usr/bin/xattr")
-            .args(["-w", XATTR_USER_TAGS, tags_str.as_ref()])
+            .args(["-w", XATTR_USER_TAGS, tags_str.as_ref(), "--"])
             .arg(path)
             .status()
             .map_err(|err| TgTrunkError::Filesystem(format!("failed to invoke xattr: {err}")))?;
@@ -112,7 +128,7 @@ mod imp {
             )));
         }
         let comment_status = Command::new("/usr/bin/xattr")
-            .args(["-w", XATTR_FINDER_COMMENT, &comment])
+            .args(["-w", XATTR_FINDER_COMMENT, comment_str.as_ref(), "--"])
             .arg(path)
             .status()
             .map_err(|err| TgTrunkError::Filesystem(format!("failed to invoke xattr: {err}")))?;

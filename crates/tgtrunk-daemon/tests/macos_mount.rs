@@ -1,6 +1,8 @@
 //! Tests for `$0` macOS `~/TgTrunk` Finder Tag plist and Spotlight Comment formatting.
 
-use tgtrunk_daemon::macos_mount::{format_finder_tags_plist, format_spotlight_comment};
+use tgtrunk_daemon::macos_mount::{
+    format_finder_tags_plist, format_spotlight_comment, format_spotlight_comment_plist,
+};
 
 #[test]
 fn finder_tags_plist_and_comment_include_channel_title_without_numeric_ids() {
@@ -15,6 +17,11 @@ fn finder_tags_plist_and_comment_include_channel_title_without_numeric_ids() {
 
     let comment = format_spotlight_comment("Work & Design", "Available offline");
     assert_eq!(comment, "TgTrunk · Work & Design · Available offline");
+    let comment_plist_bytes = format_spotlight_comment_plist("Work & Design", "Available offline");
+    let comment_plist = std::str::from_utf8(&comment_plist_bytes).expect("utf8 plist");
+    assert!(
+        comment_plist.contains("<string>TgTrunk · Work &amp; Design · Available offline</string>")
+    );
     let escaped_bytes = format_finder_tags_plist("A & <B>", "Synced");
     let escaped = std::str::from_utf8(&escaped_bytes).expect("utf8");
     assert!(escaped.contains("A &amp; &lt;B&gt;"));

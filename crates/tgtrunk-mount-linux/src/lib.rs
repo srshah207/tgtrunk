@@ -71,6 +71,56 @@ impl VirtualInodeTable {
         self.entries.get(&ino)
     }
 
+    /// Returns the parent directory inode (`ROOT_INODE` for top-level entries).
+    pub fn parent_inode_of(&self, ino: u64) -> u64 {
+        if ino == ROOT_INODE {
+            return ROOT_INODE;
+        }
+        let Some(entry) = self.entries.get(&ino) else {
+            return ROOT_INODE;
+        };
+        let parent_rel = parent_of(entry.mount_rel_path.as_str());
+        if parent_rel.is_empty() {
+            ROOT_INODE
+        } else {
+            self.path_to_inode
+                .get(parent_rel)
+                .copied()
+                .unwrap_or(ROOT_INODE)
+        }
+    }
+
+    /// Rewrites `old_prefix` and every descendant entry path after a directory rename.
+    pub fn rename_subtree(
+        &mut self,
+        old_prefix: &str,
+        new_prefix: &str,
+    ) -> Result<(), TgTrunkError> {
+        let child_prefix = format!("{old_prefix}/");
+        let to_update: Vec<(u64, String)> = self
+            .entries
+            .iter()
+            .filter_map(|(&ino, entry)| {
+                let rel = entry.mount_rel_path.as_str();
+                if rel == old_prefix {
+                    Some((ino, new_prefix.to_owned()))
+                } else {
+                    rel.strip_prefix(&child_prefix)
+                        .map(|rest| (ino, format!("{new_prefix}/{rest}")))
+                }
+            })
+            .collect();
+        for (ino, next_path) in to_update {
+            let parsed = tgtrunk_model::RelPath::parse(&next_path)?;
+            if let Some(entry) = self.entries.get_mut(&ino) {
+                self.path_to_inode.remove(entry.mount_rel_path.as_str());
+                entry.mount_rel_path = parsed;
+                self.path_to_inode.insert(next_path, ino);
+            }
+        }
+        Ok(())
+    }
+
     pub fn remove_by_path(&mut self, rel_path: &str) -> Option<VirtualMountEntry> {
         let ino = self.path_to_inode.remove(rel_path)?;
         let entry = self.entries.remove(&ino)?;
@@ -124,6 +174,8 @@ fn parent_of(rel_path: &str) -> &str {
 #[cfg(target_os = "linux")]
 mod imp {
     use std::ffi::OsStr;
+    use std::fs;
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -134,23 +186,37 @@ mod imp {
         ReplyEmpty, ReplyEntry, ReplyOpen, Request, Session,
     };
     use tgtrunk_model::{
-        MountRootConfig, NodeId, RelPath, TgTrunkError, VirtualDriveProvider, VirtualMountEntry,
+        BindingId, ChannelId, MOUNT_MARKER_FILE, MountRootConfig, NodeId, TgTrunkError,
+        VirtualDriveProvider, VirtualMountEntry,
     };
 
     use super::{ROOT_INODE, VirtualInodeTable};
 
     const TTL: Duration = Duration::from_secs(1);
+    const MAX_READ_CHUNK_BYTES: usize = 1024 * 1024;
 
-    /// Hydration callback invoked by Linux FUSE `read` when a file is not yet cached locally.
-    pub type HydrationCallback = Arc<dyn Fn(NodeId) -> Result<Vec<u8>, TgTrunkError> + Send + Sync>;
+    /// Streams one bounded range at `offset` into `dst` (never buffers whole files in RAM).
+    pub type HydrationCallback =
+        Arc<dyn Fn(NodeId, u64, &mut [u8]) -> Result<usize, TgTrunkError> + Send + Sync>;
+
+    /// Routes FUSE `unlink` through daemon delete policy (`KeepRemote` / `Mirror` + mass-delete guard).
+    pub type UnlinkCallback =
+        Arc<dyn Fn(BindingId, NodeId) -> Result<(), TgTrunkError> + Send + Sync>;
 
     struct TgTrunkFuseFs {
         table: Arc<Mutex<VirtualInodeTable>>,
         fetch: Option<HydrationCallback>,
+        unlink: Option<UnlinkCallback>,
     }
 
     impl TgTrunkFuseFs {
-        fn make_attr(ino: u64, size: u64, is_dir: bool, mtime_unix: i64) -> FileAttr {
+        fn make_attr(
+            req: &Request,
+            ino: u64,
+            size: u64,
+            is_dir: bool,
+            mtime_unix: i64,
+        ) -> FileAttr {
             let ts = if mtime_unix >= 0 {
                 UNIX_EPOCH + Duration::from_secs(mtime_unix as u64)
             } else {
@@ -171,8 +237,8 @@ mod imp {
                 },
                 perm: if is_dir { 0o755 } else { 0o644 },
                 nlink: if is_dir { 2 } else { 1 },
-                uid: 0,
-                gid: 0,
+                uid: req.uid(),
+                gid: req.gid(),
                 rdev: 0,
                 blksize: 4096,
                 flags: 0,
@@ -181,7 +247,7 @@ mod imp {
     }
 
     impl Filesystem for TgTrunkFuseFs {
-        fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
             let Some(name_str) = name.to_str() else {
                 reply.error(Errno::ENOENT);
                 return;
@@ -190,27 +256,24 @@ mod imp {
                 reply.error(Errno::EIO);
                 return;
             };
-            let child_rel = if parent.0 == ROOT_INODE {
-                name_str.to_owned()
-            } else if let Some(parent_entry) = table.get_by_inode(parent.0) {
-                format!("{}/{name_str}", parent_entry.mount_rel_path.as_str())
-            } else {
+            let Some(child_rel) = compose_child_path(&table, parent.0, name_str) else {
                 reply.error(Errno::ENOENT);
                 return;
             };
             if let Some(ino) = table.lookup_inode_by_path(&child_rel)
                 && let Some(entry) = table.get_by_inode(ino)
             {
-                let attr = Self::make_attr(ino, entry.size_bytes, entry.is_dir, entry.modified_at);
+                let attr =
+                    Self::make_attr(req, ino, entry.size_bytes, entry.is_dir, entry.modified_at);
                 reply.entry(&TTL, &attr, fuser::Generation(0));
             } else {
                 reply.error(Errno::ENOENT);
             }
         }
 
-        fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        fn getattr(&self, req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
             if ino.0 == ROOT_INODE {
-                reply.attr(&TTL, &Self::make_attr(ROOT_INODE, 0, true, 0));
+                reply.attr(&TTL, &Self::make_attr(req, ROOT_INODE, 0, true, 0));
                 return;
             }
             let Ok(table) = self.table.lock() else {
@@ -220,7 +283,13 @@ mod imp {
             if let Some(entry) = table.get_by_inode(ino.0) {
                 reply.attr(
                     &TTL,
-                    &Self::make_attr(ino.0, entry.size_bytes, entry.is_dir, entry.modified_at),
+                    &Self::make_attr(
+                        req,
+                        ino.0,
+                        entry.size_bytes,
+                        entry.is_dir,
+                        entry.modified_at,
+                    ),
                 );
             } else {
                 reply.error(Errno::ENOENT);
@@ -247,9 +316,10 @@ mod imp {
                 reply.error(Errno::ENOENT);
                 return;
             };
+            let dotdot_ino = table.parent_inode_of(ino.0);
             let mut items: Vec<(u64, FileType, String)> = vec![
                 (ino.0, FileType::Directory, ".".to_owned()),
-                (ROOT_INODE, FileType::Directory, "..".to_owned()),
+                (dotdot_ino, FileType::Directory, "..".to_owned()),
             ];
             for (child_ino, entry) in table.children_of(parent_rel) {
                 let name = entry
@@ -284,11 +354,12 @@ mod imp {
             _kill_suid_gid: bool,
             reply: ReplyOpen,
         ) {
-            let exists = self
-                .table
-                .lock()
-                .ok()
-                .is_some_and(|t| t.get_by_inode(ino.0).is_some());
+            let exists = ino.0 == ROOT_INODE
+                || self
+                    .table
+                    .lock()
+                    .ok()
+                    .is_some_and(|t| t.get_by_inode(ino.0).is_some());
             if exists {
                 reply.opened(FileHandle(ino.0), FopenFlags::empty());
             } else {
@@ -324,14 +395,10 @@ mod imp {
                 reply.error(Errno::ENOSYS);
                 return;
             };
-            match fetch(node_id) {
-                Ok(bytes) => {
-                    let start = usize::try_from(offset)
-                        .unwrap_or(bytes.len())
-                        .min(bytes.len());
-                    let end = start.saturating_add(size as usize).min(bytes.len());
-                    reply.data(&bytes[start..end]);
-                }
+            let cap = (size as usize).min(MAX_READ_CHUNK_BYTES);
+            let mut buf = vec![0_u8; cap];
+            match fetch(node_id, offset, &mut buf) {
+                Ok(n) => reply.data(&buf[..n.min(buf.len())]),
                 Err(_) => reply.error(Errno::EIO),
             }
         }
@@ -347,6 +414,10 @@ mod imp {
             _owner: Option<fuser::Owner>,
             reply: ReplyEmpty,
         ) {
+            if newparent.0 == ROOT_INODE {
+                reply.error(Errno::EXDEV);
+                return;
+            }
             let (Some(name_str), Some(new_str)) = (name.to_str(), newname.to_str()) else {
                 reply.error(Errno::EINVAL);
                 return;
@@ -367,53 +438,86 @@ mod imp {
                 reply.error(Errno::ENOENT);
                 return;
             };
-            let to_binding = if newparent.0 == ROOT_INODE {
-                from_entry.binding_id
-            } else {
-                match table.get_by_inode(newparent.0) {
-                    Some(dst) => dst.binding_id,
-                    None => {
-                        reply.error(Errno::ENOENT);
-                        return;
-                    }
-                }
+            let Some(dst) = table.get_by_inode(newparent.0) else {
+                reply.error(Errno::ENOENT);
+                return;
             };
             if table
-                .validate_rename(from_entry.binding_id, to_binding)
+                .validate_rename(from_entry.binding_id, dst.binding_id)
                 .is_err()
             {
                 reply.error(Errno::EXDEV);
                 return;
             }
-            let Ok(parsed) = RelPath::parse(&new_rel) else {
-                reply.error(Errno::EINVAL);
-                return;
-            };
-            let mut updated = from_entry;
-            updated.mount_rel_path = parsed;
-            table.upsert_entry(updated);
-            reply.ok();
+            match table.rename_subtree(&old_rel, &new_rel) {
+                Ok(()) => reply.ok(),
+                Err(_) => reply.error(Errno::EINVAL),
+            }
         }
 
         fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+            let Some(unlink_cb) = &self.unlink else {
+                // Never mutate only the in-memory table bypassing KeepRemote / mass-delete guard.
+                reply.error(Errno::EROFS);
+                return;
+            };
             let Some(name_str) = name.to_str() else {
                 reply.error(Errno::EINVAL);
                 return;
             };
-            let Ok(mut table) = self.table.lock() else {
-                reply.error(Errno::EIO);
-                return;
+            let (rel, binding_id, node_id) = {
+                let Ok(table) = self.table.lock() else {
+                    reply.error(Errno::EIO);
+                    return;
+                };
+                let Some(rel) = compose_child_path(&table, parent.0, name_str) else {
+                    reply.error(Errno::ENOENT);
+                    return;
+                };
+                let Some(entry) = table.lookup_path(&rel) else {
+                    reply.error(Errno::ENOENT);
+                    return;
+                };
+                (rel, entry.binding_id, entry.node_id)
             };
-            let Some(rel) = compose_child_path(&table, parent.0, name_str) else {
-                reply.error(Errno::ENOENT);
+            if unlink_cb(binding_id, node_id).is_err() {
+                reply.error(Errno::EACCES);
                 return;
-            };
-            if table.remove_by_path(&rel).is_some() {
-                reply.ok();
-            } else {
-                reply.error(Errno::ENOENT);
             }
+            if let Ok(mut table) = self.table.lock() {
+                table.remove_by_path(&rel);
+            }
+            reply.ok();
         }
+    }
+
+    fn ensure_owned_dir(root: &Path) -> Result<(), TgTrunkError> {
+        let marker = root.join(MOUNT_MARKER_FILE);
+        if !root.exists() {
+            fs::create_dir_all(root).map_err(|e| TgTrunkError::Filesystem(e.to_string()))?;
+            return fs::write(&marker, b"tgtrunk-mount\n")
+                .map_err(|e| TgTrunkError::Filesystem(e.to_string()));
+        }
+        if !root.is_dir() {
+            return Err(TgTrunkError::InvalidState(format!(
+                "mount root '{}' exists but is not a directory",
+                root.display()
+            )));
+        }
+        if marker.is_file() {
+            return Ok(());
+        }
+        let is_empty = fs::read_dir(root)
+            .map_err(|e| TgTrunkError::Filesystem(e.to_string()))?
+            .next()
+            .is_none();
+        if !is_empty {
+            return Err(TgTrunkError::InvalidState(format!(
+                "refusing to mount over non-empty directory '{}' lacking {MOUNT_MARKER_FILE}",
+                root.display()
+            )));
+        }
+        fs::write(&marker, b"tgtrunk-mount\n").map_err(|e| TgTrunkError::Filesystem(e.to_string()))
     }
 
     fn compose_child_path(
@@ -435,6 +539,7 @@ mod imp {
         table: Arc<Mutex<VirtualInodeTable>>,
         session: Mutex<Option<BackgroundSession>>,
         fetch: Option<HydrationCallback>,
+        unlink: Option<UnlinkCallback>,
     }
 
     impl LinuxFuseProvider {
@@ -443,12 +548,24 @@ mod imp {
                 table: Arc::new(Mutex::new(VirtualInodeTable::new())),
                 session: Mutex::new(None),
                 fetch: None,
+                unlink: None,
             }
         }
 
         pub fn with_hydration_callback(mut self, fetch: HydrationCallback) -> Self {
             self.fetch = Some(fetch);
             self
+        }
+
+        pub fn with_unlink_callback(mut self, unlink: UnlinkCallback) -> Self {
+            self.unlink = Some(unlink);
+            self
+        }
+
+        pub fn register_binding_channel(&self, binding_id: BindingId, channel_id: ChannelId) {
+            if let Ok(mut table) = self.table.lock() {
+                table.register_binding_channel(binding_id, channel_id);
+            }
         }
     }
 
@@ -461,6 +578,7 @@ mod imp {
     #[async_trait]
     impl VirtualDriveProvider for LinuxFuseProvider {
         async fn register_root(&self, cfg: &MountRootConfig) -> Result<(), TgTrunkError> {
+            ensure_owned_dir(&cfg.mount_root)?;
             let mut mount_cfg = Config::default();
             mount_cfg.mount_options = vec![
                 MountOption::FSName(cfg.display_name.clone()),
@@ -470,6 +588,7 @@ mod imp {
             let fs = TgTrunkFuseFs {
                 table: Arc::clone(&self.table),
                 fetch: self.fetch.clone(),
+                unlink: self.unlink.clone(),
             };
             let bg = Session::new(fs, &cfg.mount_root, &mount_cfg)
                 .and_then(Session::spawn)
@@ -587,6 +706,6 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub use imp::HydrationCallback;
 pub use imp::LinuxFuseProvider;
+#[cfg(target_os = "linux")]
+pub use imp::{HydrationCallback, UnlinkCallback};

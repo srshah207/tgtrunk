@@ -142,6 +142,12 @@ pub async fn execute_menu_action(
             let folder = default_mount_folder().ok_or_else(|| {
                 TgTrunkError::Filesystem("could not resolve user home directory".to_owned())
             })?;
+            if !folder.exists() {
+                return Err(TgTrunkError::NotFound(format!(
+                    "TgTrunk folder '{}' is not set up yet; open the dashboard to link a folder",
+                    folder.display()
+                )));
+            }
             open::that_detached(&folder).map_err(|err| {
                 TgTrunkError::Filesystem(format!("failed to open '{}': {err}", folder.display()))
             })?;
@@ -201,9 +207,16 @@ fn launch_dashboard_tui() -> Result<(), TgTrunkError> {
         .filter(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from(sibling_name));
 
-    Command::new(&bin)
-        .arg("tui")
-        .spawn()
+    let mut cmd = Command::new(&bin);
+    cmd.arg("tui");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // Allocate a console because `tgtrunk-tray` uses `windows_subsystem = "windows"`.
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        cmd.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    cmd.spawn()
         .map_err(|err| TgTrunkError::Filesystem(format!("failed to launch dashboard: {err}")))?;
     Ok(())
 }

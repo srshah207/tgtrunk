@@ -46,8 +46,20 @@ pub fn ensure_owned_mount_root(root: &Path) -> Result<(), TgTrunkError> {
             .map_err(|e| TgTrunkError::Filesystem(e.to_string()))?;
         return Ok(());
     }
+    if !root.is_dir() {
+        return Err(TgTrunkError::InvalidState(format!(
+            "mount root '{}' exists but is not a directory",
+            root.display()
+        )));
+    }
     if marker.is_file() {
         return Ok(());
+    }
+    if marker.exists() {
+        return Err(TgTrunkError::InvalidState(format!(
+            "ownership marker '{}' is not a regular file",
+            marker.display()
+        )));
     }
     let is_empty = fs::read_dir(root)
         .map_err(|e| TgTrunkError::Filesystem(e.to_string()))?
@@ -66,14 +78,17 @@ pub fn ensure_owned_mount_root(root: &Path) -> Result<(), TgTrunkError> {
 pub fn compute_mount_folder_names(
     bindings: &[MountBindingLabel],
 ) -> HashMap<BindingId, MountDisplayName> {
+    let mut ordered: Vec<&MountBindingLabel> = bindings.iter().collect();
+    ordered.sort_by_key(|item| item.binding_id);
     let mut used = HashSet::<String>::new();
-    let mut result = HashMap::with_capacity(bindings.len());
+    let mut result = HashMap::with_capacity(ordered.len());
 
-    for item in bindings {
-        let base_title = if item.channel_title.trim().is_empty() {
+    for item in ordered {
+        let trimmed = item.channel_title.trim();
+        let base_title = if trimmed.is_empty() || is_numeric_channel_fallback(trimmed) {
             UNTITLED_CHANNEL_TITLE
         } else {
-            item.channel_title.trim()
+            trimmed
         };
         let sanitized_base = sanitize_folder_label(base_title);
         let candidate = match &item.remote_prefix {
@@ -85,11 +100,11 @@ pub fn compute_mount_folder_names(
         };
         let mut final_name = candidate.clone();
         let mut suffix = 2_usize;
-        while used.contains(&final_name.to_ascii_lowercase()) {
+        while used.contains(&final_name.to_lowercase()) {
             final_name = format!("{candidate} ({suffix})");
             suffix += 1;
         }
-        used.insert(final_name.to_ascii_lowercase());
+        used.insert(final_name.to_lowercase());
         if let Ok(display) = MountDisplayName::parse(&final_name) {
             result.insert(item.binding_id, display);
         }
@@ -97,18 +112,57 @@ pub fn compute_mount_folder_names(
     result
 }
 
-/// Replaces OS-hostile punctuation while keeping channel names readable across Windows/macOS/Linux.
+fn is_numeric_channel_fallback(title: &str) -> bool {
+    title.strip_prefix("Channel ").is_some_and(|rest| {
+        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '-')
+    })
+}
+
+/// Replaces OS-hostile punctuation, control chars, and Windows reserved device names.
 fn sanitize_folder_label(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|ch| match ch {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0' => '-',
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0'..='\x1f' => '-',
             other => other,
         })
         .collect();
     let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
     if trimmed.is_empty() {
-        UNTITLED_CHANNEL_TITLE.to_owned()
+        return UNTITLED_CHANNEL_TITLE.to_owned();
+    }
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_uppercase();
+    let is_reserved = matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        format!("_{trimmed}")
     } else {
         trimmed.to_owned()
     }

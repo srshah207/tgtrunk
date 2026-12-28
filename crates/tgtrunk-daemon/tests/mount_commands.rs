@@ -159,7 +159,13 @@ async fn pin_blocks_dehydrate_cross_channel_rename_rejected_and_keep_remote_dele
             new_rel_path: RelPath::parse("renamed.pdf").expect("rel"),
         })
         .await;
-    assert!(matches!(rename_same, DaemonResponse::Ack));
+    match rename_same {
+        DaemonResponse::Error { message, .. } => assert!(
+            message.contains("M3.5b"),
+            "expected honest M3.5b deferral instead of fake Ack, got: {message}"
+        ),
+        other => panic!("expected Error for unimplemented live rename, got: {other:?}"),
+    }
 
     let delete_keep = backend
         .handle_command(DaemonCommand::DeleteVirtualPath {

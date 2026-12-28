@@ -564,7 +564,7 @@ impl LocalStore for SqliteBindingStore {
             params![self.binding_id.to_string()],
             |row| {
                 let channel_id: i64 = row.get(0)?;
-                let local_root: String = row.get(1)?;
+                let local_root: Option<String> = row.get(1)?;
                 let checkpoint_msg_id: Option<i64> = row.get(2)?;
                 let last_loro_vv: Option<Vec<u8>> = row.get(3)?;
                 let last_snapshot_edit_date: i64 = row.get(4)?;
@@ -572,7 +572,7 @@ impl LocalStore for SqliteBindingStore {
                 Ok(AppState {
                     device_id,
                     channel_id: Some(ChannelId::new(channel_id)),
-                    sync_root: Some(PathBuf::from(local_root)),
+                    sync_root: local_root.filter(|s| !s.is_empty()).map(PathBuf::from),
                     checkpoint_msg_id: checkpoint_msg_id.map(MessageId::new),
                     last_loro_vv,
                     last_snapshot_edit_date,

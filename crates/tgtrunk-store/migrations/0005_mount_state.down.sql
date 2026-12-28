@@ -1,7 +1,8 @@
 -- Revert mount_node_state and restore NOT NULL local_root on sync_bindings.
-PRAGMA foreign_keys = OFF;
+-- Callers must set `PRAGMA foreign_keys = OFF` outside the migration transaction.
 
 DROP TABLE mount_node_state;
+DROP INDEX IF EXISTS idx_sync_bindings_mount_unique;
 
 CREATE TABLE sync_bindings_old (
     binding_id TEXT PRIMARY KEY NOT NULL,
@@ -28,5 +29,3 @@ WHERE local_root IS NOT NULL;
 
 DROP TABLE sync_bindings;
 ALTER TABLE sync_bindings_old RENAME TO sync_bindings;
-
-PRAGMA foreign_keys = ON;

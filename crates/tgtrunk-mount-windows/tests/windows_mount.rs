@@ -15,7 +15,19 @@ fn desktop_ini_is_written_only_at_mount_root_never_subfolders() {
     write_root_desktop_ini(&root, Path::new(r"C:\Apps\TgTrunk\tgtrunk.exe"))
         .expect("write root desktop.ini");
 
-    let ini = fs::read_to_string(root.join("desktop.ini")).expect("read desktop.ini");
+    let raw = fs::read(root.join("desktop.ini")).expect("read desktop.ini");
+    assert_eq!(
+        &raw[..2],
+        &[0xFF, 0xFE],
+        "desktop.ini must start with UTF-16 LE BOM"
+    );
+    let units: Vec<u16> = raw[2..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .collect();
+    let ini = String::from_utf16(&units).expect("valid utf-16 desktop.ini");
     assert!(ini.contains("InfoTip=TgTrunk"));
     assert!(ini.contains("IconResource="));
     assert!(
@@ -58,7 +70,14 @@ fn smoke_register_placeholder_and_disconnect_keeps_placeholder() {
     let payload_clone = payload.clone();
     let provider = WindowsCfapiProvider::new()
         .with_account_name(format!("smoke-{}", NodeId::new()))
-        .with_hydration_callback(std::sync::Arc::new(move |_| Ok(payload_clone.clone())));
+        .with_hydration_callback(std::sync::Arc::new(move |_id, offset, dst| {
+            let start = usize::try_from(offset)
+                .unwrap_or(payload_clone.len())
+                .min(payload_clone.len());
+            let n = (payload_clone.len() - start).min(dst.len());
+            dst[..n].copy_from_slice(&payload_clone[start..start + n]);
+            Ok(n)
+        }));
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

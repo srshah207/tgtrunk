@@ -148,6 +148,19 @@ async fn fake_and_loopback_clients_share_contract_and_fan_out_events() {
     assert_eq!(ev2, DaemonEvent::ResyncRequired);
 
     assert!(!c1.set_autostart(false).await.expect("rpc"));
+    let bid = tgtrunk_model::BindingId::new();
+    let nid = tgtrunk_model::NodeId::new();
+    let rel = tgtrunk_model::RelPath::parse("Courses/note.txt").expect("rel");
+    c1.pin_node(bid, nid, true).await.expect("pin_node rpc");
+    c1.dehydrate_node(bid, nid)
+        .await
+        .expect("dehydrate_node rpc");
+    c1.rename_virtual_path(bid, bid, nid, rel)
+        .await
+        .expect("rename_virtual_path rpc");
+    c1.delete_virtual_path(bid, nid)
+        .await
+        .expect("delete_virtual_path rpc");
     c1.shutdown_for_update().await.expect("shutdown");
     tokio::time::timeout(Duration::from_secs(2), srv_task)
         .await

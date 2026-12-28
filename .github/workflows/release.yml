@@ -37,6 +37,11 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - name: Install Linux FUSE 3 and tray system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfuse3-dev pkg-config libgtk-3-dev libayatana-appindicator3-dev
       - name: Build tgtrunk-cli, tgtrunk-daemon, and tgtrunk-tray release binaries
         run: cargo build --release --locked -p tgtrunk-cli -p tgtrunk-daemon -p tgtrunk-tray --target ${{ matrix.target }}
       - name: Stage and zip Windows bundle

@@ -18,7 +18,7 @@ use tgtrunk_model::{
     AccountInfo, BindingId, CachedFileEntry, ChannelId, ChannelRecord, Clock, DaemonAuthStep,
     DaemonCommand, DaemonEvent, DaemonHandshake, DaemonHealth, DaemonProtocolVersion,
     DaemonResponse, DaemonStatus, DeletePolicy, DeviceId, FileSystem, HydrationState,
-    MetadataStore, MountNodeState, NodeId, QueueJobKind, SecretStore, TgTrunkError, Transport,
+    MetadataStore, MountNodeState, NodeId, SecretStore, TgTrunkError, Transport,
     VirtualDriveProvider, WorkspaceStore,
 };
 use tgtrunk_secrets::{KEY_API_HASH, KEY_API_ID, KeyringSecretStore, get_or_create_tdlib_db_key};
@@ -344,6 +344,35 @@ impl CoordinatorDaemonBackend {
             self.runtime.write().await.account_info = Some(info);
         }
         let _ = coord.refresh_channel_titles().await;
+        if let Err(err) = self.activate_mount_if_needed().await {
+            warn!("virtual mount activation skipped: {err}");
+        }
+    }
+
+    /// Starts the OS virtual mount only when mount-only bindings exist (avoids surprise dirs).
+    async fn activate_mount_if_needed(&self) -> Result<(), TgTrunkError> {
+        let Some(provider) = &self.mount_provider else {
+            return Ok(());
+        };
+        let mount_bindings = self.ws.list_mount_only_bindings()?;
+        if mount_bindings.is_empty() {
+            return Ok(());
+        }
+        let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().join("TgTrunk")) else {
+            return Ok(());
+        };
+        tgtrunk_engine::mount_state::ensure_owned_mount_root(&home)?;
+        #[cfg(target_os = "windows")]
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = tgtrunk_mount_windows::write_root_desktop_ini(&home, &exe);
+        }
+        provider
+            .register_root(&tgtrunk_model::MountRootConfig {
+                mount_root: home,
+                display_name: "TgTrunk".to_owned(),
+                max_cache_bytes: 5 * 1024 * 1024 * 1024,
+            })
+            .await
     }
 
     async fn build_status(&self) -> DaemonStatus {
@@ -472,12 +501,7 @@ impl CoordinatorDaemonBackend {
         if let Some(binding) = self.ws.get_binding(binding_id)? {
             return Ok((binding.channel_id, binding.delete_policy));
         }
-        if let Some(mount_binding) = self
-            .ws
-            .list_mount_only_bindings()?
-            .into_iter()
-            .find(|b| b.binding_id == binding_id)
-        {
+        if let Some(mount_binding) = self.ws.get_mount_only_binding(binding_id)? {
             return Ok((mount_binding.channel_id, mount_binding.delete_policy));
         }
         Err(TgTrunkError::NotFound("binding not found".to_owned()))
@@ -531,7 +555,11 @@ impl CoordinatorDaemonBackend {
             .ok_or_else(|| TgTrunkError::NotFound("mount node state not found".to_owned()))?;
         state.hydration_state =
             transition_hydration(state.hydration_state, HydrationEvent::Dehydrate)?;
-        state.staged_path = None;
+        if let Some(staged) = state.staged_path.take()
+            && staged.exists()
+        {
+            let _ = fs::remove_file(&staged);
+        }
         state.updated_at = SystemClock.now_unix();
         self.ws.upsert_mount_node_state(&state)
     }
@@ -552,12 +580,11 @@ impl CoordinatorDaemonBackend {
                 let _ = self.ws.delete_mount_node_state(binding_id, &node_id);
             }
             MountAction::EnqueueMirrorDelete => {
-                store.enqueue_job(
-                    QueueJobKind::DeleteRemote,
-                    Some(node_id),
-                    &entry.rel_path,
-                    entry.msg_id,
-                )?;
+                // Avoid bypassing the mass-delete guard by enqueueing DeleteRemote directly.
+                return Err(TgTrunkError::InvalidState(
+                    "mirror virtual-mount delete must run through live coordinator sync (planned in M3.5b)"
+                        .to_owned(),
+                ));
             }
         }
         Ok(())
@@ -647,24 +674,29 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
                     Err(err) => err_reply(err),
                 }
             }
-            DaemonCommand::ListDismissedCounts => match self.ws.list_bindings() {
-                Ok(bindings) => {
-                    let counts = bindings
-                        .into_iter()
-                        .filter_map(|b| {
-                            let n = self
-                                .ws
-                                .binding_store(b.binding_id)
-                                .list_local_dismissed()
-                                .ok()?
-                                .len();
-                            (n > 0).then_some((b.binding_id, n))
-                        })
-                        .collect();
-                    DaemonResponse::DismissedCounts(counts)
+            DaemonCommand::ListDismissedCounts => {
+                let mut binding_ids: Vec<BindingId> = self
+                    .ws
+                    .list_bindings()
+                    .map(|list| list.into_iter().map(|b| b.binding_id).collect())
+                    .unwrap_or_default();
+                if let Ok(mount_list) = self.ws.list_mount_only_bindings() {
+                    binding_ids.extend(mount_list.into_iter().map(|b| b.binding_id));
                 }
-                Err(err) => err_reply(err),
-            },
+                let counts = binding_ids
+                    .into_iter()
+                    .filter_map(|bid| {
+                        let n = self
+                            .ws
+                            .binding_store(bid)
+                            .list_local_dismissed()
+                            .ok()?
+                            .len();
+                        (n > 0).then_some((bid, n))
+                    })
+                    .collect();
+                DaemonResponse::DismissedCounts(counts)
+            }
             DaemonCommand::GetUiPreferences => match self.ws.load_ui_preferences() {
                 Ok(prefs) => DaemonResponse::UiPreferences(prefs),
                 Err(err) => err_reply(err),
@@ -743,7 +775,12 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
                 let res = (|| {
                     let (from_ch, _) = self.resolve_binding_meta(from_binding)?;
                     let (to_ch, _) = self.resolve_binding_meta(to_binding)?;
-                    plan_mount_rename(from_ch, to_ch)
+                    plan_mount_rename(from_ch, to_ch)?;
+                    // Never return fake Ack until live CRDT/remote rename is wired (M3.5b).
+                    Err(TgTrunkError::InvalidState(
+                        "same-channel virtual-mount rename requires live remote metadata sync (planned in M3.5b)"
+                            .to_owned(),
+                    ))
                 })();
                 match res {
                     Ok(()) => DaemonResponse::Ack,
@@ -798,6 +835,13 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
                     };
                     if let Err(err) = res {
                         return err_reply(err);
+                    }
+                }
+                if let Ok(mount_bindings) = self.ws.list_mount_only_bindings() {
+                    for mb in mount_bindings {
+                        if let Err(err) = self.ws.set_mount_binding_paused(mb.binding_id, paused) {
+                            return err_reply(err);
+                        }
                     }
                 }
                 DaemonResponse::Ack
@@ -986,6 +1030,9 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
                 }
                 if let Some(task) = wt {
                     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+                }
+                if let Some(provider) = &self.mount_provider {
+                    let _ = provider.disconnect_callbacks().await;
                 }
                 // Retain `rt.transport` until `log_out()` succeeds so errors never strand the daemon.
                 if let Some(transport) = tr

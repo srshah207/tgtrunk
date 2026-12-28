@@ -1,6 +1,5 @@
 -- Allow mount-only bindings (local_root IS NULL) and persist per-node virtual mount state.
--- Disable FK checks temporarily while rebuilding sync_bindings in place.
-PRAGMA foreign_keys = OFF;
+-- Callers must set `PRAGMA foreign_keys = OFF` outside the migration transaction before upgrading.
 
 CREATE TABLE sync_bindings_new (
     binding_id TEXT PRIMARY KEY NOT NULL,
@@ -27,6 +26,11 @@ FROM sync_bindings;
 DROP TABLE sync_bindings;
 ALTER TABLE sync_bindings_new RENAME TO sync_bindings;
 
+-- SQLite treats NULL != NULL in UNIQUE constraints, so guard duplicate mount-only rows explicitly.
+CREATE UNIQUE INDEX idx_sync_bindings_mount_unique
+    ON sync_bindings(channel_id, remote_prefix_norm)
+    WHERE local_root IS NULL;
+
 CREATE TABLE mount_node_state (
     binding_id TEXT NOT NULL REFERENCES sync_bindings(binding_id) ON DELETE CASCADE,
     node_id TEXT NOT NULL,
@@ -39,5 +43,3 @@ CREATE TABLE mount_node_state (
     updated_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (binding_id, node_id)
 );
-
-PRAGMA foreign_keys = ON;

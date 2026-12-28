@@ -142,11 +142,11 @@ impl LocalStore for SqliteLocalStore {
                      WHERE sb.binding_id = ?1",
                     params![primary_id.to_string()],
                     |row| {
-                        let local_root: String = row.get(1)?;
+                        let local_root: Option<String> = row.get(1)?;
                         Ok(AppState {
                             device_id: state.device_id,
                             channel_id: Some(ChannelId::new(row.get::<_, i64>(0)?)),
-                            sync_root: (!local_root.is_empty()).then(|| PathBuf::from(local_root)),
+                            sync_root: local_root.filter(|s| !s.is_empty()).map(PathBuf::from),
                             checkpoint_msg_id: row.get::<_, Option<i64>>(2)?.map(MessageId::new),
                             last_loro_vv: row.get(3)?,
                             last_snapshot_edit_date: row.get(4)?,
@@ -368,21 +368,38 @@ impl LocalStore for SqliteLocalStore {
     }
 }
 
+pub(crate) fn run_migrations_with_fk_guard(conn: &mut Connection) -> Result<(), TgTrunkError> {
+    // SQLite ignores `PRAGMA foreign_keys = OFF` inside transactions, so toggle outside.
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")
+        .map_err(storage_err)?;
+    let res = migrations().to_latest(conn).map_err(migration_err);
+    let check_res = conn
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map_err(storage_err);
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    res?;
+    let violations = check_res?;
+    if violations > 0 {
+        return Err(TgTrunkError::Storage(format!(
+            "migration left {violations} foreign-key violation(s)"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn open_disk_connection(path: &Path) -> Result<Connection, TgTrunkError> {
     let mut conn = Connection::open(path).map_err(storage_err)?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
-    )
-    .map_err(storage_err)?;
-    migrations().to_latest(&mut conn).map_err(migration_err)?;
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")
+        .map_err(storage_err)?;
+    run_migrations_with_fk_guard(&mut conn)?;
     Ok(conn)
 }
 
 pub(crate) fn open_memory_connection() -> Result<Connection, TgTrunkError> {
     let mut conn = Connection::open_in_memory().map_err(storage_err)?;
-    conn.execute_batch("PRAGMA foreign_keys = ON;")
-        .map_err(storage_err)?;
-    migrations().to_latest(&mut conn).map_err(migration_err)?;
+    run_migrations_with_fk_guard(&mut conn)?;
     Ok(conn)
 }
 
@@ -400,7 +417,10 @@ pub(crate) fn path_to_utf8(path: &Path) -> Result<&str, TgTrunkError> {
 
 fn resolve_primary_binding_id(conn: &Connection) -> Result<Option<BindingId>, TgTrunkError> {
     conn.query_row(
-        "SELECT binding_id FROM sync_bindings ORDER BY created_at ASC, binding_id ASC LIMIT 1",
+        "SELECT binding_id FROM sync_bindings
+         WHERE local_root IS NOT NULL
+         ORDER BY created_at ASC, binding_id ASC
+         LIMIT 1",
         [],
         |row| {
             let raw: String = row.get(0)?;
