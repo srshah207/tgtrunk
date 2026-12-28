@@ -358,7 +358,7 @@ fn next_setup_step(has_credentials: bool, state: Option<&StoredAppState>) -> Set
     }
 }
 
-fn os_keychain_name() -> &'static str {
+pub(crate) fn os_keychain_name() -> &'static str {
     #[cfg(target_os = "windows")]
     {
         "Windows Credential Manager"

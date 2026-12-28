@@ -1,6 +1,9 @@
 //! Modular `ratatui` terminal shell, panic-safe terminal guard, and async event loop.
 
 pub mod actions;
+pub mod files;
+pub mod folders;
+pub mod onboarding;
 pub mod state;
 pub mod theme;
 mod transitional;
