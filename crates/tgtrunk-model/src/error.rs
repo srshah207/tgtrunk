@@ -50,4 +50,10 @@ pub enum TgTrunkError {
 
     #[error("invalid state: {0}")]
     InvalidState(String),
+
+    #[error("background daemon version mismatch: running v{running}, expected v{expected}")]
+    DaemonVersionMismatch { running: String, expected: String },
+
+    #[error("background daemon unavailable: {0}")]
+    DaemonUnavailable(String),
 }

@@ -841,6 +841,7 @@ pub struct UiPreferences {
     pub last_seen_version: Option<String>,
     pub pending_release_notes: Option<String>,
     pub previous_version: Option<String>,
+    pub start_at_login: bool,
 }
 
 impl Default for UiPreferences {
@@ -855,6 +856,7 @@ impl Default for UiPreferences {
             last_seen_version: None,
             pending_release_notes: None,
             previous_version: None,
+            start_at_login: true,
         }
     }
 }

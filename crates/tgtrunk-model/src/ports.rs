@@ -8,12 +8,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::{broadcast, mpsc};
 
+use crate::daemon_types::{
+    BindingDraft, CachedFileEntry, DaemonEvent, DaemonHandshake, DaemonStatus,
+};
 use crate::error::TgTrunkError;
 use crate::types::{
-    AccountInfo, AppState, BindingId, ChannelId, ChannelRecord, ChannelSummary, DeviceId,
-    FileEntry, MessageId, NodeId, QueueJob, QueueJobId, QueueJobKind, RelPath, RemoteMessage,
-    RemoteUpdate, ScanResult, Sha256Hex, SyncBinding, TransferProgress, TreeSnapshot,
-    UiPreferences,
+    AccountInfo, AppState, BindingId, BindingStatus, ChannelId, ChannelRecord, ChannelSummary,
+    DeletePolicy, DeviceId, DryRunPreview, FileEntry, MessageId, NodeId, QueueJob, QueueJobId,
+    QueueJobKind, RelPath, RemoteMessage, RemoteUpdate, ScanResult, Sha256Hex, SyncBinding,
+    SyncMode, TransferProgress, TreeSnapshot, UiPreferences,
 };
 
 /// Remote channel transport port (implemented by `tgtrunk-transport-tdlib` and test fakes).
@@ -219,6 +222,52 @@ pub trait Clock: Send + Sync {
     fn now_unix(&self) -> i64;
 }
 
+/// Thin-client control port talking to `tgtrunkd` over local IPC (or `FakeDaemonClient` in tests).
+#[async_trait]
+pub trait SyncDaemonClient: Send + Sync {
+    async fn handshake(&self) -> Result<DaemonHandshake, TgTrunkError>;
+    async fn status(&self) -> Result<DaemonStatus, TgTrunkError>;
+    async fn list_bindings(&self) -> Result<Vec<BindingStatus>, TgTrunkError>;
+    async fn list_cached_files(
+        &self,
+        binding_id: BindingId,
+    ) -> Result<Vec<CachedFileEntry>, TgTrunkError>;
+    async fn list_dismissed_counts(&self) -> Result<Vec<(BindingId, usize)>, TgTrunkError>;
+    async fn get_ui_preferences(&self) -> Result<UiPreferences, TgTrunkError>;
+    async fn subscribe_events(&self) -> Result<mpsc::Receiver<DaemonEvent>, TgTrunkError>;
+    async fn sync_all(&self) -> Result<(), TgTrunkError>;
+    async fn sync_binding(&self, binding_id: BindingId) -> Result<(), TgTrunkError>;
+    async fn fetch_node(&self, binding_id: BindingId, node_id: NodeId) -> Result<(), TgTrunkError>;
+    async fn confirm_blocked_deletes(&self, binding_id: BindingId) -> Result<(), TgTrunkError>;
+    async fn set_paused(&self, binding_id: BindingId, paused: bool) -> Result<(), TgTrunkError>;
+    async fn set_all_paused(&self, paused: bool) -> Result<(), TgTrunkError>;
+    async fn preview_binding(&self, draft: BindingDraft) -> Result<DryRunPreview, TgTrunkError>;
+    async fn create_binding(&self, draft: BindingDraft) -> Result<SyncBinding, TgTrunkError>;
+    async fn update_binding_rules(
+        &self,
+        binding_id: BindingId,
+        mode: SyncMode,
+        delete_policy: DeletePolicy,
+    ) -> Result<(), TgTrunkError>;
+    async fn resync_dismissed(&self, binding_id: BindingId) -> Result<(), TgTrunkError>;
+    async fn remove_binding(&self, binding_id: BindingId) -> Result<bool, TgTrunkError>;
+    async fn create_channel(&self, title: &str) -> Result<ChannelSummary, TgTrunkError>;
+    async fn save_ui_preferences(&self, prefs: &UiPreferences) -> Result<(), TgTrunkError>;
+    async fn set_autostart(&self, enabled: bool) -> Result<bool, TgTrunkError>;
+    async fn clear_cache(&self) -> Result<u64, TgTrunkError>;
+    async fn onboarding_submit_credentials(
+        &self,
+        api_id: i32,
+        api_hash: &str,
+    ) -> Result<(), TgTrunkError>;
+    async fn onboarding_submit_phone(&self, phone: &str) -> Result<(), TgTrunkError>;
+    async fn onboarding_submit_code(&self, code: &str) -> Result<(), TgTrunkError>;
+    async fn onboarding_submit_password(&self, password: &str) -> Result<(), TgTrunkError>;
+    async fn list_telegram_channels(&self) -> Result<Vec<ChannelSummary>, TgTrunkError>;
+    async fn sign_out(&self) -> Result<(), TgTrunkError>;
+    async fn shutdown_for_update(&self) -> Result<(), TgTrunkError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,5 +283,6 @@ mod tests {
         assert_send_sync_dyn::<dyn SecretStore>();
         assert_send_sync_dyn::<dyn Clock>();
         assert_send_sync_dyn::<dyn WorkspaceStore>();
+        assert_send_sync_dyn::<dyn SyncDaemonClient>();
     }
 }
