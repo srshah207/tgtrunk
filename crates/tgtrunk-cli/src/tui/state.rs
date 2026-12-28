@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use tgtrunk_model::{
-    AccountInfo, BindingId, BindingStatus, ChannelId, MessageId, NodeId, RelPath, ThemeAccent,
-    ThemeBase, UiCorners, UiDensity, UiPreferences, strip_verbatim_prefix,
+    AccountInfo, BindingId, BindingStatus, ChannelId, MessageId, NodeId, RelPath, Sha256Hex,
+    ThemeAccent, ThemeBase, UiCorners, UiDensity, UiPreferences, strip_verbatim_prefix,
 };
 
 use crate::release_updater::AvailableRelease;
@@ -91,7 +91,7 @@ pub struct FileRow {
     pub other_channels: Vec<String>,
     pub status: FileStatusKind,
     pub msg_id: Option<MessageId>,
-    pub sha256: Option<String>,
+    pub sha256: Option<Sha256Hex>,
     pub checkpoint_msg_id: Option<MessageId>,
     pub skip_reason: Option<String>,
 }
@@ -214,14 +214,20 @@ pub fn apply_recommended_preset(prefs: &mut UiPreferences) {
 }
 
 /// Deduplicates files bound to multiple channels from the same local path into `Channel +N`.
+/// Rows without a `local_root` are cloud-only and remain distinct per channel.
 #[allow(dead_code)] // Consumed by Files screen in Task 9.
 pub fn deduplicate_file_rows(rows: Vec<FileRow>) -> Vec<FileRow> {
     let mut index_by_path: HashMap<String, usize> = HashMap::new();
     let mut merged: Vec<FileRow> = Vec::with_capacity(rows.len());
     for row in rows {
+        if row.local_root.as_os_str().is_empty() {
+            merged.push(row);
+            continue;
+        }
         let key = normalize_local_file_key(&row.local_root, &row.rel_path);
         if let Some(&idx) = index_by_path.get(&key) {
             let ex = &mut merged[idx];
+            ex.status = merge_file_status(ex.status, row.status);
             for ch in std::iter::once(row.primary_channel_title).chain(row.other_channels) {
                 if ch != ex.primary_channel_title && !ex.other_channels.contains(&ch) {
                     ex.other_channels.push(ch);
@@ -233,6 +239,28 @@ pub fn deduplicate_file_rows(rows: Vec<FileRow>) -> Vec<FileRow> {
         }
     }
     merged
+}
+
+#[allow(dead_code)] // Used by deduplicate_file_rows.
+fn merge_file_status(current: FileStatusKind, incoming: FileStatusKind) -> FileStatusKind {
+    match (current, incoming) {
+        (FileStatusKind::Transferring(a), FileStatusKind::Transferring(b)) => {
+            FileStatusKind::Transferring(a.max(b))
+        }
+        _ if status_rank(incoming) > status_rank(current) => incoming,
+        _ => current,
+    }
+}
+
+#[allow(dead_code)] // Used by merge_file_status.
+const fn status_rank(status: FileStatusKind) -> u8 {
+    match status {
+        FileStatusKind::Cloud => 0,
+        FileStatusKind::Synced => 1,
+        FileStatusKind::Skipped => 2,
+        FileStatusKind::Pending(_) => 3,
+        FileStatusKind::Transferring(_) => 4,
+    }
 }
 
 #[allow(dead_code)] // Used by deduplicate_file_rows.
@@ -281,15 +309,57 @@ mod tests {
         let (a, b) = (r"D:\Photos", r"d:/photos");
         #[cfg(not(target_os = "windows"))]
         let (a, b) = ("/photos", "/photos");
+        let mut r_sync = row("Personal", a);
+        r_sync.status = FileStatusKind::Synced;
+        let mut r_xfer = row("Family", b);
+        r_xfer.status = FileStatusKind::Transferring(40);
+        let mut r_xfer_hi = row("Archive", b);
+        r_xfer_hi.status = FileStatusKind::Transferring(75);
+        let mut r_cloud_a = row("CloudA", "");
+        r_cloud_a.status = FileStatusKind::Cloud;
+        let mut r_cloud_b = row("CloudB", "");
+        r_cloud_b.status = FileStatusKind::Cloud;
         let deduped = deduplicate_file_rows(vec![
-            row("Personal", a),
-            row("Family", b),
+            r_sync,
+            r_xfer,
+            r_xfer_hi,
             row("Backup", "/other"),
+            r_cloud_a,
+            r_cloud_b,
         ]);
-        assert_eq!(deduped.len(), 2);
-        assert_eq!(deduped[0].channel_label(), "Personal +1");
-        assert_eq!(deduped[0].other_channels, vec!["Family".to_owned()]);
+        assert_eq!(deduped.len(), 4);
+        assert_eq!(deduped[0].channel_label(), "Personal +2");
+        assert_eq!(
+            deduped[0].other_channels,
+            vec!["Family".to_owned(), "Archive".to_owned()]
+        );
+        assert_eq!(deduped[0].status, FileStatusKind::Transferring(75));
         assert_eq!(deduped[1].channel_label(), "Backup");
+        assert_eq!(deduped[2].channel_label(), "CloudA");
+        assert_eq!(deduped[3].channel_label(), "CloudB");
+    }
+
+    #[test]
+    fn file_rows_merge_status_by_precedence() {
+        let root = "/sync";
+        let mut c = row("A", root);
+        c.status = FileStatusKind::Cloud;
+        let mut s = row("B", root);
+        s.status = FileStatusKind::Synced;
+        let mut sk = row("C", root);
+        sk.status = FileStatusKind::Skipped;
+        let mut p = row("D", root);
+        p.status = FileStatusKind::Pending(2);
+        let d1 = deduplicate_file_rows(vec![c.clone(), s.clone()]);
+        assert_eq!(d1[0].status, FileStatusKind::Synced);
+        let d2 = deduplicate_file_rows(vec![s, sk.clone()]);
+        assert_eq!(d2[0].status, FileStatusKind::Skipped);
+        let d3 = deduplicate_file_rows(vec![sk, p]);
+        assert_eq!(d3[0].status, FileStatusKind::Pending(2));
+        let mut t = row("E", root);
+        t.status = FileStatusKind::Transferring(10);
+        let d4 = deduplicate_file_rows(vec![d3[0].clone(), t]);
+        assert_eq!(d4[0].status, FileStatusKind::Transferring(10));
     }
 
     #[test]

@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEventKind,
-    KeyModifiers, MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -56,7 +56,12 @@ fn now_unix() -> i64 {
 fn restore_terminal() {
     // Only reset terminal modes if this guard enabled raw/alt-screen/mouse capture.
     if TERMINAL_ACTIVE.swap(false, Ordering::AcqRel) {
-        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
         let _ = disable_raw_mode();
     }
 }
@@ -75,7 +80,12 @@ impl TerminalGuard {
         enable_raw_mode()?;
         TERMINAL_ACTIVE.store(true, Ordering::Release);
         let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
+        if let Err(err) = execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        ) {
             restore_terminal();
             return Err(err);
         }
@@ -131,6 +141,7 @@ where
     }
     let theme = ThemeTokens::from_preferences(&state.preferences, detect_term_profile());
     let mut events_rx = engine.subscribe();
+    let mut events_open = true;
     let (sync_tx, mut sync_rx) = mpsc::channel::<Result<SyncSummary, TgTrunkError>>(4);
     let mut sync_active = false;
     let mut hits = HitRegistry::default();
@@ -152,10 +163,10 @@ where
     loop {
         tokio::select! {
             () = cancel.cancelled() => break,
-            ev = events_rx.recv() => match ev {
+            ev = events_rx.recv(), if events_open => match ev {
                 Ok(event) => state.apply_binding_event(&BindingEvent { binding_id, channel_id, event }, now_unix()),
                 Err(broadcast::error::RecvError::Lagged(n)) => state.record_notice(format!("dropped {n} dashboard events"), now_unix()),
-                Err(broadcast::error::RecvError::Closed) => {}
+                Err(broadcast::error::RecvError::Closed) => events_open = false,
             },
             Some(res) = sync_rx.recv() => {
                 sync_active = false;
@@ -192,7 +203,9 @@ where
                         _ => {}
                     },
                     Event::Mouse(m) if matches!(m.kind, MouseEventKind::Down(_)) => {
-                        if let Some(HitTarget::NavItem(screen)) = hits.hit_test(m.column, m.row) {
+                        if let Some(HitTarget::NavItem(screen)) = hits.hit_test(m.column, m.row)
+                            && state.screen != *screen
+                        {
                             state.previous_screen = state.screen;
                             state.screen = *screen;
                         }
