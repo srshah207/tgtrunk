@@ -1,6 +1,7 @@
 //! Machine-local SQLite persistence adapter (`local.db`) implementing `LocalStore` and `WorkspaceStore`.
 
 pub mod migrations;
+mod mount_store;
 pub mod sqlite_store;
 pub mod workspace_store;
 

@@ -13,6 +13,8 @@ pub fn migrations() -> Migrations<'static> {
             .down(include_str!("../migrations/0003_bindings.down.sql")),
         M::up(include_str!("../migrations/0004_autostart_pref.up.sql"))
             .down(include_str!("../migrations/0004_autostart_pref.down.sql")),
+        M::up(include_str!("../migrations/0005_mount_state.up.sql"))
+            .down(include_str!("../migrations/0005_mount_state.down.sql")),
     ])
 }
 
@@ -53,13 +55,14 @@ mod tests {
             .expect("enable foreign keys");
         m.to_latest(&mut conn).expect("migrate to latest");
 
-        assert_eq!(user_version(&conn), 4);
+        assert_eq!(user_version(&conn), 5);
         assert_eq!(
             table_names(&conn),
             vec![
                 "app_state",
                 "channels",
                 "local_dismissed_nodes",
+                "mount_node_state",
                 "os_skipped_nodes",
                 "sync_bindings",
                 "synced_files",
@@ -74,7 +77,7 @@ mod tests {
 
         m.to_latest(&mut conn)
             .expect("re-migrate to latest idempotently");
-        assert_eq!(user_version(&conn), 4);
+        assert_eq!(user_version(&conn), 5);
     }
 
     #[test]
@@ -395,7 +398,7 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys = ON;")
             .expect("enable foreign keys");
         m.to_version(&mut conn, 3).expect("migrate to v3");
-        m.to_latest(&mut conn).expect("upgrade v3 -> v4");
+        m.to_version(&mut conn, 4).expect("upgrade v3 -> v4");
         assert_eq!(user_version(&conn), 4);
         let default_enabled: i64 = conn
             .query_row(
@@ -408,7 +411,7 @@ mod tests {
 
         m.to_version(&mut conn, 3).expect("downgrade v4 -> v3");
         assert_eq!(user_version(&conn), 3);
-        m.to_latest(&mut conn).expect("re-upgrade v3 -> v4");
+        m.to_version(&mut conn, 4).expect("re-upgrade v3 -> v4");
         let after_round_trip: i64 = conn
             .query_row(
                 "SELECT start_at_login FROM ui_preferences WHERE singleton_id = 1",
@@ -417,5 +420,56 @@ mod tests {
             )
             .expect("query restored start_at_login");
         assert_eq!(after_round_trip, 1);
+    }
+
+    #[test]
+    fn migrations_upgrade_v4_to_v5_mount_state_and_nullable_local_root() {
+        let m = migrations();
+        m.validate().expect("migrations must be valid");
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("enable foreign keys");
+        m.to_version(&mut conn, 4).expect("migrate to v4");
+
+        conn.execute(
+            "INSERT INTO channels (channel_id, title) VALUES (-100555, 'Courses')",
+            [],
+        )
+        .expect("seed channel");
+        conn.execute(
+            "INSERT INTO sync_bindings (binding_id, channel_id, local_root, remote_prefix_norm)
+             VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', -100555, 'D:\\Courses', '')",
+            [],
+        )
+        .expect("seed mirror binding");
+        m.to_latest(&mut conn).expect("upgrade v4 -> v5");
+        assert_eq!(user_version(&conn), 5);
+        assert!(table_names(&conn).contains(&"mount_node_state".to_owned()));
+
+        conn.execute(
+            "INSERT INTO sync_bindings (binding_id, channel_id, local_root, remote_prefix_norm, sync_mode)
+             VALUES ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', -100555, NULL, '', 'on_demand')",
+            [],
+        )
+        .expect("insert mount-only binding with NULL local_root");
+        conn.execute(
+            "INSERT INTO mount_node_state (
+                binding_id, node_id, hydration_state, pinned_offline, dirty_local,
+                size_bytes, updated_at
+             ) VALUES ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'node-1', 'pinned_offline', 1, 0, 2048, 100)",
+            [],
+        )
+        .expect("insert mount_node_state");
+
+        m.to_version(&mut conn, 4).expect("downgrade v5 -> v4");
+        assert_eq!(user_version(&conn), 4);
+        assert!(!table_names(&conn).contains(&"mount_node_state".to_owned()));
+        let kept: i64 = conn
+            .query_row("SELECT count(*) FROM sync_bindings", [], |r| r.get(0))
+            .expect("count preserved mirror bindings");
+        assert_eq!(kept, 1);
+
+        m.to_latest(&mut conn).expect("re-upgrade v4 -> v5");
+        assert_eq!(user_version(&conn), 5);
     }
 }

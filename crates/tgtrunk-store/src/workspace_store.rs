@@ -146,7 +146,7 @@ fn normalize_segment_case(segment: &str) -> String {
 
 /// Multi-channel, multi-binding SQLite adapter backed by one shared `local.db` connection.
 pub struct SqliteWorkspaceStore {
-    conn: Arc<Mutex<Connection>>,
+    pub(crate) conn: Arc<Mutex<Connection>>,
 }
 
 impl SqliteWorkspaceStore {
@@ -378,7 +378,7 @@ impl WorkspaceStore for SqliteWorkspaceStore {
         conn.query_row(
             "SELECT binding_id, channel_id, local_root, remote_prefix,
                     sync_mode, delete_policy, paused, created_at
-             FROM sync_bindings WHERE binding_id = ?1",
+             FROM sync_bindings WHERE binding_id = ?1 AND local_root IS NOT NULL",
             params![binding_id.to_string()],
             row_to_binding,
         )
@@ -392,7 +392,7 @@ impl WorkspaceStore for SqliteWorkspaceStore {
             .prepare(
                 "SELECT binding_id, channel_id, local_root, remote_prefix,
                         sync_mode, delete_policy, paused, created_at
-                 FROM sync_bindings ORDER BY created_at ASC, binding_id ASC",
+                 FROM sync_bindings WHERE local_root IS NOT NULL ORDER BY created_at ASC, binding_id ASC",
             )
             .map_err(storage_err)?;
         let rows = stmt.query_map([], row_to_binding).map_err(storage_err)?;
@@ -714,7 +714,7 @@ fn ensure_no_overlap(
     exclude_binding_id: Option<BindingId>,
 ) -> Result<(), TgTrunkError> {
     let mut stmt = conn
-        .prepare("SELECT binding_id, local_root FROM sync_bindings WHERE channel_id = ?1")
+        .prepare("SELECT binding_id, local_root FROM sync_bindings WHERE channel_id = ?1 AND local_root IS NOT NULL")
         .map_err(storage_err)?;
     let rows = stmt
         .query_map(params![channel_id.get()], |row| {
@@ -829,14 +829,14 @@ fn row_to_ui_preferences(row: &Row<'_>) -> rusqlite::Result<UiPreferences> {
     })
 }
 
-const fn sync_mode_to_str(mode: SyncMode) -> &'static str {
+pub(crate) const fn sync_mode_to_str(mode: SyncMode) -> &'static str {
     match mode {
         SyncMode::Mirror => "mirror",
         SyncMode::OnDemand => "on_demand",
     }
 }
 
-fn str_to_sync_mode(raw: &str) -> Option<SyncMode> {
+pub(crate) fn str_to_sync_mode(raw: &str) -> Option<SyncMode> {
     match raw {
         "mirror" => Some(SyncMode::Mirror),
         "on_demand" => Some(SyncMode::OnDemand),
@@ -844,14 +844,14 @@ fn str_to_sync_mode(raw: &str) -> Option<SyncMode> {
     }
 }
 
-const fn delete_policy_to_str(policy: DeletePolicy) -> &'static str {
+pub(crate) const fn delete_policy_to_str(policy: DeletePolicy) -> &'static str {
     match policy {
         DeletePolicy::Mirror => "mirror",
         DeletePolicy::KeepRemote => "keep_remote",
     }
 }
 
-fn str_to_delete_policy(raw: &str) -> Option<DeletePolicy> {
+pub(crate) fn str_to_delete_policy(raw: &str) -> Option<DeletePolicy> {
     match raw {
         "mirror" => Some(DeletePolicy::Mirror),
         "keep_remote" => Some(DeletePolicy::KeepRemote),
