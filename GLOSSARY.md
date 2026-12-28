@@ -19,3 +19,10 @@ Canonical terms for `TgTrunk`. Use these exact words in code, captions, docs, an
 - **`OnDemand` mode:** "Browse only" mode — lists remote files as Cloud rows and downloads/uploads explicitly without treating absent local files as deletions.
 - **EchoGuard:** Suppression tracker ensuring atomic download writes do not trigger immediate re-uploads.
 - **Mass-Delete Guard:** Safety gate pausing deletes only when one sync cycle would delete `>= 2` files AND `> 50%` of the synced tree.
+
+## Background Runtime & IPC
+- **Daemon (`tgtrunkd`):** Windowless background process owning TDLib, `local.db`, OS keychain reads, and `MultiBindingCoordinator::watch()` so clients stay stateless. _Avoid:_ server, agent, service wrapper.
+- **IPC (`tgtrunk-ipc`):** Local-only, user-scoped length-prefixed (`u32` LE) JSON protocol over OS local sockets carrying typed `DaemonCommand`, `DaemonResponse`, and `DaemonEvent` frames (never secrets). _Avoid:_ REST API, localhost HTTP, TCP port.
+- **Named Pipe / Unix Domain Socket:** OS local-socket transport backing `tgtrunk-ipc` — `\\.\pipe\tgtrunk-<hash>` on Windows; `0600` `tgtrunkd.sock` inside a `0700` dir on macOS/Linux.
+- **Lockfile (`tgtrunkd.lock`):** Exclusive advisory file lock acquired via `std::fs::File::try_lock()` guaranteeing a single `tgtrunkd` owner per `data_dir` (owner metadata sits beside it in `tgtrunkd.json`).
+- **Auto-start (`start_at_login`):** Per-OS login startup registration managed by `tgtrunkd` via `auto-launch` and persisted in `ui_preferences.start_at_login` (default `true`, migration `0004`).

@@ -16,6 +16,13 @@ Concrete facts and lessons learned while designing `TgTrunk`. Prune entries when
 - **`self_update` TLS & archive config:** Disable default features and enable `["archive-zip", "compression-zip-deflate", "github", "reqwest", "rustls"]` so updates build cleanly without OpenSSL on Windows/macOS/Linux.
 - **`ratatui` wrapped row sizing:** `ratatui` 0.30 does not expose `line_count` for dynamic drawer heights; use `tui::widgets::wrapped_row_count` to size `2A` Technical info and `3A`/`5A` panels accurately at `80×24`.
 
+## Background Daemon & IPC Facts (M2.5)
+- **Windows console vs windowless daemon:** `tgtrunkd` sets `#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]` so login auto-start and detached spawns never flash a console window; logs go to `<data_dir>/tgtrunkd.log`. `tgtrunk-cli` spawns `tgtrunkd.exe` with `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` and null stdio.
+- **Windows mandatory `LockFileEx` vs sibling metadata:** `std::fs::File::try_lock()` uses mandatory byte-range locking on Windows, blocking readers from opening a locked file. Write owner `DaemonHandshake` JSON to sibling `tgtrunkd.json` instead of inside `tgtrunkd.lock` so contention callers can inspect the winner PID/version without lock errors.
+- **Stdlib `std::fs::File::try_lock()`:** Available on stable Rust (`1.100`) with zero extra lockfile crate dependencies; OS releases the lock automatically if `tgtrunkd` crashes.
+- **`interprocess` `0BSD` transitive dependencies:** `interprocess 2.4.3` pulls in `0BSD`-licensed transitive deps (e.g. via `0BSD OR Apache-2.0`); `0BSD` is explicitly allowlisted in `deny.toml` so `cargo deny check licenses` passes cleanly.
+- **macOS `sun_path` limit (103 usable bytes):** `sockaddr_un.sun_path` holds 104 bytes including the trailing NUL byte, so `resolve_ipc_endpoint` rejects Unix socket paths over 103 bytes on macOS with `TgTrunkError::InvalidPath`.
+
 ## Workspace & Docs Discipline
 - **Do not run `/init` or paste long style essays into `AGENTS.md`:** keep root `AGENTS.md` as a slim index with task-matched context pointers (per `aihero.dev` + `humanlayer.dev`).
 - **Update the owning doc, not root `AGENTS.md`:** when a bug or correction happens twice, record it in the matching `docs/*.md`, `GLOSSARY.md`, or a new `docs/adr/NNNN-slug.md`.

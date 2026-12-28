@@ -3,23 +3,26 @@
 Cross-platform, multi-device, Google Drive/Dropbox-style two-way folder sync over private Telegram channels. Every synced user file stays **raw and unencrypted, byte for byte**.
 
 ## Status
-N:M channel↔folder sync, `OnDemand` ("Browse only") mode, verified release-bundle updater, and the modular `1B`–`6A` `ratatui` TUI are implemented in `tgtrunk-cli`.
+N:M channel↔folder sync, `OnDemand` ("Browse only") mode, verified release-bundle updater, the modular `1B`–`6A` `ratatui` TUI, shared local-socket IPC (`tgtrunk-ipc`), and the windowless background daemon (`tgtrunkd`) are implemented. Note: `M2.5` TUI thin-client migration (`tgtrunk tui` routing through `SyncDaemonClient`) is deferred pending the TUI redesign.
 
 ## Architecture
+- **Background owner daemon:** `tgtrunkd` (`tgtrunk-daemon`) holds `tgtrunkd.lock`, owns TDLib, `local.db`, keychain access, `auto-launch` login startup, and `MultiBindingCoordinator::watch()`
+- **Local IPC contract:** `tgtrunk-ipc` (`interprocess` named pipe on Windows / `0600` Unix socket on macOS & Linux) with length-prefixed (`u32` LE) typed JSON frames
 - **Telegram engine:** `tdlib-rs` (official C++ TDLib)
 - **Shared metadata & checkpoint log:** `loro` (`LoroTree` CRDT + pinned `snapshot.loro` + `delta-*.loro`)
-- **Local state:** `rusqlite` (`local.db`, machine-only, reversible migrations `0001`–`0003`)
+- **Local state:** `rusqlite` (`local.db`, machine-only, reversible migrations `0001`–`0004`)
 - **N:M coordinator:** `MultiBindingCoordinator` shares one `Transport` and one `ChannelSession` per channel across any number of local folders (with optional `remote_prefix` subtrees)
 
 ## CLI Usage
 - `tgtrunk` or `tgtrunk tui` — launch the interactive TUI (boots immediately into cached `local.db`; opens `1B Onboarding` directly when credentials or folders are missing)
+- `tgtrunk daemon start|stop|status|restart|autostart on|off` — manage the windowless `tgtrunkd` background daemon and OS login auto-start
 - `tgtrunk login` — save Telegram API credentials in the OS keychain and sign in
 - `tgtrunk channel [--create <name> | --select <id>]` — create or choose a private Telegram channel
 - `tgtrunk init <folder> [--channel <id>]` — bind a local folder to a Telegram channel (supports multiple folders per channel)
-- `tgtrunk sync [--binding <uuid>]` — run one sync pass across active bindings (or one binding)
-- `tgtrunk watch` — continuously watch local and remote changes until Ctrl+C
+- `tgtrunk sync [--binding <uuid>]` — reuse a running `tgtrunkd` if alive, or run a single direct sync pass without leaving a background process behind
+- `tgtrunk watch` — attach to or auto-spawn `tgtrunkd` and stream live sync events until Ctrl+C (`tgtrunkd` keeps running in the background)
 - `tgtrunk status` — list configured bindings, channel titles, checkpoints, and pending jobs
-- `tgtrunk --rollback` — restore the previous executable and TDLib bundle from the sibling `.bak` backup
+- `tgtrunk --rollback` — stop `tgtrunkd` cleanly if running, restore the previous executables and TDLib bundle from the sibling `.bak` backup, and restart `tgtrunkd` if it was running
 
 ## TUI Screens (`1B`–`6A`)
 Default screens display channel **titles** only; numeric IDs, `msg_id`, SHA-256, checkpoint, and DB paths live inside Technical info / Settings → Technical.
@@ -33,7 +36,7 @@ Default screens display channel **titles** only; numeric IDs, `msg_id`, SHA-256,
 ## Milestones
 1. **M1:** Modular Rust workspace + headless CLI (`tgtrunk-cli`)
 2. **M2:** Multi-device join, conflict copies, mass-delete guard, caption recovery, OS filename checks
-3. **M2.5:** N:M bindings, `OnDemand` mode, modular `1B`–`6A` TUI, verified release-bundle updater
+3. **M2.5:** N:M bindings, `OnDemand` mode, verified release-bundle updater, shared `tgtrunk-ipc` local-socket IPC, windowless `tgtrunkd` background daemon with `auto-launch` login startup, and `tgtrunk daemon` CLI routing *(TUI thin-client migration deferred pending TUI redesign)*
 4. **M3:** Tauri v2 desktop app (Windows, macOS, Linux) with system tray
 5. **M4+:** Cross-platform installers/CI and mobile path (Android, iOS)
 
