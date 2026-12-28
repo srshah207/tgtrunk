@@ -252,6 +252,32 @@ pub fn format_relative_age(now_unix: i64, event_unix: i64) -> String {
     }
 }
 
+/// Counts rendered terminal rows for `Wrap { trim: false }` at `width` columns.
+pub fn wrapped_row_count(lines: &[Line<'_>], width: u16) -> u16 {
+    let w = usize::from(width.max(1));
+    lines
+        .iter()
+        .map(|l| {
+            let s: String = l.spans.iter().map(|sp| sp.content.as_ref()).collect();
+            let (mut rows, mut col) = (1_u16, 0_usize);
+            for word in s.split(' ') {
+                let wl = word.chars().count();
+                let sep = usize::from(col > 0);
+                if col + sep + wl <= w {
+                    col += sep + wl;
+                } else {
+                    if col > 0 {
+                        rows = rows.saturating_add(1);
+                    }
+                    rows = rows.saturating_add((wl.saturating_sub(1) / w) as u16);
+                    col = if wl == 0 { 0 } else { ((wl - 1) % w) + 1 };
+                }
+            }
+            rows
+        })
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use ratatui::Terminal;

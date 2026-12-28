@@ -17,7 +17,7 @@ use tui_tree_widget::{Tree, TreeItem, TreeState};
 use super::actions::{Action, HitRegistry};
 use super::state::{ActiveScreen, AppState, FolderGroupBy};
 use super::theme::ThemeTokens;
-use super::widgets::{render_shell, truncate_text};
+use super::widgets::{render_shell, truncate_text, wrapped_row_count};
 
 #[derive(Debug)]
 pub struct FoldersViewState {
@@ -149,19 +149,20 @@ pub fn render(
         FolderGroupBy::ByChannel => "[g] By folder",
     };
     let active_id = view.selected_binding_id(state);
-    let has_dismissed = active_id
-        .and_then(|id| view.dismissed_counts.get(&id).copied())
-        .is_some_and(|n| n > 0);
     let pad = t.panel_padding();
-    let sheet_h = if view.rules_open {
-        (4_u16 + if has_dismissed { 2 } else { 0 })
-            .saturating_add(pad.top)
-            .saturating_add(pad.bottom)
-    } else {
-        0
-    };
 
     render_shell(frame, area, state, t, hits, &hints, |f, body, _| {
+        let sheet_lines = view
+            .rules_open
+            .then(|| rules_lines(state, view, active_id, t));
+        let inner_w = body.width.saturating_sub(2 + pad.left + pad.right).max(1);
+        let sheet_h = sheet_lines.as_deref().map_or(0, |lines| {
+            wrapped_row_count(lines, inner_w)
+                .saturating_add(2)
+                .saturating_add(pad.top)
+                .saturating_add(pad.bottom)
+                .min(body.height.saturating_sub(5))
+        });
         let parts = Layout::vertical([C::Length(1), C::Min(4), C::Length(sheet_h)]).split(body);
         let hdr = Layout::horizontal([C::Min(12), C::Length(16)]).split(parts[0]);
         let bold = Style::default().fg(t.text).add_modifier(Modifier::BOLD);
@@ -192,8 +193,13 @@ pub fn render(
                 .highlight_style(hi);
             f.render_stateful_widget(w, parts[1], &mut view.tree_state);
         }
-        if view.rules_open {
-            render_rules(f, parts[2], state, view, active_id, t);
+        if let Some(lines) = sheet_lines {
+            f.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .block(t.panel_block().title(" Rules ")),
+                parts[2],
+            );
         }
     });
 
@@ -210,16 +216,14 @@ pub fn render(
     }
 }
 
-fn render_rules(
-    f: &mut Frame<'_>,
-    area: Rect,
-    state: &AppState,
+fn rules_lines<'a>(
+    state: &'a AppState,
     view: &FoldersViewState,
     active_id: Option<BindingId>,
     t: &ThemeTokens,
-) {
+) -> Vec<Line<'a>> {
     let found = active_id.and_then(|id| state.bindings.iter().find(|b| b.binding.binding_id == id));
-    let lines = if let Some(b) = found {
+    if let Some(b) = found {
         let mode = if b.binding.sync_mode == SyncMode::Mirror {
             "Two-way"
         } else {
@@ -262,13 +266,7 @@ fn render_rules(
         out
     } else {
         vec![Line::styled("Select a folder link row", t.muted_style())]
-    };
-    f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(t.panel_block().title(" Rules ")),
-        area,
-    );
+    }
 }
 
 /// Handles keyboard input for `3A` Folders, rules sheet, and binding removal modal.

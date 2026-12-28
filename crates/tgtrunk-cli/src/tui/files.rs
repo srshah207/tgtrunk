@@ -14,7 +14,7 @@ use tui_input::backend::crossterm::EventHandler;
 use super::actions::{Action, HitRegistry, HitTarget};
 use super::state::{ActiveScreen, AppState, FileRow, FileStatusKind, deduplicate_file_rows};
 use super::theme::ThemeTokens;
-use super::widgets::{format_relative_age, render_shell, truncate_text};
+use super::widgets::{format_relative_age, render_shell, truncate_text, wrapped_row_count};
 
 #[derive(Debug, Clone, Default)]
 pub struct FilesViewState {
@@ -59,25 +59,6 @@ fn status_cell(status: FileStatusKind, t: &ThemeTokens) -> (String, Style) {
     }
 }
 
-fn wrapped_rows(text: &str, width: usize) -> u16 {
-    let w = width.max(1);
-    let (mut rows, mut col) = (1_u16, 0_usize);
-    for word in text.split(' ') {
-        let wl = word.chars().count();
-        let sep = usize::from(col > 0);
-        if col + sep + wl <= w {
-            col += sep + wl;
-        } else {
-            if col > 0 {
-                rows = rows.saturating_add(1);
-            }
-            rows = rows.saturating_add((wl.saturating_sub(1) / w) as u16);
-            col = if wl == 0 { 0 } else { ((wl - 1) % w) + 1 };
-        }
-    }
-    rows
-}
-
 fn top_rule(t: &ThemeTokens) -> Block<'static> {
     Block::default()
         .borders(Borders::TOP)
@@ -109,16 +90,9 @@ pub fn render(
         let pad = t.panel_padding();
         let xfer_h = u16::from(!state.active_transfers.is_empty());
         let drawer_h = if state.show_technical_info {
-            let inner_w = usize::from(body.width.saturating_sub(2 + pad.left + pad.right).max(1));
-            let lines_h = selected.map_or(1_u16, |r| {
-                drawer_lines(r, t)
-                    .iter()
-                    .map(|l| {
-                        let s: String = l.spans.iter().map(|sp| sp.content.as_ref()).collect();
-                        wrapped_rows(&s, inner_w)
-                    })
-                    .sum()
-            });
+            let inner_w = body.width.saturating_sub(2 + pad.left + pad.right).max(1);
+            let lines_h =
+                selected.map_or(1_u16, |r| wrapped_row_count(&drawer_lines(r, t), inner_w));
             lines_h
                 .saturating_add(2)
                 .saturating_add(pad.top)

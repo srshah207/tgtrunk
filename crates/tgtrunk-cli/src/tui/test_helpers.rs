@@ -283,7 +283,13 @@ fn folders_tree_selection_rules_actions_confirm_and_airy_disclosure() {
     state.bindings = vec![
         mk_binding("Personal", r"D:\Photos", m, d, false),
         mk_binding("Family", r"D:\Photos", m, DeletePolicy::Mirror, true),
-        mk_binding("Archive", r"D:\Archive", SyncMode::OnDemand, d, false),
+        mk_binding(
+            "Long Personal Courses Archive",
+            r"D:\Archive",
+            SyncMode::OnDemand,
+            d,
+            false,
+        ),
     ];
     let mut view = folders::FoldersViewState::new();
     for (w, h) in [(80, 24), (120, 36)] {
@@ -352,7 +358,8 @@ fn folders_tree_selection_rules_actions_confirm_and_airy_disclosure() {
         });
         assert!(
             rules_out.contains("4 previously removed files stay kept in Telegram")
-                && rules_out.contains("[r] Re-sync dismissed"),
+                && rules_out.contains("[r] Re-sync dismissed")
+                && rules_out.contains("[x] Remove link"),
             "{w}x{h} rules sheet clipped"
         );
     }
