@@ -99,11 +99,11 @@ fn bold(c: Color) -> Style {
     fg(c).add_modifier(Modifier::BOLD)
 }
 
-fn box_str(v: &str, ph: &str, w: u16) -> String {
+fn box_str(v: &str, ph: &str, inner_w: u16) -> String {
     let s = if v.is_empty() { ph } else { v };
     format!(
         " {} ",
-        truncate_text(s, usize::from(w.saturating_sub(6)).max(8))
+        truncate_text(s, usize::from(inner_w.saturating_sub(2)).max(6))
     )
 }
 
@@ -144,6 +144,8 @@ pub fn render(
         f.render_widget(p.wrap(Wrap { trim: false }), r);
     };
     let (body, w, hi) = (rows[1], rows[1].width, fg(t.text).bg(t.raised));
+    let pad = t.panel_padding();
+    let pad_h = 2_u16.saturating_add(pad.left).saturating_add(pad.right);
     let hints: &[(&str, &str)] = match step {
         2 => {
             let pw = "•".repeat(ui.password.value().chars().count());
@@ -159,7 +161,7 @@ pub fn render(
             );
             let mut lines = vec![
                 Line::styled(lbl, bold(t.text)),
-                Line::styled(box_str(val, ph, w), hi),
+                Line::styled(box_str(val, ph, w.saturating_sub(pad_h)), hi),
                 Line::raw(""),
                 Line::styled(tries, t.muted_style()),
             ];
@@ -195,8 +197,11 @@ pub fn render(
                         },
                     ),
                 ]));
-                let y = body.y.saturating_add(4).saturating_add(i as u16);
-                if y < body.bottom() {
+                let y = body
+                    .y
+                    .saturating_add(1 + pad.top + 3)
+                    .saturating_add(i as u16);
+                if y < body.bottom().saturating_sub(1 + pad.bottom) {
                     hits.push(Rect::new(body.x, y, w, 1), HitTarget::FolderItem(i));
                 }
             }
@@ -205,7 +210,11 @@ pub fn render(
                     Line::raw(""),
                     Line::styled("New channel title", fg(t.accent)),
                     Line::styled(
-                        box_str(ui.new_channel_title.value(), "Personal Sync", w),
+                        box_str(
+                            ui.new_channel_title.value(),
+                            "Personal Sync",
+                            w.saturating_sub(pad_h),
+                        ),
                         hi,
                     ),
                 ]);
@@ -240,6 +249,7 @@ pub fn render(
                 ui.api_id_valid(),
                 ui.api_hash_valid(),
             );
+            let inner_cw = cw.saturating_sub(pad_h);
             let (id_l, id_v) = if ui.step1_field == Step1Field::ApiId {
                 (bold(t.accent), hi)
             } else {
@@ -260,7 +270,7 @@ pub fn render(
                     Span::styled("API ID", id_l),
                     Span::styled(if id_ok { " ✓" } else { "" }, fg(t.ok)),
                 ]),
-                Line::styled(box_str(ui.api_id.value(), "12345678", cw), id_v),
+                Line::styled(box_str(ui.api_id.value(), "12345678", inner_cw), id_v),
                 Line::raw(""),
                 Line::from(vec![
                     Span::styled("API hash", h_l),
@@ -273,7 +283,7 @@ pub fn render(
                     box_str(
                         &"•".repeat(h_len.min(API_HASH_LEN)),
                         "32-char hex string",
-                        cw,
+                        inner_cw,
                     ),
                     h_v,
                 ),
@@ -284,10 +294,13 @@ pub fn render(
                 form.extend([Line::raw(""), Line::styled(err.as_str(), fg(t.warn))]);
             }
             panel(f, cols[1], " Credentials ", form);
-            hits.push(
-                Rect::new(cols[1].x, cols[1].y.saturating_add(7), cw, 1),
-                HitTarget::Action("onboarding_continue"),
-            );
+            let btn_y = cols[1].y.saturating_add(1 + pad.top + 6);
+            if btn_y < cols[1].bottom().saturating_sub(1 + pad.bottom) {
+                hits.push(
+                    Rect::new(cols[1].x, btn_y, cw, 1),
+                    HitTarget::Action("onboarding_continue"),
+                );
+            }
             &[
                 ("o", "Open browser"),
                 ("Tab", "Next"),

@@ -17,22 +17,28 @@ use super::state::{ActiveScreen, AppState, FileRow, FileStatusKind, FolderGroupB
 use super::theme::ThemeTokens;
 use super::{files, folders, onboarding};
 
+fn buffer_lines(
+    w: u16,
+    h: u16,
+    draw: impl FnOnce(&mut ratatui::Frame<'_>, &mut HitRegistry),
+) -> (Vec<String>, HitRegistry) {
+    let mut hits = HitRegistry::default();
+    let mut term = Terminal::new(TestBackend::new(w, h)).expect("term");
+    term.draw(|f| draw(f, &mut hits)).expect("draw");
+    let buf = term.backend().buffer();
+    let lines = (0..h)
+        .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect();
+    (lines, hits)
+}
+
 fn render_text(
     w: u16,
     h: u16,
     draw: impl FnOnce(&mut ratatui::Frame<'_>, &mut HitRegistry),
 ) -> (String, HitRegistry) {
-    let mut hits = HitRegistry::default();
-    let mut term = Terminal::new(TestBackend::new(w, h)).expect("term");
-    term.draw(|f| draw(f, &mut hits)).expect("draw");
-    let text = term
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
-    (text, hits)
+    let (lines, hits) = buffer_lines(w, h, draw);
+    (lines.concat(), hits)
 }
 
 fn default_theme() -> ThemeTokens {
@@ -136,6 +142,18 @@ fn onboarding_steps_validation_and_browser_shortcut() {
         onboarding::handle_key(o_key, &mut ui),
         Some(Action::OpenExternal(url)) if url == "https://my.telegram.org/apps"
     ));
+    let airy = airy_theme();
+    let (s1_lines, s1_hits) = buffer_lines(80, 24, |f, hits| {
+        onboarding::render(f, f.area(), &ui, &airy, hits)
+    });
+    let btn_y = s1_lines
+        .iter()
+        .position(|l| l.contains("Continue") && !l.contains("Enter"))
+        .expect("continue button row") as u16;
+    assert_eq!(
+        s1_hits.hit_test(55, btn_y),
+        Some(&HitTarget::Action("onboarding_continue"))
+    );
     (ui.step, ui.auth_step, ui.auth_attempts) = (2, onboarding::AuthSubStep::Code, 1);
     let (s2, _) = render_text(80, 24, |f, hits| {
         onboarding::render(f, f.area(), &ui, &t, hits)
@@ -146,15 +164,21 @@ fn onboarding_steps_validation_and_browser_shortcut() {
         channel_id: ChannelId::new(-1006062023612),
         title: "Personal".into(),
     });
-    let (s3, _) = render_text(80, 24, |f, hits| {
-        onboarding::render(f, f.area(), &ui, &t, hits)
+    let (s3_lines, s3_hits) = buffer_lines(80, 24, |f, hits| {
+        onboarding::render(f, f.area(), &ui, &airy, hits)
     });
+    let s3 = s3_lines.concat();
     assert!(
         s3.contains("Step 3 of 3")
             && s3.contains("Personal")
             && !s3.contains("-1006062023612")
             && !s3.contains('!')
     );
+    let ch_y = s3_lines
+        .iter()
+        .position(|l| l.contains("Personal"))
+        .expect("channel row") as u16;
+    assert_eq!(s3_hits.hit_test(10, ch_y), Some(&HitTarget::FolderItem(0)));
     assert!(matches!(
         onboarding::handle_key(enter, &mut ui),
         Some(Action::Navigate(ActiveScreen::AddFolder))
@@ -227,16 +251,25 @@ fn files_screen_dedups_peek_hittest_cloud_relpath_and_airy_drawer() {
     ));
     state.show_technical_info = true;
     let airy = airy_theme();
-    let (drawer, _) = render_text(120, 36, |f, h| {
-        files::render(f, f.area(), &state, &mut view, &airy, h, 1_120)
-    });
-    for s in [
-        "Technical info",
-        "-1006062023612",
-        "Archive/plan.pdf",
-        "Skip reason: none",
-    ] {
-        assert!(drawer.contains(s), "airy drawer missing {s}");
+    let sha_hex = "a".repeat(64);
+    for (w, h, theme) in [(80, 24, &t), (120, 36, &airy)] {
+        let (lines, _) = buffer_lines(w, h, |f, h| {
+            files::render(f, f.area(), &state, &mut view, theme, h, 1_120)
+        });
+        let joined: String = lines
+            .iter()
+            .map(|l| l.trim().trim_matches('│').trim())
+            .collect();
+        let raw = lines.concat();
+        for s in [
+            "Technical info",
+            "-1006062023612",
+            "Archive/plan.pdf",
+            "Skip reason: none",
+        ] {
+            assert!(raw.contains(s), "{w}x{h} drawer missing {s}");
+        }
+        assert!(joined.contains(&sha_hex), "{w}x{h} drawer clipped SHA-256");
     }
 }
 
@@ -284,8 +317,22 @@ fn folders_tree_selection_rules_actions_confirm_and_airy_disclosure() {
     });
     assert!(flipped.contains("By folder"));
 
-    view.dismissed_counts.insert(archive_id, 4);
+    assert!(matches!(
+        folders::handle_key(k('o'), &mut state, &mut view),
+        Some(Action::OpenExternal(p)) if p.contains("Archive")
+    ));
+    let personal_group = vec!["group:Personal".to_owned()];
+    assert!(view.tree_state.close(&personal_group));
+    render_text(80, 24, |f, hits| {
+        folders::render(f, f.area(), &state, &mut view, &t, hits)
+    });
+    assert!(
+        !view.tree_state.opened().contains(&personal_group),
+        "render forced collapsed group back open"
+    );
     assert!(folders::handle_key(k('e'), &mut state, &mut view).is_none() && view.rules_open);
+    assert!(folders::handle_key(k('r'), &mut state, &mut view).is_none());
+    view.dismissed_counts.insert(archive_id, 4);
     assert!(matches!(
         folders::handle_key(k('m'), &mut state, &mut view),
         Some(Action::ToggleBindingSyncMode(id)) if id == archive_id
@@ -299,18 +346,28 @@ fn folders_tree_selection_rules_actions_confirm_and_airy_disclosure() {
         Some(Action::ClearDismissedNodes(id)) if id == archive_id
     ));
     let airy = airy_theme();
-    let (rules_out, _) = render_text(120, 36, |f, hits| {
-        folders::render(f, f.area(), &state, &mut view, &airy, hits)
-    });
-    assert!(rules_out.contains("4 previously removed files stay kept in Telegram"));
+    for (w, h, theme) in [(80, 24, &t), (120, 36, &airy)] {
+        let (rules_out, _) = render_text(w, h, |f, hits| {
+            folders::render(f, f.area(), &state, &mut view, theme, hits)
+        });
+        assert!(
+            rules_out.contains("4 previously removed files stay kept in Telegram")
+                && rules_out.contains("[r] Re-sync dismissed"),
+            "{w}x{h} rules sheet clipped"
+        );
+    }
 
     folders::handle_key(k('x'), &mut state, &mut view);
-    let (modal, _) = render_text(120, 36, |f, hits| {
-        folders::render(f, f.area(), &state, &mut view, &t, hits)
-    });
-    assert!(
-        modal.contains("Local files and Telegram messages stay untouched") && !modal.contains('!')
-    );
+    for (w, h) in [(80, 24), (120, 36)] {
+        let (modal, _) = render_text(w, h, |f, hits| {
+            folders::render(f, f.area(), &state, &mut view, &t, hits)
+        });
+        assert!(
+            modal.contains("Local files and Telegram messages stay untouched")
+                && !modal.contains('!'),
+            "{w}x{h} confirm modal missing text"
+        );
+    }
     assert!(
         folders::handle_key(k('n'), &mut state, &mut view).is_none()
             && view.pending_remove_binding.is_none()

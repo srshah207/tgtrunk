@@ -1,7 +1,7 @@
 //! `3A` Folders screen: grouped N:M tree view, inline rules sheet, and remove confirm dialog.
 #![allow(dead_code)] // Consumed by live TUI loop in Task 11.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver};
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -9,7 +9,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint as C, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use tgtrunk_model::{BindingId, BindingStatus, DeletePolicy, SyncMode};
 use tui_confirm_dialog::{ConfirmDialog, ConfirmDialogState, Listener};
 use tui_tree_widget::{Tree, TreeItem, TreeState};
@@ -24,6 +24,7 @@ pub struct FoldersViewState {
     pub tree_state: TreeState<String>,
     pub rules_open: bool,
     pub dismissed_counts: HashMap<BindingId, usize>,
+    opened_defaults: HashSet<String>,
     pub confirm_remove: ConfirmDialogState,
     confirm_rx: Receiver<Listener>,
     pub pending_remove_binding: Option<BindingId>,
@@ -48,6 +49,7 @@ impl FoldersViewState {
             tree_state: TreeState::default(),
             rules_open: false,
             dismissed_counts: HashMap::new(),
+            opened_defaults: HashSet::new(),
             confirm_remove: confirm,
             confirm_rx: rx,
             pending_remove_binding: None,
@@ -152,7 +154,7 @@ pub fn render(
         .is_some_and(|n| n > 0);
     let pad = t.panel_padding();
     let sheet_h = if view.rules_open {
-        (5_u16 + u16::from(has_dismissed))
+        (4_u16 + if has_dismissed { 2 } else { 0 })
             .saturating_add(pad.top)
             .saturating_add(pad.bottom)
     } else {
@@ -171,7 +173,10 @@ pub fn render(
         let row_w = usize::from(parts[1].width.saturating_sub(4));
         let items = build_tree(state, state.folder_group_by, row_w);
         for item in &items {
-            view.tree_state.open(vec![item.identifier().clone()]);
+            let id = item.identifier();
+            if view.opened_defaults.insert(id.clone()) {
+                view.tree_state.open(vec![id.clone()]);
+            }
         }
         if let Ok(tree) = Tree::new(&items) {
             let blk = Block::default()
@@ -245,17 +250,23 @@ fn render_rules(
             ),
         ];
         if n > 0 {
-            let note = format!(
-                "{n} previously removed files stay kept in Telegram  [r] Re-sync dismissed"
-            );
-            out.push(Line::styled(note, Style::default().fg(t.warn)));
+            out.push(Line::styled(
+                format!("{n} previously removed files stay kept in Telegram"),
+                Style::default().fg(t.warn),
+            ));
+            out.push(Line::styled(
+                "[r] Re-sync dismissed",
+                Style::default().fg(t.accent),
+            ));
         }
         out
     } else {
         vec![Line::styled("Select a folder link row", t.muted_style())]
     };
     f.render_widget(
-        Paragraph::new(lines).block(t.panel_block().title(" Rules ")),
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(t.panel_block().title(" Rules ")),
         area,
     );
 }

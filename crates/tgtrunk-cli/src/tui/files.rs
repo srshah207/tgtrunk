@@ -7,7 +7,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint as C, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 use tui_input::Input;
 use tui_input::backend::crossterm::EventHandler;
 
@@ -21,18 +21,31 @@ pub struct FilesViewState {
     pub search: Input,
     pub searching: bool,
     pub table_state: TableState,
+    last_raw: Vec<FileRow>,
+    dedup_cache: Vec<FileRow>,
 }
 
-fn filtered_rows(state: &AppState, view: &FilesViewState) -> Vec<FileRow> {
+impl FilesViewState {
+    fn deduped(&mut self, raw: &[FileRow]) -> &[FileRow] {
+        if self.last_raw.as_slice() != raw {
+            self.last_raw = raw.to_vec();
+            self.dedup_cache = deduplicate_file_rows(raw.to_vec());
+        }
+        &self.dedup_cache
+    }
+}
+
+fn filtered_rows(state: &AppState, view: &mut FilesViewState) -> Vec<FileRow> {
     let q = view.search.value().trim().to_ascii_lowercase();
-    deduplicate_file_rows(state.file_rows.clone())
-        .into_iter()
+    view.deduped(&state.file_rows)
+        .iter()
         .filter(|r| {
             q.is_empty()
                 || r.name.to_ascii_lowercase().contains(&q)
                 || r.rel_path.as_str().to_ascii_lowercase().contains(&q)
                 || r.primary_channel_title.to_ascii_lowercase().contains(&q)
         })
+        .cloned()
         .collect()
 }
 
@@ -44,6 +57,25 @@ fn status_cell(status: FileStatusKind, t: &ThemeTokens) -> (String, Style) {
         FileStatusKind::Cloud => ("Cloud".to_owned(), t.muted_style()),
         FileStatusKind::Skipped => ("Skipped".to_owned(), Style::default().fg(t.warn)),
     }
+}
+
+fn wrapped_rows(text: &str, width: usize) -> u16 {
+    let w = width.max(1);
+    let (mut rows, mut col) = (1_u16, 0_usize);
+    for word in text.split(' ') {
+        let wl = word.chars().count();
+        let sep = usize::from(col > 0);
+        if col + sep + wl <= w {
+            col += sep + wl;
+        } else {
+            if col > 0 {
+                rows = rows.saturating_add(1);
+            }
+            rows = rows.saturating_add((wl.saturating_sub(1) / w) as u16);
+            col = if wl == 0 { 0 } else { ((wl - 1) % w) + 1 };
+        }
+    }
+    rows
 }
 
 fn top_rule(t: &ThemeTokens) -> Block<'static> {
@@ -77,7 +109,20 @@ pub fn render(
         let pad = t.panel_padding();
         let xfer_h = u16::from(!state.active_transfers.is_empty());
         let drawer_h = if state.show_technical_info {
-            6_u16.saturating_add(pad.top).saturating_add(pad.bottom)
+            let inner_w = usize::from(body.width.saturating_sub(2 + pad.left + pad.right).max(1));
+            let lines_h = selected.map_or(1_u16, |r| {
+                drawer_lines(r, t)
+                    .iter()
+                    .map(|l| {
+                        let s: String = l.spans.iter().map(|sp| sp.content.as_ref()).collect();
+                        wrapped_rows(&s, inner_w)
+                    })
+                    .sum()
+            });
+            lines_h
+                .saturating_add(2)
+                .saturating_add(pad.top)
+                .saturating_add(pad.bottom)
         } else {
             0
         };
@@ -216,38 +261,46 @@ fn render_peek(
     frame.render_widget(Paragraph::new(lines).block(top_rule(t)), area);
 }
 
-fn render_drawer(frame: &mut Frame<'_>, area: Rect, sel: Option<&FileRow>, t: &ThemeTokens) {
-    let lines = if let Some(r) = sel {
-        let msg = r
-            .msg_id
-            .map_or_else(|| "none".to_owned(), |id| id.0.to_string());
-        let sha = r.sha256.as_ref().map_or("none", |h| h.as_str());
-        let cp = r
-            .checkpoint_msg_id
-            .map_or_else(|| "none".to_owned(), |id| id.0.to_string());
-        let local = if r.local_root.as_os_str().is_empty() {
-            format!("not downloaded ({})", r.rel_path.as_str())
-        } else {
-            crate::display_path(&r.local_root.join(r.rel_path.as_str()))
-        };
-        let reason = r.skip_reason.as_deref().unwrap_or("none");
-        vec![
-            Line::styled(
-                format!(
-                    "Channel ID: {}   msg_id: {msg}   Checkpoint: {cp}",
-                    r.channel_id.0
-                ),
-                Style::default().fg(t.sub),
-            ),
-            Line::styled(format!("SHA-256: {sha}"), t.muted_style()),
-            Line::styled(format!("Local path: {local}"), t.muted_style()),
-            Line::styled(format!("Skip reason: {reason}"), t.muted_style()),
-        ]
+fn drawer_lines(r: &FileRow, t: &ThemeTokens) -> Vec<Line<'static>> {
+    let msg = r
+        .msg_id
+        .map_or_else(|| "none".to_owned(), |id| id.0.to_string());
+    let sha = r.sha256.as_ref().map_or("none", |h| h.as_str());
+    let cp = r
+        .checkpoint_msg_id
+        .map_or_else(|| "none".to_owned(), |id| id.0.to_string());
+    let local = if r.local_root.as_os_str().is_empty() {
+        format!("not downloaded ({})", r.rel_path.as_str())
     } else {
-        vec![Line::styled("No file selected", t.muted_style())]
+        crate::display_path(&r.local_root.join(r.rel_path.as_str()))
     };
+    let reason = r.skip_reason.as_deref().unwrap_or("none");
+    vec![
+        Line::styled(
+            format!(
+                "Channel ID: {}   msg_id: {msg}   Checkpoint: {cp}",
+                r.channel_id.0
+            ),
+            Style::default().fg(t.sub),
+        ),
+        Line::styled(format!("SHA-256: {sha}"), t.muted_style()),
+        Line::styled(format!("Local path: {local}"), t.muted_style()),
+        Line::styled(format!("Skip reason: {reason}"), t.muted_style()),
+    ]
+}
+
+fn render_drawer(frame: &mut Frame<'_>, area: Rect, sel: Option<&FileRow>, t: &ThemeTokens) {
+    let lines = sel.map_or_else(
+        || vec![Line::styled("No file selected", t.muted_style())],
+        |r| drawer_lines(r, t),
+    );
     let block = t.panel_block().title(" Technical info ");
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        area,
+    );
 }
 
 /// Handles keyboard navigation, search, technical info toggle, and cloud downloads on `2A`.
