@@ -332,16 +332,11 @@ pub fn handle_key(key: KeyEvent, ui: &mut AddFolderState, t: &ThemeTokens) -> Op
                 let _ = ui.folder_input.handle_event(&Event::Key(key));
             }
             AddFolderField::TelegramChannel
-                if matches!(key.code, KeyCode::Left | KeyCode::Right) =>
+                if !ui.creating_channel && matches!(key.code, KeyCode::Left | KeyCode::Right) =>
             {
                 let n = ui.channels.len() + 1;
-                let cur = if ui.creating_channel {
-                    ui.channels.len()
-                } else {
-                    ui.selected_channel
-                };
                 let step = if key.code == KeyCode::Right { 1 } else { n - 1 };
-                let next = (cur + step) % n;
+                let next = (ui.selected_channel + step) % n;
                 ui.creating_channel = next == ui.channels.len();
                 if !ui.creating_channel {
                     ui.selected_channel = next;

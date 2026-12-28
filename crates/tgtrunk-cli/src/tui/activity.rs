@@ -65,12 +65,21 @@ fn active_binding_id(state: &AppState) -> Option<BindingId> {
         .map(|b| b.binding.binding_id)
 }
 
-fn render_banner(f: &mut Frame<'_>, area: Rect, b: &BindingStatus, t: &ThemeTokens) {
+fn paused_banner_text(b: &BindingStatus) -> String {
+    let noun = if b.blocked_deletes == 1 {
+        "delete"
+    } else {
+        "deletes"
+    };
     let root = crate::display_path(&b.binding.local_root);
-    let text = format!(
-        "{} deletes paused · {root} ↔ {}   [r] Review",
+    format!(
+        "{} {noun} paused · {root} ↔ {}   [r] Review",
         b.blocked_deletes, b.channel_title
-    );
+    )
+}
+
+fn render_banner(f: &mut Frame<'_>, area: Rect, b: &BindingStatus, t: &ThemeTokens) {
+    let text = paused_banner_text(b);
     let block = Block::bordered()
         .border_type(t.border_type)
         .border_style(Style::default().fg(t.warn))
@@ -191,11 +200,7 @@ pub fn render(
     render_shell(f, area, state, t, hits, &hints, |f, body, _| {
         let pad = t.panel_padding();
         let banner_h = first_paused_delete_binding(state).map_or(0, |b| {
-            let root = crate::display_path(&b.binding.local_root);
-            let txt = format!(
-                "{} deletes paused · {root} ↔ {}   [r] Review",
-                b.blocked_deletes, b.channel_title
-            );
+            let txt = paused_banner_text(b);
             let w = body.width.saturating_sub(2 + pad.left + pad.right).max(12);
             wrapped_row_count(&[Line::raw(txt)], w)
                 .saturating_add(2 + pad.top + pad.bottom)

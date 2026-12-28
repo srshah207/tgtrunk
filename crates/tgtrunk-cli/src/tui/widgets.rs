@@ -60,7 +60,7 @@ pub fn render_shell(
     render_keycap_footer(frame, rows[2], hints, theme);
 }
 
-fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &ThemeTokens) {
+pub fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &ThemeTokens) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Min(10), Constraint::Length(18)])

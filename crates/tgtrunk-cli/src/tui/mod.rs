@@ -7,11 +7,14 @@ pub mod files;
 pub mod folders;
 pub mod onboarding;
 pub mod settings;
+mod settings_panels;
 pub mod state;
 #[cfg(test)]
 mod test_helpers;
 #[cfg(test)]
 mod test_screens_late;
+#[cfg(test)]
+mod test_settings;
 pub mod theme;
 mod transitional;
 pub mod widgets;

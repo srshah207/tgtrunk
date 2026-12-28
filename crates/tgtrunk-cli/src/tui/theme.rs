@@ -191,6 +191,13 @@ impl ThemeTokens {
             .fg(self.btn_fg)
             .add_modifier(Modifier::BOLD)
     }
+
+    /// Resolves any base+accent swatch pair through the active terminal color depth.
+    pub fn resolved_accent_color(&self, base: ThemeBase, accent: ThemeAccent) -> Color {
+        let hex =
+            OpalineColor::from_hex(accent_hex(base, accent)).unwrap_or(OpalineColor::FALLBACK);
+        to_ratatui_color(hex, color_depth_for(self.color_profile))
+    }
 }
 
 /// Detects the current stdout color capability once at TUI startup.

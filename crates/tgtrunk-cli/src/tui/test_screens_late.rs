@@ -8,47 +8,50 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use termprofile::TermProfile;
 use tgtrunk_model::{
-    AccountInfo, BindingId, BindingStatus, ChannelId, DeletePolicy, MessageId, RelPath,
-    SyncBinding, SyncMode, ThemeAccent, ThemeBase, UiDensity, UiPreferences,
+    BindingId, BindingStatus, ChannelId, DeletePolicy, MessageId, RelPath, SyncBinding, SyncMode,
+    UiDensity, UiPreferences,
 };
 use tui_input::Input;
 
-use crate::release_updater::AvailableRelease;
-
 use super::actions::{Action, HitRegistry};
-use super::state::{
-    ActiveScreen, ActivityItem, AppState, SettingsCategory, TimelineEntry, TimelineTone,
-    UpdateViewState,
-};
+use super::state::{ActiveScreen, ActivityItem, AppState, TimelineEntry, TimelineTone};
 use super::theme::ThemeTokens;
-use super::{activity, add_folder, settings};
+use super::{activity, add_folder};
 
-fn render_text(
+pub(super) fn render_buf(
+    w: u16,
+    h: u16,
+    draw: impl FnOnce(&mut ratatui::Frame<'_>, &mut HitRegistry),
+) -> (ratatui::buffer::Buffer, HitRegistry) {
+    let mut hits = HitRegistry::default();
+    let mut term = Terminal::new(TestBackend::new(w, h)).expect("term");
+    term.draw(|f| draw(f, &mut hits)).expect("draw");
+    (term.backend().buffer().clone(), hits)
+}
+
+pub(super) fn render_text(
     w: u16,
     h: u16,
     draw: impl FnOnce(&mut ratatui::Frame<'_>, &mut HitRegistry),
 ) -> String {
-    let mut hits = HitRegistry::default();
-    let mut term = Terminal::new(TestBackend::new(w, h)).expect("term");
-    term.draw(|f| draw(f, &mut hits)).expect("draw");
-    let buf = term.backend().buffer();
+    let (buf, _) = render_buf(w, h, draw);
     (0..h)
         .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
         .collect::<Vec<_>>()
         .concat()
 }
 
-fn has_all(out: &str, items: &[&str], ctx: &str) {
+pub(super) fn has_all(out: &str, items: &[&str], ctx: &str) {
     for s in items {
         assert!(out.contains(s), "{ctx} missing {s}");
     }
 }
 
-fn default_theme() -> ThemeTokens {
+pub(super) fn default_theme() -> ThemeTokens {
     ThemeTokens::from_preferences(&UiPreferences::default(), TermProfile::TrueColor)
 }
 
-fn airy_theme() -> ThemeTokens {
+pub(super) fn airy_theme() -> ThemeTokens {
     let prefs = UiPreferences {
         density: UiDensity::Airy,
         ..UiPreferences::default()
@@ -56,11 +59,16 @@ fn airy_theme() -> ThemeTokens {
     ThemeTokens::from_preferences(&prefs, TermProfile::TrueColor)
 }
 
-fn key(code: KeyCode) -> KeyEvent {
+pub(super) fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
 
-fn mk_binding(title: &str, root: &str, ch_id: i64, blocked_deletes: usize) -> BindingStatus {
+pub(super) fn mk_binding(
+    title: &str,
+    root: &str,
+    ch_id: i64,
+    blocked_deletes: usize,
+) -> BindingStatus {
     BindingStatus {
         binding: SyncBinding {
             binding_id: BindingId::new(),
@@ -153,6 +161,11 @@ fn add_folder_sheet_shows_five_rows_dry_run_cloud_and_explorer_toggle() {
         add_folder::handle_key(key(KeyCode::Enter), &mut ui, &compact),
         Some(Action::SubmitAddFolder)
     ));
+    ui.focused = add_folder::AddFolderField::TelegramChannel;
+    ui.creating_channel = true;
+    ui.new_channel_title = Input::new("Work".to_owned());
+    add_folder::handle_key(key(KeyCode::Left), &mut ui, &compact);
+    assert!(ui.creating_channel && ui.new_channel_title.cursor() == 3);
 }
 
 #[test]
@@ -234,145 +247,9 @@ fn activity_screen_shows_pause_banner_both_sides_confirm_modal_and_quiet_idle() 
         activity::handle_key(key(KeyCode::Char('y')), &state, &mut view),
         Some(Action::ConfirmBlockedDeletes(id)) if id == bid
     ));
-}
-
-#[test]
-fn settings_appearance_swatches_updates_account_signout_and_technical_isolation() {
-    let (compact, airy) = (default_theme(), airy_theme());
-    let mut state = AppState {
-        screen: ActiveScreen::Settings,
-        settings_category: SettingsCategory::Appearance,
-        online: true,
-        account_info: Some(AccountInfo {
-            display_name: "Alice".into(),
-            phone_hint: Some("+1 ••• ••99".into()),
-            username: Some("alice".into()),
-            is_premium: false,
-        }),
-        ..AppState::new()
-    };
-    state
-        .bindings
-        .push(mk_binding("Personal", r"D:\Photos", -1006062023612, 0));
-    let mut view = settings::SettingsViewState::new();
-    view.tech = settings::TechnicalPaths {
-        data_dir: PathBuf::from(r"C:\tgtrunk\data"),
-        db_path: PathBuf::from(r"C:\tgtrunk\data\local.db"),
-        log_path: PathBuf::from(r"C:\tgtrunk\logs\tgtrunk.log"),
-        device_id: "dev-1234".into(),
-        tdlib_cache_bytes: 12 * 1024 * 1024,
-    };
-
-    let app_keys = [
-        "Account",
-        "Sync defaults",
-        "Appearance",
-        "Storage",
-        "Updates",
-        "Technical",
-        "Recommended",
-        "Graphite",
-        "Blue",
-        "Crimson",
-        "Teal",
-        "Amber",
-        "Sage",
-        "Mono",
-    ];
-    for (w, h, theme) in [(80, 24, &compact), (80, 24, &airy), (120, 36, &compact)] {
-        let out = render_text(w, h, |f, hits| {
-            settings::render(f, f.area(), &state, &mut view, theme, hits)
-        });
-        has_all(&out, &app_keys, &format!("6A {w}x{h}"));
-        assert!(!out.contains("-1006062023612") && !out.contains('!'));
-    }
-
-    state.preferences.theme = ThemeBase::Paper;
-    state.preferences.accent = ThemeAccent::Sage;
-    let custom = render_text(80, 24, |f, hits| {
-        settings::render(f, f.area(), &state, &mut view, &compact, hits)
+    state.bindings[0].blocked_deletes = 1;
+    let one = render_text(80, 24, |f, hits| {
+        activity::render(f, f.area(), &state, &mut view, &compact, hits, 1_000)
     });
-    has_all(&custom, &["Custom", "Reset"], "6A custom");
-    assert!(matches!(
-        settings::handle_key(key(KeyCode::Char('r')), &state, &mut view),
-        Some(Action::ResetAppearance)
-    ));
-
-    state.settings_category = SettingsCategory::Updates;
-    state.update_state = UpdateViewState::Available(AvailableRelease {
-        version: "0.9.0".into(),
-        tag: "v0.9.0".into(),
-        asset_name: "tgtrunk.zip".into(),
-        download_url: "https://example.invalid/tgtrunk.zip".into(),
-        checksums_url: "https://example.invalid/SHA256SUMS.txt".into(),
-        release_notes: "Faster sync".into(),
-    });
-    let avail = render_text(80, 24, |f, hits| {
-        settings::render(f, f.area(), &state, &mut view, &compact, hits)
-    });
-    has_all(
-        &avail,
-        &["v0.9.0 ready", env!("CARGO_PKG_VERSION"), "Update"],
-        "6A avail",
-    );
-    assert!(!avail.contains('!'));
-    assert!(matches!(
-        settings::handle_key(key(KeyCode::Char('u')), &state, &mut view),
-        Some(Action::StartUpdate)
-    ));
-
-    state.update_state = UpdateViewState::AfterUpdate {
-        version: "0.9.0".into(),
-        notes: "Cleaner layout".into(),
-        previous_version: Some("0.8.0".into()),
-    };
-    let after = render_text(80, 24, |f, hits| {
-        settings::render(f, f.area(), &state, &mut view, &compact, hits)
-    });
-    let after_keys = [
-        "Updated to v0.9.0",
-        "Up to date",
-        "What changed",
-        "Kept safe",
-        "Rollback",
-        "Recommended defaults stay active",
-    ];
-    has_all(&after, &after_keys, "6A after update");
-    assert!(!after.contains('!'));
-
-    state.settings_category = SettingsCategory::Storage;
-    let storage = render_text(80, 24, |f, hits| {
-        settings::render(f, f.area(), &state, &mut view, &compact, hits)
-    });
-    has_all(&storage, &["Clear cache", "Open data folder"], "6A storage");
-    assert!(matches!(
-        settings::handle_key(key(KeyCode::Char('o')), &state, &mut view),
-        Some(Action::OpenExternal(p)) if p.contains("tgtrunk")
-    ));
-
-    state.settings_category = SettingsCategory::Account;
-    let acct = render_text(80, 24, |f, hits| {
-        settings::render(f, f.area(), &state, &mut view, &compact, hits)
-    });
-    has_all(&acct, &["Alice", crate::os_keychain_name()], "6A account");
-    assert!(!acct.contains("-1006062023612"));
-    assert!(settings::handle_key(key(KeyCode::Char('s')), &state, &mut view).is_none());
-    let so = render_text(80, 24, |f, hits| {
-        settings::render(f, f.area(), &state, &mut view, &compact, hits)
-    });
-    has_all(&so, &["API keys", "Sign out"], "6A sign out modal");
-    assert!(matches!(
-        settings::handle_key(key(KeyCode::Char('y')), &state, &mut view),
-        Some(Action::SignOut)
-    ));
-
-    state.settings_category = SettingsCategory::Technical;
-    let tech = render_text(80, 24, |f, hits| {
-        settings::render(f, f.area(), &state, &mut view, &compact, hits)
-    });
-    has_all(
-        &tech,
-        &["-1006062023612", "local.db", "dev-1234"],
-        "6A tech",
-    );
+    assert!(one.contains("1 delete paused") && !one.contains("1 deletes paused"));
 }
