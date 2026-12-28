@@ -7,6 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use tgtrunk_engine::mount_state::{
+    HydrationEvent, MountAction, plan_mount_delete, plan_mount_rename, transition_hydration,
+};
 use tgtrunk_engine::{EngineConfig, MultiBindingCoordinator};
 use tgtrunk_fs::{EchoGuard, LocalFs};
 use tgtrunk_ipc::DaemonRequestHandler;
@@ -14,8 +17,9 @@ use tgtrunk_meta::LoroMetadataStore;
 use tgtrunk_model::{
     AccountInfo, BindingId, CachedFileEntry, ChannelId, ChannelRecord, Clock, DaemonAuthStep,
     DaemonCommand, DaemonEvent, DaemonHandshake, DaemonHealth, DaemonProtocolVersion,
-    DaemonResponse, DaemonStatus, DeviceId, FileSystem, MetadataStore, SecretStore, TgTrunkError,
-    Transport, WorkspaceStore,
+    DaemonResponse, DaemonStatus, DeletePolicy, DeviceId, FileSystem, HydrationState,
+    MetadataStore, MountNodeState, NodeId, QueueJobKind, SecretStore, TgTrunkError, Transport,
+    VirtualDriveProvider, WorkspaceStore,
 };
 use tgtrunk_secrets::{KEY_API_HASH, KEY_API_ID, KeyringSecretStore, get_or_create_tdlib_db_key};
 use tgtrunk_store::SqliteWorkspaceStore;
@@ -64,17 +68,37 @@ struct RuntimeState {
     active_transfers: usize,
 }
 
-/// Single-process owner coordinating TDLib, SQLite, autostart, and IPC fan-out.
+/// Single-process owner coordinating TDLib, SQLite, autostart, virtual mount, and IPC fan-out.
 #[derive(Clone)]
 pub struct CoordinatorDaemonBackend {
     data_dir: PathBuf,
     version: String,
     ws: Arc<SqliteWorkspaceStore>,
     autostart: Arc<dyn AutoStartRegistrar>,
+    mount_provider: Option<Arc<dyn VirtualDriveProvider>>,
     runtime: Arc<RwLock<RuntimeState>>,
     lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
     events: broadcast::Sender<DaemonEvent>,
     shutdown: CancellationToken,
+}
+
+fn default_mount_provider() -> Option<Arc<dyn VirtualDriveProvider>> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(Arc::new(tgtrunk_mount_windows::WindowsCfapiProvider::new()))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Some(Arc::new(tgtrunk_mount_linux::LinuxFuseProvider::new()))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(Arc::new(crate::macos_mount::MacOsFinderMountProvider::new()))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
 }
 
 impl CoordinatorDaemonBackend {
@@ -91,6 +115,7 @@ impl CoordinatorDaemonBackend {
             version: version.into(),
             ws,
             autostart,
+            mount_provider: default_mount_provider(),
             runtime: Arc::new(RwLock::new(RuntimeState {
                 transport: None,
                 coordinator: None,
@@ -104,6 +129,12 @@ impl CoordinatorDaemonBackend {
             events,
             shutdown,
         }
+    }
+
+    /// Overrides the OS virtual-mount provider (used by tests or custom mount setups).
+    pub fn with_mount_provider(mut self, provider: Option<Arc<dyn VirtualDriveProvider>>) -> Self {
+        self.mount_provider = provider;
+        self
     }
 
     /// Starts TDLib automatically when API credentials already exist in the OS keychain.
@@ -139,6 +170,10 @@ impl CoordinatorDaemonBackend {
         }
         if let Some(task) = wt {
             let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        }
+        // Disconnect mount callbacks only; never unregister Sync Root or delete pinned files.
+        if let Some(provider) = &self.mount_provider {
+            let _ = provider.disconnect_callbacks().await;
         }
         let _ = tr;
     }
@@ -430,6 +465,104 @@ impl CoordinatorDaemonBackend {
         }
     }
 
+    fn resolve_binding_meta(
+        &self,
+        binding_id: BindingId,
+    ) -> Result<(ChannelId, DeletePolicy), TgTrunkError> {
+        if let Some(binding) = self.ws.get_binding(binding_id)? {
+            return Ok((binding.channel_id, binding.delete_policy));
+        }
+        if let Some(mount_binding) = self
+            .ws
+            .list_mount_only_bindings()?
+            .into_iter()
+            .find(|b| b.binding_id == binding_id)
+        {
+            return Ok((mount_binding.channel_id, mount_binding.delete_policy));
+        }
+        Err(TgTrunkError::NotFound("binding not found".to_owned()))
+    }
+
+    fn set_node_pinned(
+        &self,
+        binding_id: BindingId,
+        node_id: NodeId,
+        pinned: bool,
+    ) -> Result<(), TgTrunkError> {
+        let mut state = self
+            .ws
+            .get_mount_node_state(binding_id, &node_id)?
+            .unwrap_or(MountNodeState {
+                binding_id,
+                node_id,
+                hydration_state: HydrationState::Cloud,
+                pinned_offline: false,
+                dirty_local: false,
+                staged_path: None,
+                size_bytes: 0,
+                last_error: None,
+                updated_at: SystemClock.now_unix(),
+            });
+        let target_event = if pinned {
+            if state.hydration_state == HydrationState::PinnedOffline {
+                return Ok(());
+            }
+            HydrationEvent::Pin
+        } else {
+            if state.hydration_state != HydrationState::PinnedOffline {
+                return Ok(());
+            }
+            HydrationEvent::Unpin
+        };
+        state.hydration_state = transition_hydration(state.hydration_state, target_event)?;
+        state.pinned_offline = pinned;
+        state.updated_at = SystemClock.now_unix();
+        self.ws.upsert_mount_node_state(&state)
+    }
+
+    fn dehydrate_mount_node(
+        &self,
+        binding_id: BindingId,
+        node_id: NodeId,
+    ) -> Result<(), TgTrunkError> {
+        let mut state = self
+            .ws
+            .get_mount_node_state(binding_id, &node_id)?
+            .ok_or_else(|| TgTrunkError::NotFound("mount node state not found".to_owned()))?;
+        state.hydration_state =
+            transition_hydration(state.hydration_state, HydrationEvent::Dehydrate)?;
+        state.staged_path = None;
+        state.updated_at = SystemClock.now_unix();
+        self.ws.upsert_mount_node_state(&state)
+    }
+
+    fn delete_virtual_node(
+        &self,
+        binding_id: BindingId,
+        node_id: NodeId,
+    ) -> Result<(), TgTrunkError> {
+        let (_, policy) = self.resolve_binding_meta(binding_id)?;
+        let store = self.ws.binding_store(binding_id);
+        let entry = store
+            .get_synced_file_by_node(&node_id)?
+            .ok_or_else(|| TgTrunkError::NotFound("file entry not found".to_owned()))?;
+        match plan_mount_delete(policy) {
+            MountAction::HideLocallyDismissed => {
+                store.mark_local_dismissed(&node_id, &entry.rel_path)?;
+                let _ = self.ws.delete_mount_node_state(binding_id, &node_id);
+            }
+            MountAction::EnqueueMirrorDelete => {
+                store.enqueue_job(
+                    QueueJobKind::DeleteRemote,
+                    Some(node_id),
+                    &entry.rel_path,
+                    entry.msg_id,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn list_cached_files(
         &self,
         binding_id: BindingId,
@@ -587,6 +720,43 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
                     Err(err) => err_reply(err),
                 }
             }
+            DaemonCommand::PinNode {
+                binding_id,
+                node_id,
+                pinned,
+            } => match self.set_node_pinned(binding_id, node_id, pinned) {
+                Ok(()) => DaemonResponse::Ack,
+                Err(err) => err_reply(err),
+            },
+            DaemonCommand::DehydrateNode {
+                binding_id,
+                node_id,
+            } => match self.dehydrate_mount_node(binding_id, node_id) {
+                Ok(()) => DaemonResponse::Ack,
+                Err(err) => err_reply(err),
+            },
+            DaemonCommand::RenameVirtualPath {
+                from_binding,
+                to_binding,
+                ..
+            } => {
+                let res = (|| {
+                    let (from_ch, _) = self.resolve_binding_meta(from_binding)?;
+                    let (to_ch, _) = self.resolve_binding_meta(to_binding)?;
+                    plan_mount_rename(from_ch, to_ch)
+                })();
+                match res {
+                    Ok(()) => DaemonResponse::Ack,
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::DeleteVirtualPath {
+                binding_id,
+                node_id,
+            } => match self.delete_virtual_node(binding_id, node_id) {
+                Ok(()) => DaemonResponse::Ack,
+                Err(err) => err_reply(err),
+            },
             DaemonCommand::ConfirmBlockedDeletes { binding_id } => {
                 let Some(coord) = self.runtime.read().await.coordinator.clone() else {
                     return err_reply("Telegram not connected yet");

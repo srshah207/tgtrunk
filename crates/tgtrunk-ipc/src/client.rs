@@ -242,6 +242,80 @@ impl SyncDaemonClient for IpcDaemonClient {
         }
     }
 
+    async fn pin_node(
+        &self,
+        binding_id: BindingId,
+        node_id: NodeId,
+        pinned: bool,
+    ) -> Result<(), TgTrunkError> {
+        match self
+            .call(DaemonCommand::PinNode {
+                binding_id,
+                node_id,
+                pinned,
+            })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            other => Err(unexpected("Ack", other)),
+        }
+    }
+
+    async fn dehydrate_node(
+        &self,
+        binding_id: BindingId,
+        node_id: NodeId,
+    ) -> Result<(), TgTrunkError> {
+        match self
+            .call(DaemonCommand::DehydrateNode {
+                binding_id,
+                node_id,
+            })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            other => Err(unexpected("Ack", other)),
+        }
+    }
+
+    async fn rename_virtual_path(
+        &self,
+        from_binding: BindingId,
+        to_binding: BindingId,
+        node_id: NodeId,
+        new_rel_path: tgtrunk_model::RelPath,
+    ) -> Result<(), TgTrunkError> {
+        match self
+            .call(DaemonCommand::RenameVirtualPath {
+                from_binding,
+                to_binding,
+                node_id,
+                new_rel_path,
+            })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            other => Err(unexpected("Ack", other)),
+        }
+    }
+
+    async fn delete_virtual_path(
+        &self,
+        binding_id: BindingId,
+        node_id: NodeId,
+    ) -> Result<(), TgTrunkError> {
+        match self
+            .call(DaemonCommand::DeleteVirtualPath {
+                binding_id,
+                node_id,
+            })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            other => Err(unexpected("Ack", other)),
+        }
+    }
+
     async fn confirm_blocked_deletes(&self, binding_id: BindingId) -> Result<(), TgTrunkError> {
         match self
             .call(DaemonCommand::ConfirmBlockedDeletes { binding_id })

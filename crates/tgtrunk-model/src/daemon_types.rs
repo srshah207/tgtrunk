@@ -104,6 +104,25 @@ pub enum DaemonCommand {
         binding_id: BindingId,
         node_id: NodeId,
     },
+    PinNode {
+        binding_id: BindingId,
+        node_id: NodeId,
+        pinned: bool,
+    },
+    DehydrateNode {
+        binding_id: BindingId,
+        node_id: NodeId,
+    },
+    RenameVirtualPath {
+        from_binding: BindingId,
+        to_binding: BindingId,
+        node_id: NodeId,
+        new_rel_path: RelPath,
+    },
+    DeleteVirtualPath {
+        binding_id: BindingId,
+        node_id: NodeId,
+    },
     ConfirmBlockedDeletes {
         binding_id: BindingId,
     },

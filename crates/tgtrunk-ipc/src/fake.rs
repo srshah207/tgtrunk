@@ -234,6 +234,41 @@ impl SyncDaemonClient for FakeDaemonClient {
         Ok(())
     }
 
+    async fn pin_node(
+        &self,
+        _binding_id: BindingId,
+        _node_id: NodeId,
+        _pinned: bool,
+    ) -> Result<(), TgTrunkError> {
+        Ok(())
+    }
+
+    async fn dehydrate_node(
+        &self,
+        _binding_id: BindingId,
+        _node_id: NodeId,
+    ) -> Result<(), TgTrunkError> {
+        Ok(())
+    }
+
+    async fn rename_virtual_path(
+        &self,
+        _from_binding: BindingId,
+        _to_binding: BindingId,
+        _node_id: NodeId,
+        _new_rel_path: tgtrunk_model::RelPath,
+    ) -> Result<(), TgTrunkError> {
+        Ok(())
+    }
+
+    async fn delete_virtual_path(
+        &self,
+        _binding_id: BindingId,
+        _node_id: NodeId,
+    ) -> Result<(), TgTrunkError> {
+        Ok(())
+    }
+
     async fn confirm_blocked_deletes(&self, _binding_id: BindingId) -> Result<(), TgTrunkError> {
         Ok(())
     }

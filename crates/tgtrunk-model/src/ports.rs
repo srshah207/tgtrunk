@@ -239,6 +239,29 @@ pub trait SyncDaemonClient: Send + Sync {
     async fn sync_all(&self) -> Result<(), TgTrunkError>;
     async fn sync_binding(&self, binding_id: BindingId) -> Result<(), TgTrunkError>;
     async fn fetch_node(&self, binding_id: BindingId, node_id: NodeId) -> Result<(), TgTrunkError>;
+    async fn pin_node(
+        &self,
+        binding_id: BindingId,
+        node_id: NodeId,
+        pinned: bool,
+    ) -> Result<(), TgTrunkError>;
+    async fn dehydrate_node(
+        &self,
+        binding_id: BindingId,
+        node_id: NodeId,
+    ) -> Result<(), TgTrunkError>;
+    async fn rename_virtual_path(
+        &self,
+        from_binding: BindingId,
+        to_binding: BindingId,
+        node_id: NodeId,
+        new_rel_path: RelPath,
+    ) -> Result<(), TgTrunkError>;
+    async fn delete_virtual_path(
+        &self,
+        binding_id: BindingId,
+        node_id: NodeId,
+    ) -> Result<(), TgTrunkError>;
     async fn confirm_blocked_deletes(&self, binding_id: BindingId) -> Result<(), TgTrunkError>;
     async fn set_paused(&self, binding_id: BindingId, paused: bool) -> Result<(), TgTrunkError>;
     async fn set_all_paused(&self, paused: bool) -> Result<(), TgTrunkError>;
