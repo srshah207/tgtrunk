@@ -120,9 +120,8 @@ impl LiveContext {
         let coord = self.coordinator.clone();
         let tx = self.msg_tx.clone();
         tokio::task::spawn_blocking(move || {
-            if let Some(snap) = load_cached_snapshot(&ws, coord.as_deref()) {
-                let _ = tx.blocking_send(RuntimeMsg::SnapshotLoaded(Box::new(snap)));
-            }
+            let snap = load_cached_snapshot(&ws, coord.as_deref()).map(Box::new);
+            let _ = tx.blocking_send(RuntimeMsg::SnapshotLoaded(snap));
         });
     }
 

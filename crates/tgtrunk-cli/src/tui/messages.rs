@@ -80,7 +80,9 @@ pub fn apply_runtime_msg(
         }
         RuntimeMsg::SnapshotLoaded(snap) => {
             ctx.reload_in_flight = false;
-            apply_cached_snapshot(*snap, state, views);
+            if let Some(snap) = snap {
+                apply_cached_snapshot(*snap, state, views);
+            }
             if ctx.reload_pending {
                 ctx.schedule_reload();
             }

@@ -58,7 +58,7 @@ pub enum RuntimeMsg {
         watch_cancel: CancellationToken,
     },
     BindingEvent(Box<BindingEvent>),
-    SnapshotLoaded(Box<CachedSnapshot>),
+    SnapshotLoaded(Option<Box<CachedSnapshot>>),
     CacheSizeUpdated(u64),
     AccountLoaded(Option<AccountInfo>),
     TitlesRefreshed,

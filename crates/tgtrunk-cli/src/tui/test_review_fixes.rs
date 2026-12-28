@@ -30,7 +30,7 @@ use super::settings::TechnicalPaths;
 use super::state::{ActiveScreen, ActivityItem, AppState, FileStatusKind};
 use super::theme::{ThemeTokens, detect_term_profile};
 
-fn test_harness(
+pub(super) fn test_harness(
     temp: &tempfile::TempDir,
 ) -> (AppState, UiViews, LiveContext, mpsc::Receiver<RuntimeMsg>) {
     let ws = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("in-memory ws"));

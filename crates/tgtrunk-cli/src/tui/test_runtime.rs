@@ -304,3 +304,52 @@ async fn auth_state_forwarder_streams_relogin_states_and_stops_on_closed() {
     cancel2.cancel();
     handle2.await.expect("forwarder exited on cancel");
 }
+
+#[tokio::test]
+async fn snapshot_loaded_none_clears_reload_in_flight_and_drains_pending() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut state, mut views, mut ctx, _rx) = super::test_review_fixes::test_harness(&temp);
+    let existing = tgtrunk_model::BindingStatus {
+        binding: SyncBinding {
+            binding_id: BindingId::new(),
+            local_root: temp.path().to_path_buf(),
+            channel_id: ChannelId(42),
+            remote_prefix: None,
+            sync_mode: SyncMode::Mirror,
+            delete_policy: DeletePolicy::KeepRemote,
+            paused: false,
+            created_at: 0,
+        },
+        channel_title: "Courses".to_owned(),
+        checkpoint_msg_id: None,
+        pending_jobs: 0,
+        blocked_deletes: 0,
+        index_unavailable: false,
+        active_transfers: 0,
+        synced_count: 0,
+        sync_in_flight: false,
+    };
+    state.bindings.push(existing);
+    ctx.reload_in_flight = true;
+    ctx.reload_pending = true;
+    super::messages::apply_runtime_msg(
+        RuntimeMsg::SnapshotLoaded(None),
+        &mut state,
+        &mut views,
+        &mut ctx,
+    );
+    // Draining pending launches a new reload, so reload_in_flight flips back true once cleared.
+    assert!(ctx.reload_in_flight && !ctx.reload_pending && state.bindings.len() == 1);
+    ctx.reload_pending = false;
+    super::messages::apply_runtime_msg(
+        RuntimeMsg::SnapshotLoaded(None),
+        &mut state,
+        &mut views,
+        &mut ctx,
+    );
+    assert!(
+        !ctx.reload_in_flight
+            && !ctx.reload_pending
+            && state.bindings[0].channel_title == "Courses"
+    );
+}
