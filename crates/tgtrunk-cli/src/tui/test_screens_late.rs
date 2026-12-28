@@ -166,6 +166,12 @@ fn add_folder_sheet_shows_five_rows_dry_run_cloud_and_explorer_toggle() {
     ui.new_channel_title = Input::new("Work".to_owned());
     add_folder::handle_key(key(KeyCode::Left), &mut ui, &compact);
     assert!(ui.creating_channel && ui.new_channel_title.cursor() == 3);
+    assert!(add_folder::handle_key(key(KeyCode::Esc), &mut ui, &compact).is_none());
+    assert!(!ui.creating_channel && ui.new_channel_title.value().is_empty());
+    assert!(matches!(
+        add_folder::handle_key(key(KeyCode::Esc), &mut ui, &compact),
+        Some(Action::Back)
+    ));
 }
 
 #[test]

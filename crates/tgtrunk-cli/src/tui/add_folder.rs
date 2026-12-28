@@ -321,6 +321,10 @@ pub fn handle_key(key: KeyEvent, ui: &mut AddFolderState, t: &ThemeTokens) -> Op
         );
     let idx = FIELDS.iter().position(|&f| f == ui.focused).unwrap_or(0);
     match key.code {
+        KeyCode::Esc if ui.creating_channel => {
+            ui.creating_channel = false;
+            ui.new_channel_title.reset();
+        }
         KeyCode::Esc => return Some(Action::Back),
         KeyCode::Tab | KeyCode::Down => ui.focused = FIELDS[(idx + 1) % FIELDS.len()],
         KeyCode::BackTab | KeyCode::Up => {
