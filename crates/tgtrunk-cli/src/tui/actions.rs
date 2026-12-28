@@ -87,6 +87,7 @@ pub enum Action {
         node_id: NodeId,
     },
     ConfirmBlockedDeletes(BindingId),
+    OpenExternal(String),
     SignOut,
     Notice(String),
     Warning(String),

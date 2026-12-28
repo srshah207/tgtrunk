@@ -289,7 +289,9 @@ pub fn handle_key(
             }
             KeyCode::Char('m') => active_id.map(Action::ToggleBindingSyncMode),
             KeyCode::Char('d') => active_id.map(Action::ToggleBindingDeletePolicy),
-            KeyCode::Char('r') => active_id.map(Action::ClearDismissedNodes),
+            KeyCode::Char('r') => active_id
+                .filter(|id| view.dismissed_counts.get(id).copied().unwrap_or(0) > 0)
+                .map(Action::ClearDismissedNodes),
             KeyCode::Char('x') => {
                 if let Some(id) = active_id {
                     view.pending_remove_binding = Some(id);
@@ -314,11 +316,9 @@ pub fn handle_key(
                 .bindings
                 .iter()
                 .find(|b| Some(b.binding.binding_id) == active_id)?;
-            let shown = crate::display_path(&b.binding.local_root);
-            match open::that_detached(&b.binding.local_root) {
-                Ok(()) => Some(Action::Notice(format!("Opened {shown}"))),
-                Err(err) => Some(Action::Warning(format!("Could not open {shown}: {err}"))),
-            }
+            Some(Action::OpenExternal(crate::display_path(
+                &b.binding.local_root,
+            )))
         }
         KeyCode::Char('a') => Some(Action::Navigate(ActiveScreen::AddFolder)),
         KeyCode::Up | KeyCode::Char('k') => {

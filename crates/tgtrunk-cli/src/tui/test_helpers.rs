@@ -134,7 +134,7 @@ fn onboarding_steps_validation_and_browser_shortcut() {
     let o_key = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE);
     assert!(matches!(
         onboarding::handle_key(o_key, &mut ui),
-        Some(Action::Notice(_) | Action::Warning(_))
+        Some(Action::OpenExternal(url)) if url == "https://my.telegram.org/apps"
     ));
     (ui.step, ui.auth_step, ui.auth_attempts) = (2, onboarding::AuthSubStep::Code, 1);
     let (s2, _) = render_text(80, 24, |f, hits| {

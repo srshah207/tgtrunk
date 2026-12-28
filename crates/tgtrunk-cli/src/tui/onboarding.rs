@@ -308,10 +308,7 @@ pub fn handle_key(key: KeyEvent, ui: &mut OnboardingState) -> Option<Action> {
     match (ui.step, key.code) {
         // `'o'` is never valid in numeric API ID or hex API hash, so allow it from any Step 1 field.
         (1, KeyCode::Char('o')) if key.modifiers.is_empty() => {
-            return match open::that_detached(TELEGRAM_APPS_URL) {
-                Ok(()) => Some(Action::Notice(format!("Opened {TELEGRAM_APPS_URL}"))),
-                Err(err) => Some(Action::Warning(format!("Could not open browser: {err}"))),
-            };
+            return Some(Action::OpenExternal(TELEGRAM_APPS_URL.to_owned()));
         }
         (1, KeyCode::Tab | KeyCode::Down) => ui.step1_field = cycle(ui.step1_field, true),
         (1, KeyCode::BackTab | KeyCode::Up) => ui.step1_field = cycle(ui.step1_field, false),
