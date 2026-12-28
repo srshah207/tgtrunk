@@ -154,6 +154,65 @@ fn add_folder_sheet_shows_five_rows_dry_run_cloud_and_explorer_toggle() {
         add_folder::handle_key(key(KeyCode::Esc), &mut ui, &compact).is_none() && !ui.explorer_open
     );
 
+    let (buf, hits) = render_buf(80, 24, |f, h| {
+        add_folder::render(f, f.area(), &state, &ui, &compact, h)
+    });
+    let cta_y = (0..24)
+        .find(|&y| {
+            (0..80)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .contains("Start syncing")
+        })
+        .expect("cta row");
+    assert_eq!(
+        hits.hit_test(20, cta_y),
+        Some(&super::actions::HitTarget::Action("add_folder_start"))
+    );
+
+    // Long folder input scrolls to show cursor tail when focused.
+    ui.focused = add_folder::AddFolderField::ComputerFolder;
+    let long_dir = format!("/very/deep/nested/{}/end_marker", "segment/".repeat(8));
+    ui.folder_input = Input::new(long_dir);
+    let long_out = render_text(80, 24, |f, hits| {
+        add_folder::render(f, f.area(), &state, &ui, &compact, hits)
+    });
+    assert!(long_out.contains("end_marker") && long_out.contains('▏'));
+
+    // Empty channels + Enter enters creating_channel; Tab/BackTab traverse fields.
+    let mut empty = add_folder::AddFolderState::from_preferences(&state.preferences);
+    empty.focused = add_folder::AddFolderField::TelegramChannel;
+    assert!(add_folder::handle_key(key(KeyCode::Enter), &mut empty, &compact).is_none());
+    assert!(empty.creating_channel);
+    empty.new_channel_title = Input::new("KeepMe".into());
+    add_folder::handle_key(key(KeyCode::Tab), &mut empty, &compact);
+    assert_eq!(empty.focused, add_folder::AddFolderField::Subfolder);
+    assert!(matches!(
+        add_folder::handle_key(key(KeyCode::Esc), &mut empty, &compact),
+        Some(Action::Back)
+    ));
+    assert_eq!(empty.new_channel_title.value(), "KeepMe");
+    add_folder::handle_key(key(KeyCode::BackTab), &mut empty, &compact);
+    assert_eq!(empty.focused, add_folder::AddFolderField::TelegramChannel);
+
+    // SyncStyle and OnLocalDelete toggle via Space.
+    empty.focused = add_folder::AddFolderField::SyncStyle;
+    add_folder::handle_key(key(KeyCode::Char(' ')), &mut empty, &compact);
+    assert_eq!(empty.sync_mode, SyncMode::OnDemand);
+    empty.focused = add_folder::AddFolderField::OnLocalDelete;
+    add_folder::handle_key(key(KeyCode::Char(' ')), &mut empty, &compact);
+    assert_eq!(empty.delete_policy, DeletePolicy::Mirror);
+
+    // Confirming a folder inside ratatui-explorer updates folder_input and closes picker.
+    ui.focused = add_folder::AddFolderField::ComputerFolder;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    ui.folder_input = Input::new(tmp.path().display().to_string());
+    assert!(add_folder::handle_key(key(KeyCode::Enter), &mut ui, &compact).is_none());
+    assert!(ui.explorer_open && ui.explorer.is_some());
+    assert!(add_folder::handle_key(key(KeyCode::Enter), &mut ui, &compact).is_none());
+    assert!(!ui.explorer_open && !ui.folder_input.value().is_empty());
+
+    // Ctrl+s ignored; Esc on creating_channel exits entry before closing sheet.
     ui.focused = add_folder::AddFolderField::StartSyncing;
     let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
     assert!(add_folder::handle_key(ctrl_s, &mut ui, &compact).is_none());
@@ -253,6 +312,32 @@ fn activity_screen_shows_pause_banner_both_sides_confirm_modal_and_quiet_idle() 
         activity::handle_key(key(KeyCode::Char('y')), &state, &mut view),
         Some(Action::ConfirmBlockedDeletes(id)) if id == bid
     ));
+    // Cancelling confirm dialog clears pending_confirm_binding.
+    assert!(activity::handle_key(key(KeyCode::Char('r')), &state, &mut view).is_none());
+    assert!(view.pending_confirm_binding == Some(bid));
+    assert!(activity::handle_key(key(KeyCode::Char('n')), &state, &mut view).is_none());
+    assert!(view.pending_confirm_binding.is_none() && !view.confirm_deletes.is_opened());
+
+    // j/k scrolls Today timeline so selected entry stays visible at 80x24.
+    state.timeline.clear();
+    for i in 0..30 {
+        state.timeline.push_back(TimelineEntry {
+            timestamp_unix: 1_000 - i * 10,
+            message: format!("event-{i:02}"),
+            tone: TimelineTone::Ok,
+        });
+    }
+    for _ in 0..25 {
+        activity::handle_key(key(KeyCode::Char('j')), &state, &mut view);
+    }
+    assert_eq!(view.selected_timeline, 25);
+    let scrolled = render_text(80, 24, |f, hits| {
+        activity::render(f, f.area(), &state, &mut view, &compact, hits, 1_000)
+    });
+    assert!(scrolled.contains("event-04"));
+    activity::handle_key(key(KeyCode::Char('k')), &state, &mut view);
+    assert_eq!(view.selected_timeline, 24);
+
     state.bindings[0].blocked_deletes = 1;
     let one = render_text(80, 24, |f, hits| {
         activity::render(f, f.area(), &state, &mut view, &compact, hits, 1_000)

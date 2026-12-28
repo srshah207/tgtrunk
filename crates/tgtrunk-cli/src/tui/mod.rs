@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod activity;
 pub mod add_folder;
+mod add_folder_render;
 pub mod files;
 pub mod folders;
 pub mod onboarding;

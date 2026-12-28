@@ -177,10 +177,18 @@ fn render_today_section(
             })
             .collect()
     };
+    let inner_h = usize::from(area.height.saturating_sub(2 + pad.top + pad.bottom)).max(1);
+    let scroll_y = if lines.len() <= inner_h {
+        0
+    } else {
+        let sel = view.selected_timeline.min(lines.len().saturating_sub(1));
+        sel.saturating_sub(inner_h.saturating_sub(1))
+            .min(lines.len().saturating_sub(inner_h))
+    };
     f.render_widget(
         Paragraph::new(lines)
             .block(t.panel_block().title(" Today "))
-            .wrap(Wrap { trim: false }),
+            .scroll((u16::try_from(scroll_y).unwrap_or(u16::MAX), 0)),
         area,
     );
 }

@@ -107,6 +107,21 @@ fn settings_appearance_swatches_updates_account_signout_and_technical_isolation(
         settings::handle_key(key(KeyCode::Char('r')), &state, &mut view),
         Some(Action::ResetAppearance)
     ));
+    view.selected_row = 0;
+    assert!(matches!(
+        settings::handle_key(key(KeyCode::Right), &state, &mut view),
+        Some(Action::UpdatePreferences(p)) if p.theme == ThemeBase::Graphite
+    ));
+    state.settings_category = SettingsCategory::SyncDefaults;
+    has_all(
+        &rs(&state, &mut view, &compact),
+        &["Keep Telegram", "2+ and >50%"],
+        "6A sync defaults",
+    );
+    assert!(matches!(
+        settings::handle_key(key(KeyCode::Char(' ')), &state, &mut view),
+        Some(Action::UpdatePreferences(p)) if p.default_delete_policy == tgtrunk_model::DeletePolicy::Mirror
+    ));
 
     state.settings_category = SettingsCategory::Updates;
     state.update_state = UpdateViewState::Available(AvailableRelease {
@@ -151,6 +166,20 @@ fn settings_appearance_swatches_updates_account_signout_and_technical_isolation(
     );
     assert!(!after.contains('!') && !after.contains("Cleaner layout"));
 
+    assert!(
+        after.contains("[b] Rollback")
+            && after.contains("[c] Check")
+            && !after.contains("[u] Update")
+    );
+    assert!(matches!(
+        settings::handle_key(key(KeyCode::Char('b')), &state, &mut view),
+        Some(Action::RollbackUpdate)
+    ));
+    assert!(matches!(
+        settings::handle_key(key(KeyCode::Char('c')), &state, &mut view),
+        Some(Action::CheckUpdates)
+    ));
+
     state.update_state = UpdateViewState::AfterUpdate {
         version: "0.9.0".into(),
         notes: "   ".into(),
@@ -159,7 +188,7 @@ fn settings_appearance_swatches_updates_account_signout_and_technical_isolation(
     let no_prev = rs(&state, &mut view, &compact);
     has_all(
         &no_prev,
-        &["See release notes", "Not available"],
+        &["See release notes", "Not available", "[c] Check"],
         "6A no prev",
     );
     assert!(!no_prev.contains("vprevious") && !no_prev.contains("[b]"));
@@ -170,6 +199,10 @@ fn settings_appearance_swatches_updates_account_signout_and_technical_isolation(
         &["Clear cache", "Open data folder"],
         "6A storage",
     );
+    assert!(matches!(
+        settings::handle_key(key(KeyCode::Char('c')), &state, &mut view),
+        Some(Action::ClearCache)
+    ));
     assert!(matches!(
         settings::handle_key(key(KeyCode::Char('o')), &state, &mut view),
         Some(Action::OpenExternal(p)) if p.contains("tgtrunk")

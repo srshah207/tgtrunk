@@ -44,7 +44,9 @@ pub(super) fn updates_action(u: &UpdateViewState, kc: KeyCode) -> Option<Action>
     use UpdateViewState as U;
     match (u, kc) {
         (U::Available(_), KeyCode::Char('u') | KeyCode::Enter) => Some(Action::StartUpdate),
-        (U::Idle | U::Error(_), KeyCode::Char('c') | KeyCode::Enter) => Some(Action::CheckUpdates),
+        (U::Idle | U::Error(_) | U::AfterUpdate { .. }, KeyCode::Char('c') | KeyCode::Enter) => {
+            Some(Action::CheckUpdates)
+        }
         (
             U::AfterUpdate {
                 previous_version: Some(_),

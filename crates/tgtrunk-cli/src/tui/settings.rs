@@ -86,10 +86,24 @@ pub fn render(
     f.render_widget(Block::default().style(Style::default().bg(t.base)), area);
     let rows = Layout::vertical([C::Length(1), C::Min(3), C::Length(1)]).split(area);
     render_top_bar(f, rows[0], state, t);
-    let hints: &[(&str, &str)] = match state.settings_category {
-        Sc::Appearance => &[("←/→", "Change"), ("r", "Reset"), ("Esc", "Back")],
-        Sc::Storage => &[("c", "Clear"), ("o", "Open data folder"), ("Esc", "Back")],
-        Sc::Updates => &[("u", "Update"), ("c", "Check"), ("Esc", "Back")],
+    let hints: &[(&str, &str)] = match (state.settings_category, &state.update_state) {
+        (Sc::Appearance, _) => &[("←/→", "Change"), ("r", "Reset"), ("Esc", "Back")],
+        (Sc::Storage, _) => &[("c", "Clear"), ("o", "Open data folder"), ("Esc", "Back")],
+        (Sc::Updates, super::state::UpdateViewState::Available(_)) => {
+            &[("u", "Update"), ("Esc", "Back")]
+        }
+        (
+            Sc::Updates,
+            super::state::UpdateViewState::AfterUpdate {
+                previous_version: Some(_),
+                ..
+            },
+        ) => &[("b", "Rollback"), ("c", "Check"), ("Esc", "Back")],
+        (
+            Sc::Updates,
+            super::state::UpdateViewState::Checking | super::state::UpdateViewState::Updating,
+        ) => &[("Esc", "Back")],
+        (Sc::Updates, _) => &[("c", "Check"), ("Esc", "Back")],
         _ => &[("Tab", "Category"), ("Esc", "Back")],
     };
     let cat_w = 16_u16.min(rows[1].width / 3).max(12);
