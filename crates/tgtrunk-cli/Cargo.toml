@@ -17,8 +17,9 @@ workspace = true
 anyhow.workspace = true
 clap.workspace = true
 cliclack.workspace = true
-crossterm.workspace = true
+crossterm = { workspace = true, features = ["event-stream"] }
 directories.workspace = true
+futures-core = "0.3"
 hex.workspace = true
 indicatif.workspace = true
 opaline.workspace = true
