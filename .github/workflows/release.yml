@@ -176,14 +176,15 @@ jobs:
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: |
           set -euo pipefail
+          umask 077
           if [ -z "${MINISIGN_PRIVATE_KEY}" ] || [ -z "${MINISIGN_PASSWORD}" ]; then
             echo "error: MINISIGN_PRIVATE_KEY and MINISIGN_PASSWORD secrets must be configured for releases" >&2
             exit 1
           fi
-          KEY_FILE=$(mktemp)
+          KEY_FILE="${RUNNER_TEMP}/tgtrunk-minisign.key"
           trap 'rm -f "$KEY_FILE"' EXIT
-          chmod 600 "$KEY_FILE"
           printf '%s\n' "${MINISIGN_PRIVATE_KEY}" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
           # Minisign 2.0+ defaults to SLH-DSA; require Ed25519 ("ED") with -E when supported.
           SIG_ARGS=(-S -s "$KEY_FILE" -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig -t "tag:${GITHUB_REF_NAME}")
           if minisign -h 2>&1 | grep -- '-E' >/dev/null; then
@@ -191,6 +192,9 @@ jobs:
           fi
           printf '%s\n' "${MINISIGN_PASSWORD}" | minisign "${SIG_ARGS[@]}"
           test -s SHA256SUMS.txt.minisig
+      - name: Scrub temporary Minisign key file
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/tgtrunk-minisign.key"
       - name: Verify signature against committed Ed25519 public key (secret-free)
         working-directory: release-assets
         run: |

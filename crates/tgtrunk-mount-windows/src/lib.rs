@@ -7,7 +7,107 @@ pub use context_menu::build_hkcu_open_menu_entries;
 pub use desktop_ini::write_root_desktop_ini;
 
 use std::collections::HashMap;
-use tgtrunk_model::{HydrationState, NodeId, RelPath, VirtualMountEntry};
+use std::sync::Arc;
+use tgtrunk_model::{HydrationState, NodeId, RelPath, TgTrunkError, VirtualMountEntry};
+
+/// Streams one bounded chunk at `offset` into `dst` (never buffers whole files in RAM).
+pub type HydrationCallback =
+    Arc<dyn Fn(NodeId, u64, &mut [u8]) -> Result<usize, TgTrunkError> + Send + Sync>;
+
+/// Notified when Explorer cancels an in-flight `FETCH_DATA` request for `node_id`.
+pub type CancelCallback = Arc<dyn Fn(NodeId) + Send + Sync>;
+
+/// Policy gate invoked synchronously before Explorer deletes a file placeholder.
+pub type DeleteCallback = Arc<dyn Fn(NodeId) -> Result<(), TgTrunkError> + Send + Sync>;
+
+/// Policy gate invoked synchronously before Explorer deletes a nested directory placeholder.
+pub type DirDeleteCallback = Arc<dyn Fn(&str) -> Result<(), TgTrunkError> + Send + Sync>;
+
+/// Policy gate invoked synchronously before Explorer renames/moves a file placeholder.
+pub type RenameCallback = Arc<dyn Fn(NodeId, &str) -> Result<(), TgTrunkError> + Send + Sync>;
+
+/// Policy gate invoked synchronously before Explorer renames/moves a nested directory placeholder.
+pub type DirRenameCallback = Arc<dyn Fn(&str, &str) -> Result<(), TgTrunkError> + Send + Sync>;
+
+/// Classification of a CFAPI `file_blob` so directory placeholders never bypass policy callbacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaceholderBlobKind<'a> {
+    FileNode(NodeId),
+    ChannelRootDir(&'a str),
+    NestedSubdir(&'a str),
+    Unknown,
+}
+
+/// Cross-OS verdict for CFAPI delete/rename policy checks (unit-testable on every OS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaceholderPolicyVerdict {
+    Allow,
+    DenyAccess,
+    DenyUnsupported,
+}
+
+/// Classifies a placeholder blob as a file `NodeId`, channel-root directory, nested subdir, or unknown.
+pub fn classify_placeholder_blob(blob: &[u8]) -> PlaceholderBlobKind<'_> {
+    let Ok(raw) = std::str::from_utf8(blob) else {
+        return PlaceholderBlobKind::Unknown;
+    };
+    if raw.is_empty() {
+        return PlaceholderBlobKind::Unknown;
+    }
+    if let Ok(node_id) = raw.parse::<NodeId>() {
+        return PlaceholderBlobKind::FileNode(node_id);
+    }
+    if raw.contains('/') || raw.contains('\\') {
+        PlaceholderBlobKind::NestedSubdir(raw)
+    } else {
+        PlaceholderBlobKind::ChannelRootDir(raw)
+    }
+}
+
+/// Evaluates delete policy for both file and directory placeholder blobs (fails closed on subdirs).
+pub fn decide_delete_verdict(
+    blob: &[u8],
+    is_dir: bool,
+    on_file: Option<&DeleteCallback>,
+    on_dir: Option<&DirDeleteCallback>,
+) -> PlaceholderPolicyVerdict {
+    match classify_placeholder_blob(blob) {
+        PlaceholderBlobKind::FileNode(node_id) => match on_file {
+            Some(cb) if cb(node_id).is_err() => PlaceholderPolicyVerdict::DenyAccess,
+            _ => PlaceholderPolicyVerdict::Allow,
+        },
+        PlaceholderBlobKind::ChannelRootDir(_) => PlaceholderPolicyVerdict::DenyAccess,
+        PlaceholderBlobKind::NestedSubdir(rel_dir) => match on_dir {
+            Some(cb) if cb(rel_dir).is_ok() => PlaceholderPolicyVerdict::Allow,
+            _ => PlaceholderPolicyVerdict::DenyAccess,
+        },
+        PlaceholderBlobKind::Unknown if is_dir => PlaceholderPolicyVerdict::DenyAccess,
+        PlaceholderBlobKind::Unknown => PlaceholderPolicyVerdict::Allow,
+    }
+}
+
+/// Evaluates rename policy for both file and directory placeholder blobs (fails closed on subdirs).
+pub fn decide_rename_verdict(
+    blob: &[u8],
+    is_dir: bool,
+    target: &str,
+    on_file: Option<&RenameCallback>,
+    on_dir: Option<&DirRenameCallback>,
+) -> PlaceholderPolicyVerdict {
+    match classify_placeholder_blob(blob) {
+        PlaceholderBlobKind::FileNode(node_id) => match on_file {
+            Some(cb) if cb(node_id, target).is_err() => PlaceholderPolicyVerdict::DenyUnsupported,
+            _ => PlaceholderPolicyVerdict::Allow,
+        },
+        PlaceholderBlobKind::ChannelRootDir(_) => PlaceholderPolicyVerdict::DenyUnsupported,
+        PlaceholderBlobKind::NestedSubdir(rel_dir) => match on_dir {
+            Some(cb) if cb(rel_dir, target).is_ok() => PlaceholderPolicyVerdict::Allow,
+            _ => PlaceholderPolicyVerdict::DenyUnsupported,
+        },
+        PlaceholderBlobKind::Unknown if is_dir => PlaceholderPolicyVerdict::DenyUnsupported,
+        PlaceholderBlobKind::Unknown => PlaceholderPolicyVerdict::Allow,
+    }
+}
 
 /// Snapshot of one published placeholder used to skip unchanged entries and avoid `Box::leak`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,7 +192,7 @@ pub fn diff_published_entries<'a>(
 mod imp {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use async_trait::async_trait;
     use cloud_filter::error::{CResult, CloudErrorKind};
@@ -117,24 +217,18 @@ mod imp {
     const CFAPI_CHUNK_BYTES: usize = 256 * 1024;
     const PROGRESS_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(8);
 
-    /// Streams one bounded chunk at `offset` into `dst` (never buffers whole files in RAM).
-    pub type HydrationCallback =
-        Arc<dyn Fn(NodeId, u64, &mut [u8]) -> Result<usize, TgTrunkError> + Send + Sync>;
-
-    /// Notified when Explorer cancels an in-flight `FETCH_DATA` request for `node_id`.
-    pub type CancelCallback = Arc<dyn Fn(NodeId) + Send + Sync>;
-
-    /// Policy gate invoked synchronously before Explorer deletes a placeholder.
-    pub type DeleteCallback = Arc<dyn Fn(NodeId) -> Result<(), TgTrunkError> + Send + Sync>;
-
-    /// Policy gate invoked synchronously before Explorer renames/moves a placeholder.
-    pub type RenameCallback = Arc<dyn Fn(NodeId, &str) -> Result<(), TgTrunkError> + Send + Sync>;
+    use super::{
+        CancelCallback, DeleteCallback, DirDeleteCallback, DirRenameCallback, HydrationCallback,
+        PlaceholderPolicyVerdict, RenameCallback, decide_delete_verdict, decide_rename_verdict,
+    };
 
     struct CfSyncFilter {
         fetch: Option<HydrationCallback>,
         cancel: Option<CancelCallback>,
         delete: Option<DeleteCallback>,
+        dir_delete: Option<DirDeleteCallback>,
         rename: Option<RenameCallback>,
+        dir_rename: Option<DirRenameCallback>,
     }
 
     impl SyncFilter for CfSyncFilter {
@@ -218,12 +312,12 @@ mod imp {
             ticket: ticket::Delete,
             info: info::Delete,
         ) -> CResult<()> {
-            if info.is_directory() && is_channel_root_dir_blob(request.file_blob()) {
-                return Err(CloudErrorKind::AccessDenied);
-            }
-            if let (Some(on_delete), Some(node_id)) =
-                (&self.delete, parse_node_blob(request.file_blob()))
-                && on_delete(node_id).is_err()
+            if decide_delete_verdict(
+                request.file_blob(),
+                info.is_directory(),
+                self.delete.as_ref(),
+                self.dir_delete.as_ref(),
+            ) != PlaceholderPolicyVerdict::Allow
             {
                 // Return Err without ticket.pass() so cloud-filter sends AckDelete(AccessDenied).
                 return Err(CloudErrorKind::AccessDenied);
@@ -237,18 +331,17 @@ mod imp {
             ticket: ticket::Rename,
             info: info::Rename,
         ) -> CResult<()> {
-            // Block channel-root directory renames directly since dir placeholders carry path blobs, not NodeIds.
-            if info.is_directory() && is_channel_root_dir_blob(request.file_blob()) {
-                return Err(CloudErrorKind::NotSupported);
-            }
-            if let (Some(on_rename), Some(node_id)) =
-                (&self.rename, parse_node_blob(request.file_blob()))
+            let target_path = info.target_path();
+            let target = target_path.to_string_lossy();
+            if decide_rename_verdict(
+                request.file_blob(),
+                info.is_directory(),
+                &target,
+                self.rename.as_ref(),
+                self.dir_rename.as_ref(),
+            ) != PlaceholderPolicyVerdict::Allow
             {
-                let target_path = info.target_path();
-                let target = target_path.to_string_lossy();
-                if on_rename(node_id, &target).is_err() {
-                    return Err(CloudErrorKind::NotSupported);
-                }
+                return Err(CloudErrorKind::NotSupported);
             }
             ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
         }
@@ -276,7 +369,9 @@ mod imp {
         fetch: Option<HydrationCallback>,
         cancel: Option<CancelCallback>,
         delete: Option<DeleteCallback>,
+        dir_delete: Option<DirDeleteCallback>,
         rename: Option<RenameCallback>,
+        dir_rename: Option<DirRenameCallback>,
         provider_suffix: String,
     }
 
@@ -287,7 +382,9 @@ mod imp {
                 fetch: None,
                 cancel: None,
                 delete: None,
+                dir_delete: None,
                 rename: None,
+                dir_rename: None,
                 provider_suffix: ACCOUNT_NAME.to_owned(),
             }
         }
@@ -310,15 +407,27 @@ mod imp {
             self
         }
 
-        /// Attaches a policy gate invoked on placeholder delete (`KeepRemote` / `Mirror`).
+        /// Attaches a policy gate invoked on file placeholder delete (`KeepRemote` / `Mirror`).
         pub fn with_delete_callback(mut self, delete: DeleteCallback) -> Self {
             self.delete = Some(delete);
             self
         }
 
-        /// Attaches a policy gate invoked on placeholder rename/move (blocks cross-channel moves).
+        /// Attaches a policy gate invoked on nested directory placeholder delete.
+        pub fn with_dir_delete_callback(mut self, dir_delete: DirDeleteCallback) -> Self {
+            self.dir_delete = Some(dir_delete);
+            self
+        }
+
+        /// Attaches a policy gate invoked on file placeholder rename/move.
         pub fn with_rename_callback(mut self, rename: RenameCallback) -> Self {
             self.rename = Some(rename);
+            self
+        }
+
+        /// Attaches a policy gate invoked on nested directory placeholder rename/move.
+        pub fn with_dir_rename_callback(mut self, dir_rename: DirRenameCallback) -> Self {
+            self.dir_rename = Some(dir_rename);
             self
         }
 
@@ -455,11 +564,9 @@ mod imp {
         raw.parse::<NodeId>().ok()
     }
 
-    fn is_channel_root_dir_blob(blob: &[u8]) -> bool {
-        let Ok(raw) = std::str::from_utf8(blob) else {
-            return false;
-        };
-        !raw.is_empty() && !raw.contains('/') && !raw.contains('\\')
+    fn is_not_found_win_err(err: &impl std::fmt::Display) -> bool {
+        let lower = err.to_string().to_ascii_lowercase();
+        lower.contains("0x80070490") || lower.contains("element not found")
     }
 
     fn win_err(err: impl std::fmt::Display) -> TgTrunkError {
@@ -545,7 +652,7 @@ mod imp {
                 .strip_prefix(mount_root)
                 .unwrap_or(&current)
                 .to_string_lossy()
-                .into_owned();
+                .replace('\\', "/");
             if let Ok(mut ph) = OpenOptions::new().write_access().exclusive().open(&current)
                 && matches!(ph.info(), Ok(None))
                 && let Err(err) = ph.convert_to_placeholder(
@@ -623,7 +730,9 @@ mod imp {
                 fetch: self.fetch.clone(),
                 cancel: self.cancel.clone(),
                 delete: self.delete.clone(),
+                dir_delete: self.dir_delete.clone(),
                 rename: self.rename.clone(),
+                dir_rename: self.dir_rename.clone(),
             };
             let connection = Session::new()
                 .block_implicit_hydration()
@@ -661,17 +770,20 @@ mod imp {
                 let mut guard = self.state.lock().map_err(|_| {
                     TgTrunkError::InvalidState("cfapi state lock poisoned".to_owned())
                 })?;
-                guard.take().map(|mut st| {
-                    st.connection.take();
-                    st.sync_root_id
-                })
+                match guard.take() {
+                    Some(mut st) => {
+                        st.connection.take();
+                        st.sync_root_id
+                    }
+                    None => self.build_sync_root_id()?,
+                }
             };
-            if let Some(id) = sync_root_id
-                && id.is_registered().map_err(win_err)?
-            {
-                id.unregister().map_err(win_err)?;
+            // Always call Unregister directly so a false is_registered() check cannot silently no-op.
+            match sync_root_id.unregister() {
+                Ok(()) => Ok(()),
+                Err(err) if is_not_found_win_err(&err) => Ok(()),
+                Err(err) => Err(win_err(err)),
             }
-            Ok(())
         }
 
         async fn publish_entries(&self, entries: &[VirtualMountEntry]) -> Result<(), TgTrunkError> {
@@ -859,6 +971,4 @@ mod imp {
 
 pub use imp::WindowsCfapiProvider;
 #[cfg(target_os = "windows")]
-pub use imp::{
-    CancelCallback, DeleteCallback, HydrationCallback, RenameCallback, inspect_placeholder_state,
-};
+pub use imp::inspect_placeholder_state;

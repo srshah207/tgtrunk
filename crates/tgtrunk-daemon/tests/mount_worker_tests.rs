@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tgtrunk_daemon::mount_worker::{
-    DrainMountContext, MountFileClassification, MountFolderMaps, MountWritebackState,
-    PlaceholderSyncMarker, build_folder_maps_from_labels, classify_mount_file_change,
-    drain_mount_upload_queue_once, evaluate_mount_rename, resolve_mount_event_target,
+    DrainMountContext, MountFolderMaps, MountWritebackState, PlaceholderSyncMarker,
+    build_folder_maps_from_labels, drain_mount_upload_queue_once, evaluate_mount_rename,
+    resolve_mount_event_target,
 };
 use tgtrunk_engine::mount_state::MountBindingLabel;
 use tgtrunk_engine::writeback::FloodWaitScheduler;
@@ -359,6 +359,7 @@ fn evaluate_mount_rename_allows_same_channel_and_rejects_cross_channel_and_root_
 #[test]
 fn windows_share_mode_zero_catches_file_share_read_active_writer() {
     use std::os::windows::fs::OpenOptionsExt;
+    use tgtrunk_daemon::mount_worker::{MountFileClassification, classify_mount_file_change};
 
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("copying.bin");

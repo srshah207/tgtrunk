@@ -111,6 +111,79 @@ fn published_index_diff_skips_unchanged_and_separates_updates_from_creates() {
     assert_eq!(diff3.to_update[0].node_id, n1);
 }
 
+#[test]
+fn nested_subdir_blobs_never_fall_through_to_allow_on_rename_or_delete() {
+    use std::sync::Arc;
+    use tgtrunk_mount_windows::{
+        DirDeleteCallback, DirRenameCallback, PlaceholderBlobKind, PlaceholderPolicyVerdict,
+        classify_placeholder_blob, decide_delete_verdict, decide_rename_verdict,
+    };
+
+    assert_eq!(
+        classify_placeholder_blob(b"Courses"),
+        PlaceholderBlobKind::ChannelRootDir("Courses")
+    );
+    assert_eq!(
+        classify_placeholder_blob(b"Courses/2026"),
+        PlaceholderBlobKind::NestedSubdir("Courses/2026")
+    );
+    assert_eq!(
+        classify_placeholder_blob(br"Courses\2026"),
+        PlaceholderBlobKind::NestedSubdir(r"Courses\2026")
+    );
+
+    // Without dir callbacks, nested subdirs MUST fail closed instead of silently passing.
+    assert_eq!(
+        decide_rename_verdict(b"Courses/2026", true, r"X:\Other\2026", None, None),
+        PlaceholderPolicyVerdict::DenyUnsupported
+    );
+    assert_eq!(
+        decide_delete_verdict(b"Courses/2026", true, None, None),
+        PlaceholderPolicyVerdict::DenyAccess
+    );
+
+    // With dir callbacks, decisions delegate strictly to the callback result.
+    let dir_rename: DirRenameCallback = Arc::new(|src, dst| {
+        if src == "Courses/2026" && dst.contains("Courses") {
+            Ok(())
+        } else {
+            Err(tgtrunk_model::TgTrunkError::InvalidState(
+                "cross".to_owned(),
+            ))
+        }
+    });
+    assert_eq!(
+        decide_rename_verdict(
+            b"Courses/2026",
+            true,
+            r"X:\TgTrunk\Courses\2027",
+            None,
+            Some(&dir_rename)
+        ),
+        PlaceholderPolicyVerdict::Allow
+    );
+    assert_eq!(
+        decide_rename_verdict(
+            b"Courses/2026",
+            true,
+            r"X:\TgTrunk\Photos\2026",
+            None,
+            Some(&dir_rename)
+        ),
+        PlaceholderPolicyVerdict::DenyUnsupported
+    );
+
+    let dir_delete: DirDeleteCallback = Arc::new(|_src| {
+        Err(tgtrunk_model::TgTrunkError::InvalidState(
+            "guard".to_owned(),
+        ))
+    });
+    assert_eq!(
+        decide_delete_verdict(b"Courses/2026", true, None, Some(&dir_delete)),
+        PlaceholderPolicyVerdict::DenyAccess
+    );
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 #[ignore = "registers a real Windows CFAPI sync root in a temp directory; set TGTRUNK_RUN_LIVE_CFAPI=1"]
@@ -158,9 +231,11 @@ fn smoke_register_placeholder_and_disconnect_keeps_placeholder() {
     let allow_delete = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let allow_delete_cb = std::sync::Arc::clone(&allow_delete);
     let root_for_rename = root.clone();
+    let root_for_dir_rename = root.clone();
+    let smoke_account = format!("smoke-{}", NodeId::new());
     let provider = std::sync::Arc::new(
         WindowsCfapiProvider::new()
-            .with_account_name(format!("smoke-{}", NodeId::new()))
+            .with_account_name(smoke_account.clone())
             .with_hydration_callback(std::sync::Arc::new(move |_id, offset, dst| {
                 let start = usize::try_from(offset)
                     .unwrap_or(payload_clone.len())
@@ -194,6 +269,26 @@ fn smoke_register_placeholder_and_disconnect_keeps_placeholder() {
                 if !folder.eq_ignore_ascii_case("Courses") || inner.is_empty() {
                     return Err(tgtrunk_model::TgTrunkError::InvalidState(
                         "cross-channel move blocked".to_owned(),
+                    ));
+                }
+                Ok(())
+            }))
+            .with_dir_rename_callback(std::sync::Arc::new(move |_src_dir, target| {
+                let target_path = Path::new(target);
+                let Ok(rel) = target_path.strip_prefix(&root_for_dir_rename) else {
+                    return Err(tgtrunk_model::TgTrunkError::InvalidState(
+                        "outside mount root".to_owned(),
+                    ));
+                };
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                let Some((folder, inner)) = rel_str.split_once('/') else {
+                    return Err(tgtrunk_model::TgTrunkError::InvalidState(
+                        "channel root target blocked".to_owned(),
+                    ));
+                };
+                if !folder.eq_ignore_ascii_case("Courses") || inner.is_empty() {
+                    return Err(tgtrunk_model::TgTrunkError::InvalidState(
+                        "cross-channel subdir move blocked".to_owned(),
                     ));
                 }
                 Ok(())
@@ -369,6 +464,25 @@ fn smoke_register_placeholder_and_disconnect_keeps_placeholder() {
             "channel-root folder rename must be rejected cleanly"
         );
 
+        let subdir_cross_dst = other_dir.join("2026");
+        let _move_subdir_cross = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "Move-Item -LiteralPath '{}' -Destination '{}' -ErrorAction SilentlyContinue",
+                    root.join("Courses").join("2026").display(),
+                    subdir_cross_dst.display()
+                ),
+            ])
+            .status()
+            .expect("spawn nested subdir cross-channel Move-Item");
+        assert!(
+            root.join("Courses").join("2026").exists() && !subdir_cross_dst.exists(),
+            "nested subdir cross-channel move must be rejected cleanly"
+        );
+
         // Automated live NOTIFY_DELETE checks (blocked by guard, then allowed via KeepRemote).
         let _del_blocked = Command::new("powershell")
             .args([
@@ -409,6 +523,24 @@ fn smoke_register_placeholder_and_disconnect_keeps_placeholder() {
         assert!(placeholder.exists());
         provider.unregister_root().await.expect("unregister");
         guard.active = false;
+
+        // Hard proof: SyncRootManager must NOT retain this smoke key after unregister_root().
+        let check = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "$k = @(Get-ChildItem 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager' -ErrorAction SilentlyContinue | Where-Object {{ $_.PSChildName -like '*{smoke_account}*' }}); if ($k.Count -gt 0) {{ Write-Output ($k.PSChildName -join ','); exit 2 }} else {{ exit 0 }}"
+                ),
+            ])
+            .output()
+            .expect("verify SyncRootManager post-unregister");
+        assert!(
+            check.status.success(),
+            "unregister_root() left key registered in SyncRootManager: {}",
+            String::from_utf8_lossy(&check.stdout)
+        );
     });
     drop(guard);
 }

@@ -689,12 +689,71 @@ impl CoordinatorDaemonBackend {
                         }
                         Ok(())
                     });
+                let backend_dir_del = self.clone();
+                let dir_delete_cb: tgtrunk_mount_windows::DirDeleteCallback =
+                    Arc::new(move |rel_dir| {
+                        let maps =
+                            crate::mount_worker::build_mount_folder_maps(&backend_dir_del.ws)?;
+                        let normalized = rel_dir.replace('\\', "/");
+                        let Some((folder, inner)) = normalized.split_once('/') else {
+                            return Err(TgTrunkError::InvalidState(
+                                "channel root directory delete blocked".to_owned(),
+                            ));
+                        };
+                        let Some(&bid) = maps.folder_to_binding.get(&folder.to_lowercase()) else {
+                            return Err(TgTrunkError::InvalidState(
+                                "unmapped directory delete blocked".to_owned(),
+                            ));
+                        };
+                        let prefix = format!("{inner}/");
+                        let files = backend_dir_del.ws.binding_store(bid).list_synced_files()?;
+                        for file in files {
+                            let path_str = file.rel_path.as_str();
+                            if path_str == inner || path_str.starts_with(&prefix) {
+                                backend_dir_del.delete_virtual_node(bid, file.node_id)?;
+                            }
+                        }
+                        Ok(())
+                    });
+                let backend_dir_ren = self.clone();
+                let dir_rename_root = home.clone();
+                let dir_rename_cb: tgtrunk_mount_windows::DirRenameCallback =
+                    Arc::new(move |rel_dir, target| {
+                        let maps =
+                            crate::mount_worker::build_mount_folder_maps(&backend_dir_ren.ws)?;
+                        let normalized = rel_dir.replace('\\', "/");
+                        let Some((folder, inner)) = normalized.split_once('/') else {
+                            return Err(TgTrunkError::InvalidState(
+                                "channel root directory rename blocked".to_owned(),
+                            ));
+                        };
+                        let Some(&source_bid) = maps.folder_to_binding.get(&folder.to_lowercase())
+                        else {
+                            return Err(TgTrunkError::InvalidState(
+                                "unmapped directory rename blocked".to_owned(),
+                            ));
+                        };
+                        let old_rel = RelPath::parse(inner)?;
+                        let new_rel = crate::mount_worker::evaluate_mount_rename(
+                            &dir_rename_root,
+                            source_bid,
+                            Path::new(target),
+                            &maps,
+                            true,
+                        )?;
+                        backend_dir_ren
+                            .ws
+                            .rename_virtual_subtree(source_bid, None, &old_rel, &new_rel)?;
+                        Ok(())
+                    });
                 let cfapi = Arc::new(
                     tgtrunk_mount_windows::WindowsCfapiProvider::new()
                         .with_hydration_callback(fetch)
                         .with_cancel_callback(cancel_cb)
                         .with_delete_callback(delete_cb)
-                        .with_rename_callback(rename_cb),
+                        .with_dir_delete_callback(dir_delete_cb)
+                        .with_rename_callback(rename_cb)
+                        .with_dir_rename_callback(dir_rename_cb),
                 );
                 win_cfapi_handle = Some(Arc::clone(&cfapi));
                 Some(cfapi as Arc<dyn VirtualDriveProvider>)
