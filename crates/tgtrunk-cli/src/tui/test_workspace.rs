@@ -222,9 +222,10 @@ fn workspace_inspector_transfers_context_menu_and_shortcuts_work() {
         &state,
         &mut ws,
     );
-    assert_eq!(ws.overlay, WorkspaceOverlay::Transfers);
+    assert_eq!(ws.scope, WorkspaceScope::LiveSync);
     let xfer = render_ws(120, 32, &state, &mut ws);
-    assert!(xfer.contains("Transfers") && xfer.contains("Mockup-v3.png"));
+    assert!(xfer.contains("Live Sync") && xfer.contains("Sync All"));
+    ws.push_scope(WorkspaceScope::Home);
 
     let _ = workspace::handle_key(
         KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),

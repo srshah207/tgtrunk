@@ -6,8 +6,10 @@ use std::time::Instant;
 
 use tgtrunk_model::{
     AccountInfo, BindingId, BindingStatus, ChannelId, MessageId, NodeId, RelPath, Sha256Hex,
-    ThemeAccent, ThemeBase, UiCorners, UiDensity, UiPreferences, strip_verbatim_prefix,
+    SyncMode, ThemeAccent, ThemeBase, UiCorners, UiDensity, UiPreferences, strip_verbatim_prefix,
 };
+
+use super::transfers::TransferTracker;
 
 use crate::release_updater::AvailableRelease;
 
@@ -152,6 +154,28 @@ pub enum ConnectionStatus {
     },
 }
 
+/// Extended UI toggles not stored in SQLite `0004` (avoids colliding with backend migrations).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraUiPrefs {
+    pub pause_on_metered: bool,
+    pub notify_on_complete: bool,
+    pub warn_over_2gb: bool,
+    pub smooth_animations: bool,
+    pub default_sync_mode: SyncMode,
+}
+
+impl Default for ExtraUiPrefs {
+    fn default() -> Self {
+        Self {
+            pause_on_metered: false,
+            notify_on_complete: true,
+            warn_over_2gb: true,
+            smooth_animations: true,
+            default_sync_mode: SyncMode::Mirror,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)] // Remaining screen fields consumed in Tasks 9-11.
 pub struct AppState {
@@ -162,9 +186,11 @@ pub struct AppState {
     pub show_help: bool,
     pub show_technical_info: bool,
     pub preferences: UiPreferences,
+    pub extra_prefs: ExtraUiPrefs,
     pub bindings: Vec<BindingStatus>,
     pub file_rows: Vec<FileRow>,
     pub active_transfers: BTreeMap<(BindingId, String), ActivityItem>,
+    pub transfers: TransferTracker,
     pub timeline: VecDeque<TimelineEntry>,
     pub warnings: VecDeque<String>,
     pub account_info: Option<AccountInfo>,
@@ -192,11 +218,14 @@ impl AppState {
             },
             ConnectionStatus::Connecting => ConnectionStatus::Connecting,
             ConnectionStatus::Synced | ConnectionStatus::Syncing { .. } => {
-                let active_files = self.active_transfers.len();
+                let active_files = self
+                    .active_transfers
+                    .len()
+                    .max(self.transfers.in_progress_items().len());
                 if active_files > 0 || self.bindings.iter().any(|s| s.sync_in_flight) {
                     ConnectionStatus::Syncing {
                         active_files,
-                        speed_bps: 0,
+                        speed_bps: self.transfers.total_speed_bps(),
                     }
                 } else {
                     ConnectionStatus::Synced

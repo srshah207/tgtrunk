@@ -7,14 +7,16 @@ use std::time::Instant;
 use crossterm::event::{KeyEvent, MouseEvent};
 use ratatui::layout::{Position, Rect};
 use tgtrunk_model::{
-    AccountInfo, BindingEvent, BindingId, BindingStatus, NodeId, SyncEvent, SyncSide, ThemeAccent,
-    ThemeBase, UiCorners, UiDensity, UiPreferences,
+    AccountInfo, BindingEvent, BindingId, BindingStatus, BindingUpdate, NodeId, SyncEvent,
+    SyncSide, ThemeAccent, ThemeBase, UiCorners, UiDensity, UiPreferences,
 };
 
 use super::state::{
     ActiveScreen, ActivityItem, AppState, MAX_EVENTS, MAX_WARNINGS, SettingsCategory,
     TimelineEntry, TimelineTone, UpdateViewState,
 };
+use super::transfers::{ActiveTransfer, TransferDirection, TransferPhase};
+use super::workspace::leaf_folder_name;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)] // Remaining targets wired in Tasks 9-10.
@@ -97,6 +99,17 @@ pub enum Action {
     OpenQuickLook,
     OpenCreateChannel,
     OpenSyncSettings(BindingId),
+    UpdateBinding(Box<BindingUpdate>),
+    ToggleExtraPref(&'static str),
+    OpenSkippedFiles,
+    OpenLiveSync,
+    OpenLogFolder,
+    CopyDiagnostics,
+    TransferTogglePause(usize),
+    TransferCancelInProg(usize),
+    TransferCancelQueued(usize),
+    TransferRetry(usize),
+    TransferClearDone,
     PickFolderForSheet,
     PickFolderForOnboarding,
     PreviewAddSyncChanged,
@@ -152,10 +165,54 @@ impl AppState {
                     });
                 entry.done = *done;
                 entry.total = *total;
+                let (folder_name, remote_subfolder) = self
+                    .bindings
+                    .iter()
+                    .find(|s| s.binding.binding_id == id)
+                    .map_or_else(
+                        || ("Folder".to_owned(), "/".to_owned()),
+                        |s| {
+                            (
+                                leaf_folder_name(s.binding.local_root.as_deref()),
+                                s.binding
+                                    .remote_prefix
+                                    .as_ref()
+                                    .map_or_else(|| "/".to_owned(), |p| format!("/{p}")),
+                            )
+                        },
+                    );
+                let file_name = rel_path
+                    .as_str()
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(rel_path.as_str())
+                    .to_owned();
+                let local_path = entry.local_root.join(rel_path.as_str());
+                self.transfers.record_progress(
+                    ActiveTransfer {
+                        id: ActiveTransfer::key(id, rel_path.as_str()),
+                        binding_id: id,
+                        file_name,
+                        local_path,
+                        folder_name,
+                        channel_title: entry.channel_title.clone(),
+                        remote_subfolder,
+                        direction: TransferDirection::Upload,
+                        phase: TransferPhase::Uploading,
+                        bytes_done: *done,
+                        bytes_total: *total,
+                        speed_bps: 0,
+                        eta_secs: None,
+                        error_reason: None,
+                    },
+                    Instant::now(),
+                );
             }
             SyncEvent::Uploaded { rel_path, .. } => {
                 self.active_transfers
                     .remove(&(id, rel_path.as_str().to_owned()));
+                self.transfers
+                    .mark_completed(&ActiveTransfer::key(id, rel_path.as_str()));
                 self.push_log(
                     format!("uploaded {rel_path}"),
                     TimelineTone::Ok,
@@ -166,6 +223,8 @@ impl AppState {
             SyncEvent::Downloaded { rel_path, .. } => {
                 self.active_transfers
                     .remove(&(id, rel_path.as_str().to_owned()));
+                self.transfers
+                    .mark_completed(&ActiveTransfer::key(id, rel_path.as_str()));
                 self.push_log(
                     format!("downloaded {rel_path}"),
                     TimelineTone::Ok,
@@ -174,6 +233,28 @@ impl AppState {
                 );
             }
             SyncEvent::Skipped { rel_path, reason } => {
+                let file_name = rel_path
+                    .as_str()
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(rel_path.as_str())
+                    .to_owned();
+                self.transfers.mark_issue(ActiveTransfer {
+                    id: ActiveTransfer::key(id, rel_path.as_str()),
+                    binding_id: id,
+                    file_name,
+                    local_path: PathBuf::new(),
+                    folder_name: String::new(),
+                    channel_title: String::new(),
+                    remote_subfolder: String::new(),
+                    direction: TransferDirection::Upload,
+                    phase: TransferPhase::SkippedTooLarge,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    speed_bps: 0,
+                    eta_secs: None,
+                    error_reason: Some(reason.clone()),
+                });
                 self.record_warning(format!("skipped {rel_path}: {reason}"), now_unix);
             }
             SyncEvent::Conflict {
@@ -240,6 +321,7 @@ impl AppState {
             s.sync_in_flight = false;
         }
         self.active_transfers.retain(|(id, _), _| *id != binding_id);
+        self.transfers.clear_binding(binding_id);
     }
 
     fn binding_mut(&mut self, id: BindingId) -> Option<&mut BindingStatus> {

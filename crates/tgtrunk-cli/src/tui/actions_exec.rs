@@ -203,10 +203,134 @@ pub async fn dispatch_action(
             views.workspace.open_create_channel_sheet(state);
             state.screen = ActiveScreen::Files;
         }
-        Action::OpenSyncSettings(_bid) => {
-            state.previous_screen = state.screen;
-            state.screen = ActiveScreen::Settings;
-            views.mac_settings_tab = super::settings_macos::MacSettingsTab::SyncRules;
+        Action::OpenSyncSettings(bid) => {
+            let _ = views.workspace.open_sync_settings_sheet(bid, state);
+        }
+        Action::UpdateBinding(update) => {
+            let update = *update;
+            let leaf = state
+                .bindings
+                .iter()
+                .find(|b| b.binding.binding_id == update.binding_id)
+                .map_or_else(
+                    || "folder".to_owned(),
+                    |b| super::workspace::leaf_folder_name(b.binding.local_root.as_deref()),
+                );
+            if let Some(coord) = &ctx.coordinator {
+                backend::spawn_update_binding(Arc::clone(coord), update, leaf, ctx.msg_tx.clone());
+            } else {
+                // Offline/unconnected fallback: update local SQLite and refresh immediately.
+                if let Ok(Some(mut cur)) = ctx.ws.get_binding(update.binding_id) {
+                    cur.sync_mode = update.sync_mode;
+                    cur.delete_policy = update.delete_policy;
+                    cur.remote_prefix = update.remote_prefix;
+                    let _ = ctx.ws.update_binding(&cur);
+                }
+                views.workspace.toasts.push(
+                    format!("Updated sync settings for \"{leaf}\""),
+                    super::toast::ToastTone::Ok,
+                    std::time::Instant::now(),
+                );
+                ctx.schedule_reload();
+            }
+            views.workspace.sync_settings = None;
+            views
+                .workspace
+                .set_overlay(super::workspace::WorkspaceOverlay::None);
+        }
+        Action::ToggleExtraPref(key) => match key {
+            "metered" => state.extra_prefs.pause_on_metered = !state.extra_prefs.pause_on_metered,
+            "notify_done" => {
+                state.extra_prefs.notify_on_complete = !state.extra_prefs.notify_on_complete;
+            }
+            "warn_2gb" => state.extra_prefs.warn_over_2gb = !state.extra_prefs.warn_over_2gb,
+            "animations" => {
+                state.extra_prefs.smooth_animations = !state.extra_prefs.smooth_animations;
+            }
+            "default_mode" => {
+                state.extra_prefs.default_sync_mode = match state.extra_prefs.default_sync_mode {
+                    SyncMode::Mirror => SyncMode::OnDemand,
+                    SyncMode::OnDemand => SyncMode::Mirror,
+                };
+            }
+            _ => {}
+        },
+        Action::OpenSkippedFiles => {
+            state.screen = ActiveScreen::Files;
+            views
+                .workspace
+                .push_scope(super::workspace::WorkspaceScope::Skipped);
+        }
+        Action::OpenLiveSync => {
+            state.screen = ActiveScreen::Files;
+            views
+                .workspace
+                .push_scope(super::workspace::WorkspaceScope::LiveSync);
+        }
+        Action::OpenLogFolder => {
+            let log_dir = ctx.data_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = crate::open_external(&crate::display_path(&log_dir));
+            });
+        }
+        Action::CopyDiagnostics => {
+            use rat_widget::text::clipboard::Clipboard;
+            let clip = rat_widget::text::clipboard::global_clipboard();
+            let diag = format!(
+                "TgTrunk v{}\nTermProfile: {:?}\nBindings: {}\nOS: {}",
+                env!("CARGO_PKG_VERSION"),
+                ctx.theme.color_profile,
+                state.bindings.len(),
+                std::env::consts::OS,
+            );
+            let _ = clip.set_string(&diag);
+            views.workspace.toasts.push(
+                "Copied diagnostics to clipboard",
+                super::toast::ToastTone::Ok,
+                std::time::Instant::now(),
+            );
+        }
+        Action::TransferTogglePause(idx) => {
+            let id = state
+                .transfers
+                .in_progress_items()
+                .get(idx)
+                .map(|x| x.id.clone());
+            if let Some(id) = id {
+                state.transfers.toggle_pause_item(&id);
+            }
+        }
+        Action::TransferCancelInProg(idx) => {
+            let id = state
+                .transfers
+                .in_progress_items()
+                .get(idx)
+                .map(|x| x.id.clone());
+            if let Some(id) = id {
+                state.transfers.cancel_item(&id);
+            }
+        }
+        Action::TransferCancelQueued(idx) => {
+            let id = state
+                .transfers
+                .queued_items()
+                .get(idx)
+                .map(|x| x.id.clone());
+            if let Some(id) = id {
+                state.transfers.cancel_item(&id);
+            }
+        }
+        Action::TransferRetry(idx) => {
+            let id = state.transfers.issues.get(idx).map(|x| x.id.clone());
+            if let Some(id) = id
+                && let Some(bid) = state.transfers.retry_issue(&id)
+                && let Some(c) = &ctx.coordinator
+            {
+                backend::spawn_sync_binding(Arc::clone(c), bid, ctx.msg_tx.clone());
+            }
+        }
+        Action::TransferClearDone => {
+            state.transfers.clear_completed();
         }
         Action::PickFolderForSheet => {
             spawn_native_folder_pick(

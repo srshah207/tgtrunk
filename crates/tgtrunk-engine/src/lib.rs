@@ -11,6 +11,6 @@ pub use coordinator::MultiBindingCoordinator;
 pub use engine::{EngineConfig, EngineStatus, SyncSummary, TgTrunkEngine};
 pub use namespace::{
     BindingNamespacePlan, RootPromotionPlan, disambiguate_leaf_prefix, extract_sanitized_leaf,
-    plan_channel_binding, reparent_root_nodes_under_dir,
+    plan_channel_binding, rename_subtree_in_meta, reparent_root_nodes_under_dir,
 };
 pub use subtree_filter::{SubtreeFilter, SubtreeMetadataStore};

@@ -861,6 +861,15 @@ impl Default for UiPreferences {
     }
 }
 
+/// Live-editable update payload for an existing folder↔channel binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingUpdate {
+    pub binding_id: BindingId,
+    pub sync_mode: SyncMode,
+    pub delete_policy: DeletePolicy,
+    pub remote_prefix: Option<RelPath>,
+}
+
 /// Read-only plan summary shown before starting a new binding's first sync.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DryRunPreview {

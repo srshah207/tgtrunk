@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use tgtrunk_model::{
-    AccountInfo, AppState, BindingEvent, BindingId, BindingStatus, ChannelId, ChannelRecord, Clock,
-    DeletePolicy, DeviceId, DryRunPreview, FileEntry, FileSystem, LocalStore, MessageId,
-    MetadataStore, NodeId, QueueJob, QueueJobId, QueueJobKind, RelPath, ScanResult, Sha256Hex,
-    SyncBinding, SyncEvent, SyncMode, TgTrunkError, Transport, WorkspaceStore,
+    AccountInfo, AppState, BindingEvent, BindingId, BindingStatus, BindingUpdate, ChannelId,
+    ChannelRecord, Clock, DeletePolicy, DeviceId, DryRunPreview, FileEntry, FileSystem, LocalStore,
+    MessageId, MetadataStore, NodeId, QueueJob, QueueJobId, QueueJobKind, RelPath, ScanResult,
+    Sha256Hex, SyncBinding, SyncEvent, SyncMode, TgTrunkError, Transport, WorkspaceStore,
     strip_verbatim_prefix,
 };
 use tgtrunk_sync::{
@@ -26,7 +26,9 @@ use crate::engine::{
     TgTrunkEngine, empty_sha256, is_delta_message, read_and_remove_staged, recv_fs_event,
     sleep_until_opt,
 };
-use crate::namespace::{plan_channel_binding, reparent_root_nodes_under_dir};
+use crate::namespace::{
+    plan_channel_binding, rename_subtree_in_meta, reparent_root_nodes_under_dir,
+};
 use crate::snapshot_protocol::{classify_snapshot_message, plan_recovery_messages};
 use crate::subtree_filter::{SubtreeFilter, SubtreeMetadataStore};
 
@@ -575,6 +577,105 @@ where
         Ok(new_binding)
     }
 
+    /// Updates an existing binding's mode, delete policy, and virtual subfolder without restart.
+    pub async fn update_binding(&self, update: BindingUpdate) -> Result<SyncBinding, TgTrunkError> {
+        let current = self
+            .workspace_store
+            .get_binding(update.binding_id)?
+            .ok_or_else(|| {
+                TgTrunkError::NotFound(format!("binding '{}' not found", update.binding_id))
+            })?;
+        let siblings: Vec<SyncBinding> = self
+            .workspace_store
+            .list_bindings()?
+            .into_iter()
+            .filter(|b| b.channel_id == current.channel_id && b.binding_id != current.binding_id)
+            .collect();
+        if update.remote_prefix.is_none() && !siblings.is_empty() {
+            return Err(TgTrunkError::InvalidState(
+                "subfolder name is required when other folders share this channel".to_owned(),
+            ));
+        }
+        if let Some(req) = update.remote_prefix.as_ref() {
+            let req_norm = req.as_str().trim_matches('/').to_ascii_lowercase();
+            for sib in &siblings {
+                let sib_norm = sib
+                    .remote_prefix
+                    .as_ref()
+                    .map_or("", RelPath::as_str)
+                    .trim_matches('/')
+                    .to_ascii_lowercase();
+                let overlaps = sib_norm.is_empty()
+                    || req_norm == sib_norm
+                    || req_norm
+                        .strip_prefix(&sib_norm)
+                        .is_some_and(|r| r.starts_with('/'))
+                    || sib_norm
+                        .strip_prefix(&req_norm)
+                        .is_some_and(|r| r.starts_with('/'));
+                if overlaps {
+                    return Err(TgTrunkError::InvalidState(format!(
+                        "channel subtree '/{req}' overlaps existing binding subtree '/{sib_norm}'"
+                    )));
+                }
+            }
+        }
+
+        let prefix_changed = current.remote_prefix != update.remote_prefix;
+        let switched_to_mirror =
+            current.sync_mode == SyncMode::OnDemand && update.sync_mode == SyncMode::Mirror;
+        let promoted_bytes = if prefix_changed {
+            let meta = self.load_readonly_channel_meta(current.channel_id).await?;
+            if let Some(pending) = self
+                .workspace_store
+                .load_channel_pending_meta(current.channel_id)?
+            {
+                meta.import_bytes(&pending)?;
+            }
+            let _ = rename_subtree_in_meta(
+                &*meta,
+                current.remote_prefix.as_ref(),
+                update.remote_prefix.as_ref(),
+            )?;
+            Some(meta.export_snapshot()?)
+        } else {
+            None
+        };
+
+        let mut updated = current;
+        updated.sync_mode = update.sync_mode;
+        updated.delete_policy = update.delete_policy;
+        updated.remote_prefix = update.remote_prefix;
+        {
+            // Lock order strictly matches `remove_binding`: bindings -> channels.
+            let mut runtimes = self.lock_bindings()?;
+            let channels = self.lock_channels()?;
+            if let Some(bytes) = &promoted_bytes {
+                self.workspace_store
+                    .save_channel_pending_meta(updated.channel_id, bytes)?;
+                if let Some(session) = channels.get(&updated.channel_id) {
+                    session.meta.import_bytes(bytes)?;
+                }
+            }
+            self.workspace_store.update_binding(&updated)?;
+            if prefix_changed {
+                if let Some(mut rt) = runtimes.remove(&updated.binding_id)
+                    && let Some(cancel) = rt.watch_cancel.take()
+                {
+                    cancel.cancel();
+                }
+            } else if let Some(runtime) = runtimes.get(&updated.binding_id) {
+                runtime
+                    .engine
+                    .set_policy(updated.sync_mode, updated.delete_policy)?;
+            }
+        }
+        if switched_to_mirror {
+            self.watch_reload.notify_one();
+        }
+        Ok(updated)
+    }
+
     /// Updates `sync_mode`/`delete_policy` while preserving `local_dismissed_nodes`.
     pub fn update_binding_rules(
         &self,
@@ -1090,47 +1191,30 @@ where
     }
 }
 
+const MAX_PREVIEW_FILES: usize = 25_000;
+
 async fn scan_local_for_preview(
     fs: Arc<dyn FileSystem>,
     size_limit: u64,
 ) -> Result<LocalState, TgTrunkError> {
-    let scan = fs.scan()?;
-    let zero_hash = empty_sha256()?;
+    // INVARIANT: Preview is strictly metadata-only (zero file reads/hashing) so 1+ GiB folders return in < 20 ms.
+    let scan = tokio::task::spawn_blocking(move || fs.scan())
+        .await
+        .map_err(|err| TgTrunkError::Filesystem(format!("preview scan panicked: {err}")))??;
+    let placeholder_hash = empty_sha256()?;
     let mut dirs = Vec::new();
     let mut files = Vec::new();
-    for entry in scan.entries {
+    for entry in scan.entries.into_iter().take(MAX_PREVIEW_FILES) {
         if entry.is_dir {
             dirs.push(entry.rel_path);
             continue;
         }
-        if entry.size == 0 {
-            files.push(LocalFileInput {
-                rel_path: entry.rel_path,
-                size: 0,
-                mtime: entry.mtime,
-                sha256: Some(zero_hash.clone()),
-            });
-            continue;
-        }
-        if entry.size > size_limit {
-            files.push(LocalFileInput {
-                rel_path: entry.rel_path,
-                size: entry.size,
-                mtime: entry.mtime,
-                sha256: None,
-            });
-            continue;
-        }
-        let fs_for_hash = Arc::clone(&fs);
-        let rel_for_hash = entry.rel_path.clone();
-        let digest = tokio::task::spawn_blocking(move || fs_for_hash.sha256_file(&rel_for_hash))
-            .await
-            .map_err(|err| TgTrunkError::Filesystem(format!("preview hash panicked: {err}")))??;
+        let sha256 = (entry.size <= size_limit).then(|| placeholder_hash.clone());
         files.push(LocalFileInput {
             rel_path: entry.rel_path,
             size: entry.size,
             mtime: entry.mtime,
-            sha256: Some(digest),
+            sha256,
         });
     }
     Ok(LocalState {

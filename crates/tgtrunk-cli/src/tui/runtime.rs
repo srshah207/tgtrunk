@@ -244,7 +244,6 @@ pub fn build_file_rows(ws: &SqliteWorkspaceStore, statuses: &[BindingStatus]) ->
     for st in statuses {
         let bs = ws.binding_store(st.binding.binding_id);
         let skipped = bs.list_os_skipped().unwrap_or_default();
-        let pending_len = bs.list_pending_jobs().map_or(0, |j| j.len());
         let Ok(files) = bs.list_synced_files() else {
             continue;
         };
@@ -256,10 +255,9 @@ pub fn build_file_rows(ws: &SqliteWorkspaceStore, statuses: &[BindingStatus]) ->
                     .local_root
                     .as_ref()
                     .is_some_and(|root| root.join(f.rel_path.as_str()).exists());
+            // INVARIANT: Never stamp aggregate binding pending_jobs ("24 left") onto file rows.
             let status = if skipped.contains(&f.node_id) {
                 FileStatusKind::Skipped
-            } else if st.sync_in_flight && pending_len > 0 {
-                FileStatusKind::Pending(pending_len)
             } else if local_missing {
                 FileStatusKind::Cloud
             } else {
@@ -349,6 +347,24 @@ pub fn render_screen(
                 &mut views.mac_settings_hits,
                 theme,
             );
+            if let Some(sheet) = views.workspace.sync_settings.as_mut() {
+                let bid = sheet.binding_id;
+                let ch = super::sync_settings_sheet::render(
+                    frame,
+                    area,
+                    sheet,
+                    &state.bindings,
+                    views
+                        .workspace
+                        .modals
+                        .is_close_hovered(super::modal_host::ModalKind::SyncSettingsRow(bid)),
+                    theme,
+                );
+                views
+                    .workspace
+                    .modals
+                    .set_chrome(super::modal_host::ModalKind::SyncSettingsRow(bid), ch);
+            }
         }
     }
     if let Some((idx, ref content)) = views.quick_look

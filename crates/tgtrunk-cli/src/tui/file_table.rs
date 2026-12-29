@@ -15,6 +15,7 @@ use ratatui::widgets::Widget;
 
 use super::state::{FileRow, FileStatusKind};
 use super::theme::ThemeTokens;
+use super::transfers::{ActiveTransfer, FileSyncStatus, resolve_file_status};
 use super::widgets::{format_relative_age, truncate_text};
 
 pub const FILE_TABLE_COL_SPACING: u16 = 2;
@@ -152,6 +153,7 @@ pub fn file_table_header(
 /// Virtualized adapter backing Home Recent Files, Folder views, and Channel views.
 pub struct FileTableAdapter<'a> {
     pub rows: &'a [FileRow],
+    pub transfers: &'a [ActiveTransfer],
     pub stage_width: u16,
     pub channel_mode: bool,
     pub focused: bool,
@@ -224,13 +226,22 @@ impl<'a> TableData<'a> for FileTableAdapter<'a> {
             ),
             2 => (format!("{}", HumanBytes(item.size)), styles.meta),
             _ if is_opening => ("↗ Opening…".to_owned(), styles.status_accent),
-            _ => match item.status {
-                FileStatusKind::Synced => ("✓".to_owned(), styles.status_ok),
-                FileStatusKind::Transferring(p) => (format!("↑ {p}%"), styles.status_accent),
-                FileStatusKind::Pending(n) => (format!("{n} left"), styles.status_warn),
-                FileStatusKind::Cloud => ("Cloud".to_owned(), styles.meta),
-                FileStatusKind::Skipped => ("! >2 GB".to_owned(), styles.status_warn),
-            },
+            _ => {
+                let resolved = resolve_file_status(item, self.transfers);
+                let style = match resolved {
+                    FileSyncStatus::Uploading { .. } | FileSyncStatus::Downloading { .. } => {
+                        styles.status_accent
+                    }
+                    FileSyncStatus::Synced => styles.status_ok,
+                    FileSyncStatus::Paused
+                    | FileSyncStatus::Failed
+                    | FileSyncStatus::SkippedTooLarge => styles.status_warn,
+                    FileSyncStatus::Preparing
+                    | FileSyncStatus::Queued
+                    | FileSyncStatus::CloudOnly => styles.meta,
+                };
+                (resolved.label(), style)
+            }
         };
         let align = file_table_column_alignment(column, compact, self.channel_mode);
         Line::from(Span::styled(text, style))

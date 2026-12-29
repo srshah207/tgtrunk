@@ -7,14 +7,14 @@ expression: "buf_text(&term_wide, 114, 28)"
  ● Home                 │                                                                                         
    All Files      ╭────────────────────────────────────────────────────────────────────────────╮───────────────╮  
    Recent         │ Add Sync Folder                                                     Esc ×  │CHANNELS       │  
-   Skipped        │ ────────────────────────────────────────────────────────────────────────── │ Channel       │  
-                  │ FOLDER ON THIS DEVICE                                                      │-Telegram      │  
-  FOLDERS         │ ╭──────────────────────────────────────────────────────────────╮           │───────────────╯  
-   Amazon_SDE     │ │ D:\Photos▏                                                   │  Browse…  │                  
-                  │ ╰──────────────────────────────────────────────────────────────╯           │           + Add  
-  CHANNELS        │ TELEGRAM CHANNEL                                            + New Channel  │───────────────╮  
-   # Shubham-Teleg│ ╭────────────────────────────────────────────────────────────────────────╮ │nc   Settings  │  
-                  │ │ ○ # Shubham-Telegram                                          1 folder │ │Telegram       │  
+   Live Sync      │ ────────────────────────────────────────────────────────────────────────── │ Channel       │  
+   Skipped        │ FOLDER ON THIS DEVICE                                                      │-Telegram      │  
+                  │ ╭──────────────────────────────────────────────────────────────╮           │───────────────╯  
+  FOLDERS         │ │ D:\Photos▏                                                   │  Browse…  │                  
+   Amazon_SDE     │ ╰──────────────────────────────────────────────────────────────╯           │           + Add  
+                  │ TELEGRAM CHANNEL                                            + New Channel  │───────────────╮  
+  CHANNELS        │ ╭────────────────────────────────────────────────────────────────────────╮ │nc   Settings  │  
+   # Shubham-Teleg│ │ ○ # Shubham-Telegram                                          1 folder │ │Telegram       │  
                   │ │ ● # Work Vault                                                Empty  ✓ │ │───────────────╯  
                   │ │ ○ # Cold Archive                                                 Empty │ │                  
                   │ │ + Create new private channel…                                          │ │      View All →  

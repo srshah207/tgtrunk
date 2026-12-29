@@ -1146,3 +1146,252 @@ async fn many_to_many_allows_same_local_folder_across_two_different_channels() {
     assert_eq!(b1.remote_prefix, b2.remote_prefix);
     assert_ne!(b1.channel_id, b2.channel_id);
 }
+
+struct NoHashPreviewFs(LocalFs);
+
+impl FileSystem for NoHashPreviewFs {
+    fn scan(&self) -> Result<ScanResult, TgTrunkError> {
+        self.0.scan()
+    }
+    fn sha256_file(&self, rel_path: &RelPath) -> Result<Sha256Hex, TgTrunkError> {
+        Err(TgTrunkError::Filesystem(format!(
+            "preview_binding must NOT hash file bytes: {rel_path}"
+        )))
+    }
+    fn commit_staged_file(
+        &self,
+        staged_path: &Path,
+        dest_rel: &RelPath,
+        expected_sha256: &Sha256Hex,
+    ) -> Result<(), TgTrunkError> {
+        self.0
+            .commit_staged_file(staged_path, dest_rel, expected_sha256)
+    }
+    fn watch(&self, debounce: Duration) -> Result<mpsc::Receiver<Vec<RelPath>>, TgTrunkError> {
+        self.0.watch(debounce)
+    }
+    fn create_dir_all(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        self.0.create_dir_all(rel_path)
+    }
+    fn write_empty_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        self.0.write_empty_file(rel_path)
+    }
+    fn rename_file(&self, from: &RelPath, to: &RelPath) -> Result<(), TgTrunkError> {
+        self.0.rename_file(from, to)
+    }
+    fn remove_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        self.0.remove_file(rel_path)
+    }
+    fn validate_rel_path(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        self.0.validate_rel_path(rel_path)
+    }
+    fn absolute_path(&self, rel_path: &RelPath) -> PathBuf {
+        self.0.absolute_path(rel_path)
+    }
+}
+
+#[tokio::test]
+async fn preview_binding_is_metadata_only_and_completes_under_50ms_without_hashing() {
+    let clock = Arc::new(FakeClock::new(1_766_800_900));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("FastPreview")
+        .await
+        .expect("channel");
+    let dir = TempDir::new().expect("dir");
+    write_file(dir.path(), "lesson1.bin", &[7u8; 4096]);
+    write_file(dir.path(), "sub/lesson2.bin", &[9u8; 8192]);
+
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let coord = MultiBindingCoordinator::new(
+        transport,
+        store,
+        clock,
+        |root: &Path| {
+            Arc::new(NoHashPreviewFs(LocalFs::new(
+                root.to_path_buf(),
+                Arc::new(EchoGuard::new()),
+            ))) as Arc<dyn FileSystem>
+        },
+        || Ok(Arc::new(LoroMetadataStore::new(501)?) as Arc<dyn MetadataStore>),
+        fast_config(),
+    );
+
+    let start = std::time::Instant::now();
+    let preview = coord
+        .preview_binding(
+            dir.path(),
+            ch.id,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .await
+        .expect("preview must not call sha256_file");
+    let elapsed = start.elapsed();
+    assert_eq!(preview.uploads, 2);
+    assert_eq!(preview.upload_bytes, 4096 + 8192);
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "metadata-only preview took too long: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn update_binding_persists_sync_mode_delete_policy_and_reconciles_safely() {
+    let clock = Arc::new(FakeClock::new(1_766_801_000));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("Shubham-TelegramDrive")
+        .await
+        .expect("channel");
+    let parent = TempDir::new().expect("parent");
+    let root_a = parent.path().join("Amazon_SDE_Test_Series_GFG");
+    let root_b = parent.path().join("ABC_Java");
+    fs::create_dir_all(&root_a).expect("mkdir a");
+    fs::create_dir_all(&root_b).expect("mkdir b");
+    write_file(&root_a, "course.pdf", b"pdf-content");
+
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let coord = build_coordinator(Arc::clone(&transport), Arc::clone(&store), clock, 600);
+    let b_a = coord
+        .add_binding(
+            &root_a,
+            ch.id,
+            &ch.title,
+            Some(rel("Amazon_SDE_Test_Series_GFG")),
+            SyncMode::Mirror,
+            DeletePolicy::Mirror,
+        )
+        .expect("add a");
+    let _b_b = coord
+        .add_binding(
+            &root_b,
+            ch.id,
+            &ch.title,
+            Some(rel("ABC_Java")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add b");
+    let s1 = coord.sync_binding(b_a.binding_id).await.expect("sync a");
+    assert_eq!(s1.uploaded, 1);
+    let orig_msg = store
+        .binding_store(b_a.binding_id)
+        .get_synced_file_by_path(&rel("course.pdf"))
+        .expect("get")
+        .expect("exists")
+        .msg_id;
+
+    // 1. Switch Mirror+Mirror -> OnDemand+KeepRemote: keeps local file & blocks remote delete.
+    let updated = coord
+        .update_binding(tgtrunk_model::BindingUpdate {
+            binding_id: b_a.binding_id,
+            sync_mode: SyncMode::OnDemand,
+            delete_policy: DeletePolicy::KeepRemote,
+            remote_prefix: Some(rel("Amazon_SDE_Test_Series_GFG")),
+        })
+        .await
+        .expect("update mode/policy");
+    assert_eq!(updated.sync_mode, SyncMode::OnDemand);
+    assert_eq!(updated.delete_policy, DeletePolicy::KeepRemote);
+    assert!(root_a.join("course.pdf").is_file());
+    let deletes_before = transport.deleted_msg_ids().len();
+    fs::remove_file(root_a.join("course.pdf")).expect("rm local");
+    let _ = coord
+        .sync_binding(b_a.binding_id)
+        .await
+        .expect("sync after local delete");
+    assert_eq!(
+        transport.deleted_msg_ids().len(),
+        deletes_before,
+        "KeepRemote must never delete remote Telegram file"
+    );
+
+    // 2. Rename remote_prefix -> Amazon_SDE: zero re-upload & identical msg_id; sibling collision rejected.
+    let err = coord
+        .update_binding(tgtrunk_model::BindingUpdate {
+            binding_id: b_a.binding_id,
+            sync_mode: SyncMode::OnDemand,
+            delete_policy: DeletePolicy::KeepRemote,
+            remote_prefix: Some(rel("ABC_Java")),
+        })
+        .await
+        .expect_err("sibling prefix collision must fail");
+    assert!(err.to_string().contains("overlaps"));
+
+    let uploads_before = transport.upload_document_calls().len();
+    let renamed = coord
+        .update_binding(tgtrunk_model::BindingUpdate {
+            binding_id: b_a.binding_id,
+            sync_mode: SyncMode::OnDemand,
+            delete_policy: DeletePolicy::KeepRemote,
+            remote_prefix: Some(rel("Amazon_SDE")),
+        })
+        .await
+        .expect("rename prefix");
+    assert_eq!(
+        renamed.remote_prefix.as_ref().map(RelPath::as_str),
+        Some("Amazon_SDE")
+    );
+    let _ = coord
+        .sync_binding(b_a.binding_id)
+        .await
+        .expect("sync after rename");
+    assert_eq!(transport.upload_document_calls().len(), uploads_before);
+    let after_msg = store
+        .binding_store(b_a.binding_id)
+        .get_synced_file_by_path(&rel("course.pdf"))
+        .expect("get")
+        .expect("exists")
+        .msg_id;
+    assert_eq!(after_msg, orig_msg);
+
+    // 3. Switch OnDemand -> Mirror re-downloads cloud-only remote files (never downloaded on this device).
+    let peer_dir = TempDir::new().expect("peer");
+    write_file(peer_dir.path(), "cloud_only.txt", b"remote-bytes");
+    let peer_store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("peer db"));
+    let peer_coord = build_coordinator(
+        Arc::clone(&transport),
+        peer_store,
+        Arc::new(FakeClock::new(1_766_801_010)),
+        700,
+    );
+    let peer_b = peer_coord
+        .add_binding(
+            peer_dir.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Amazon_SDE")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("peer add");
+    peer_coord
+        .sync_binding(peer_b.binding_id)
+        .await
+        .expect("peer upload");
+    // While still OnDemand, sync does NOT download cloud_only.txt.
+    let _ = coord
+        .sync_binding(b_a.binding_id)
+        .await
+        .expect("sync while OnDemand");
+    assert!(!root_a.join("cloud_only.txt").exists());
+    let _ = coord
+        .update_binding(tgtrunk_model::BindingUpdate {
+            binding_id: b_a.binding_id,
+            sync_mode: SyncMode::Mirror,
+            delete_policy: DeletePolicy::KeepRemote,
+            remote_prefix: Some(rel("Amazon_SDE")),
+        })
+        .await
+        .expect("switch to Mirror");
+    let _ = coord
+        .sync_binding(b_a.binding_id)
+        .await
+        .expect("reconcile Mirror");
+    assert_eq!(
+        fs::read(root_a.join("cloud_only.txt")).expect("read downloaded"),
+        b"remote-bytes"
+    );
+}

@@ -50,12 +50,19 @@ impl MacButton {
     ) -> (Color, Color, Modifier) {
         match variant {
             ButtonVariant::Primary => {
-                let bg = match state {
-                    ButtonState::Normal => t.btn_bg,
-                    ButtonState::Hovered => t.focus_ring,
-                    ButtonState::Pressed => t.btn_primary_pressed,
+                // GOTCHA: Dark themes (`Ink`/`Cinema`) define light `btn_bg`; keep Primary CTAs
+                // unmistakable Apple Blue (`#0071E3`) with `#FFFFFF` bold text on every dark base.
+                let base_bg = if t.is_light {
+                    t.btn_bg
+                } else {
+                    Color::Rgb(0x00, 0x71, 0xE3)
                 };
-                (t.btn_fg, bg, Modifier::BOLD)
+                let bg = match state {
+                    ButtonState::Normal => base_bg,
+                    ButtonState::Hovered => Color::Rgb(0x0A, 0x84, 0xFF),
+                    ButtonState::Pressed => Color::Rgb(0x00, 0x5B, 0xB5),
+                };
+                (Color::Rgb(0xFF, 0xFF, 0xFF), bg, Modifier::BOLD)
             }
             ButtonVariant::Secondary => {
                 let bg = match state {

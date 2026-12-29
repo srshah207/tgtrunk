@@ -1,21 +1,28 @@
-//! GOAL: Phase 3 macOS 6-tab System Settings sidebar & inset cards wired to `UiPreferences`.
-//! FLOW: `settings_macos::render` -> 22-col category rail | Inset card for active tab.
-//! INVARIANT: Numeric `channel_id`, DB/log paths, and Loro revisions appear ONLY in `Technical Info`.
+//! GOAL: Unified Apple Sequoia 6-tab System Settings shell matching `Home` 1:1.
+//! FLOW: 24-col sidebar (`← Back to Drive` + 6 tabs) | Toolbar + `MacCard` body + footer.
+//! INVARIANT: Zero legacy hotkey parens `(l)`/`[u]`/`(p)`; numeric IDs ONLY in `Technical Info`.
 
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
-use indicatif::HumanBytes;
 use ratatui::Frame;
-use ratatui::layout::{Constraint as C, Layout, Position, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
-use ratatui::widgets::{Block, BorderType, Paragraph};
-use tgtrunk_model::{DeletePolicy, ThemeAccent, ThemeBase, UiCorners, UiDensity};
+use ratatui::layout::{Alignment, Constraint as C, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph};
+use tgtrunk_model::{
+    BindingId, DeletePolicy, SyncMode, ThemeAccent, ThemeBase, UiCorners, UiDensity,
+};
 
 use super::actions::Action;
+use super::mac_controls::{ButtonState, ButtonVariant, MacButton};
 use super::settings::TechnicalPaths;
-use super::state::{AppState, UpdateViewState};
+use super::settings_macos_tabs;
+use super::state::AppState;
+use super::text_fit::truncate_end;
 use super::theme::ThemeTokens;
-use super::widgets::truncate_text;
+
+const TRAFFIC_RED: Color = Color::Rgb(0xFF, 0x5F, 0x56);
+const TRAFFIC_AMBER: Color = Color::Rgb(0xFF, 0xBD, 0x2E);
+const TRAFFIC_GREEN: Color = Color::Rgb(0x27, 0xC9, 0x3F);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MacSettingsTab {
@@ -38,15 +45,78 @@ pub const ALL_TABS: [MacSettingsTab; 6] = [
 ];
 
 impl MacSettingsTab {
-    pub fn label(self, binding_count: usize) -> String {
+    pub const fn title(self) -> &'static str {
         match self {
-            Self::General => "General".to_owned(),
-            Self::SyncRules => format!("Sync Rules ({binding_count})"),
-            Self::Account => "Account".to_owned(),
-            Self::Appearance => "Appearance".to_owned(),
-            Self::StorageAndLimits => "Storage & Limits".to_owned(),
-            Self::TechnicalInfo => "Technical Info".to_owned(),
+            Self::General => "General",
+            Self::SyncRules => "Sync Rules",
+            Self::Account => "Account",
+            Self::Appearance => "Appearance",
+            Self::StorageAndLimits => "Storage & Limits",
+            Self::TechnicalInfo => "Technical Info",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsHitTarget {
+    Back,
+    Tab(MacSettingsTab),
+    AddFolder,
+    NewChannel,
+    ToggleLogin,
+    ToggleMetered,
+    ToggleNotifyDone,
+    ToggleWarn2Gb,
+    CheckUpdates,
+    CycleDefaultMode,
+    CycleDefaultDelete,
+    BindingOpen(BindingId),
+    BindingSync(BindingId),
+    BindingTogglePause(BindingId),
+    BindingSettings(BindingId),
+    BindingRemove(BindingId),
+    UpdateApiKeys,
+    SignOut,
+    SetTheme(ThemeBase),
+    SetAccent(ThemeAccent),
+    ToggleDensity,
+    ToggleCorners,
+    ToggleAnimations,
+    ClearCache,
+    ViewSkipped,
+    OpenLogFolder,
+    CopyDiagnostics,
+}
+
+#[derive(Debug, Default)]
+pub struct MacSettingsHits {
+    entries: Vec<(Rect, SettingsHitTarget)>,
+}
+
+impl MacSettingsHits {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+    pub fn push(&mut self, rect: Rect, target: SettingsHitTarget) {
+        if rect.width > 0 && rect.height > 0 {
+            self.entries.push((rect, target));
+        }
+    }
+    pub fn hit_test(&self, col: u16, row: u16) -> Option<SettingsHitTarget> {
+        let pos = Position::new(col, row);
+        self.entries
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(pos))
+            .map(|(_, t)| *t)
+    }
+    #[cfg(test)]
+    pub fn rect_of(&self, target: SettingsHitTarget) -> Option<Rect> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(_, t)| *t == target)
+            .map(|(r, _)| *r)
     }
 }
 
@@ -62,68 +132,13 @@ pub fn handle_key(key: KeyEvent, state: &AppState, tab: &mut MacSettingsTab) -> 
             *tab = ALL_TABS[(idx + ALL_TABS.len() - 1) % ALL_TABS.len()];
             None
         }
-        KeyCode::Char('l') if *tab == MacSettingsTab::General => {
+        KeyCode::Char(' ') if *tab == MacSettingsTab::General => {
             let mut next = state.preferences.clone();
             next.start_at_login = !next.start_at_login;
             Some(Action::UpdatePreferences(Box::new(next)))
         }
-        KeyCode::Char('t') if *tab == MacSettingsTab::Appearance => {
-            let mut next = state.preferences.clone();
-            next.theme = match next.theme {
-                ThemeBase::Graphite => ThemeBase::Cinema,
-                ThemeBase::Cinema => ThemeBase::Ink,
-                ThemeBase::Ink => ThemeBase::Paper,
-                ThemeBase::Paper => ThemeBase::Graphite,
-            };
-            Some(Action::UpdatePreferences(Box::new(next)))
-        }
-        KeyCode::Char('a') if *tab == MacSettingsTab::Appearance => {
-            let mut next = state.preferences.clone();
-            next.accent = match next.accent {
-                ThemeAccent::Blue => ThemeAccent::Crimson,
-                ThemeAccent::Crimson => ThemeAccent::Teal,
-                ThemeAccent::Teal => ThemeAccent::Amber,
-                ThemeAccent::Amber => ThemeAccent::Sage,
-                ThemeAccent::Sage => ThemeAccent::Mono,
-                ThemeAccent::Mono => ThemeAccent::Blue,
-            };
-            Some(Action::UpdatePreferences(Box::new(next)))
-        }
-        KeyCode::Char('d') if *tab == MacSettingsTab::Appearance => {
-            let mut next = state.preferences.clone();
-            next.density = match next.density {
-                UiDensity::Compact => UiDensity::Airy,
-                UiDensity::Airy => UiDensity::Compact,
-            };
-            Some(Action::UpdatePreferences(Box::new(next)))
-        }
-        KeyCode::Char('k') if *tab == MacSettingsTab::Appearance => {
-            let mut next = state.preferences.clone();
-            next.corners = match next.corners {
-                UiCorners::Sharp => UiCorners::Round,
-                UiCorners::Round => UiCorners::Sharp,
-            };
-            Some(Action::UpdatePreferences(Box::new(next)))
-        }
-        KeyCode::Char('c') if *tab == MacSettingsTab::StorageAndLimits => Some(Action::ClearCache),
-        KeyCode::Char('u') if *tab == MacSettingsTab::General => Some(Action::CheckUpdates),
-        KeyCode::Char('p') if *tab == MacSettingsTab::SyncRules => {
-            let mut next = state.preferences.clone();
-            next.default_delete_policy = match next.default_delete_policy {
-                DeletePolicy::KeepRemote => DeletePolicy::Mirror,
-                DeletePolicy::Mirror => DeletePolicy::KeepRemote,
-            };
-            Some(Action::UpdatePreferences(Box::new(next)))
-        }
         _ => None,
     }
-}
-
-#[derive(Debug, Default)]
-pub struct MacSettingsHits {
-    pub back: Rect,
-    pub tabs: [(Rect, MacSettingsTab); 6],
-    pub action_row: Rect,
 }
 
 pub fn handle_mouse(
@@ -135,36 +150,88 @@ pub fn handle_mouse(
     if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
         return None;
     }
-    let pos = Position::new(mouse.column, mouse.row);
-    if hits.back.contains(pos) {
-        return Some(Action::Back);
-    }
-    for (rect, target) in hits.tabs {
-        if rect.contains(pos) {
-            *tab = target;
-            return None;
+    let target = hits.hit_test(mouse.column, mouse.row)?;
+    dispatch_target(target, state, tab)
+}
+
+fn dispatch_target(
+    target: SettingsHitTarget,
+    state: &AppState,
+    tab: &mut MacSettingsTab,
+) -> Option<Action> {
+    match target {
+        SettingsHitTarget::Back => Some(Action::Back),
+        SettingsHitTarget::Tab(next) => {
+            *tab = next;
+            None
         }
+        SettingsHitTarget::AddFolder => Some(Action::OpenAddSyncSheet),
+        SettingsHitTarget::NewChannel => Some(Action::OpenCreateChannel),
+        SettingsHitTarget::ToggleLogin => {
+            let mut next = state.preferences.clone();
+            next.start_at_login = !next.start_at_login;
+            Some(Action::UpdatePreferences(Box::new(next)))
+        }
+        SettingsHitTarget::ToggleMetered => Some(Action::ToggleExtraPref("metered")),
+        SettingsHitTarget::ToggleNotifyDone => Some(Action::ToggleExtraPref("notify_done")),
+        SettingsHitTarget::ToggleWarn2Gb => Some(Action::ToggleExtraPref("warn_2gb")),
+        SettingsHitTarget::ToggleAnimations => Some(Action::ToggleExtraPref("animations")),
+        SettingsHitTarget::CheckUpdates => Some(Action::CheckUpdates),
+        SettingsHitTarget::CycleDefaultMode => Some(Action::ToggleExtraPref("default_mode")),
+        SettingsHitTarget::CycleDefaultDelete => {
+            let mut next = state.preferences.clone();
+            next.default_delete_policy = match next.default_delete_policy {
+                DeletePolicy::KeepRemote => DeletePolicy::Mirror,
+                DeletePolicy::Mirror => DeletePolicy::KeepRemote,
+            };
+            Some(Action::UpdatePreferences(Box::new(next)))
+        }
+        SettingsHitTarget::BindingOpen(bid) => state
+            .bindings
+            .iter()
+            .find(|b| b.binding.binding_id == bid)
+            .map(|b| {
+                Action::OpenExternal(crate::display_binding_root(b.binding.local_root.as_deref()))
+            }),
+        SettingsHitTarget::BindingSync(bid) => Some(Action::TriggerSyncBinding(bid)),
+        SettingsHitTarget::BindingTogglePause(bid) => Some(Action::TogglePauseBinding(bid)),
+        SettingsHitTarget::BindingSettings(bid) => Some(Action::OpenSyncSettings(bid)),
+        SettingsHitTarget::BindingRemove(bid) => Some(Action::ConfirmRemoveBinding(bid)),
+        SettingsHitTarget::UpdateApiKeys => {
+            Some(Action::Notice("Sign out to update API keys".to_owned()))
+        }
+        SettingsHitTarget::SignOut => Some(Action::SignOut),
+        SettingsHitTarget::SetTheme(theme) => {
+            let mut next = state.preferences.clone();
+            next.theme = theme;
+            Some(Action::UpdatePreferences(Box::new(next)))
+        }
+        SettingsHitTarget::SetAccent(accent) => {
+            let mut next = state.preferences.clone();
+            next.accent = accent;
+            Some(Action::UpdatePreferences(Box::new(next)))
+        }
+        SettingsHitTarget::ToggleDensity => {
+            let mut next = state.preferences.clone();
+            next.density = match next.density {
+                UiDensity::Compact => UiDensity::Airy,
+                UiDensity::Airy => UiDensity::Compact,
+            };
+            Some(Action::UpdatePreferences(Box::new(next)))
+        }
+        SettingsHitTarget::ToggleCorners => {
+            let mut next = state.preferences.clone();
+            next.corners = match next.corners {
+                UiCorners::Sharp => UiCorners::Round,
+                UiCorners::Round => UiCorners::Sharp,
+            };
+            Some(Action::UpdatePreferences(Box::new(next)))
+        }
+        SettingsHitTarget::ClearCache => Some(Action::ClearCache),
+        SettingsHitTarget::ViewSkipped => Some(Action::OpenSkippedFiles),
+        SettingsHitTarget::OpenLogFolder => Some(Action::OpenLogFolder),
+        SettingsHitTarget::CopyDiagnostics => Some(Action::CopyDiagnostics),
     }
-    if hits.action_row.contains(pos) {
-        return match *tab {
-            MacSettingsTab::General => {
-                let mut next = state.preferences.clone();
-                next.start_at_login = !next.start_at_login;
-                Some(Action::UpdatePreferences(Box::new(next)))
-            }
-            MacSettingsTab::StorageAndLimits => Some(Action::ClearCache),
-            MacSettingsTab::SyncRules => {
-                let mut next = state.preferences.clone();
-                next.default_delete_policy = match next.default_delete_policy {
-                    DeletePolicy::KeepRemote => DeletePolicy::Mirror,
-                    DeletePolicy::Mirror => DeletePolicy::KeepRemote,
-                };
-                Some(Action::UpdatePreferences(Box::new(next)))
-            }
-            _ => None,
-        };
-    }
-    None
 }
 
 pub fn render(
@@ -176,9 +243,10 @@ pub fn render(
     hits: &mut MacSettingsHits,
     t: &ThemeTokens,
 ) {
+    hits.clear();
     f.render_widget(Block::default().style(Style::default().bg(t.surface)), area);
-    let cols = Layout::horizontal([C::Length(22.min(area.width / 3)), C::Length(1), C::Min(24)])
-        .split(area);
+    let sidebar_w = if area.width >= 96 { 24 } else { 20 };
+    let cols = Layout::horizontal([C::Length(sidebar_w), C::Length(1), C::Min(26)]).split(area);
     f.render_widget(
         Block::default().style(Style::default().bg(t.chrome)),
         cols[0],
@@ -194,226 +262,206 @@ pub fn render(
     }
 
     // Left category rail
-    let back_rect = Rect::new(cols[0].x, cols[0].y, cols[0].width, 1);
-    hits.back = back_rect;
     f.render_widget(
-        Paragraph::new(Line::styled(
-            " ← Back  Settings",
-            Style::default().fg(t.muted),
-        )),
-        back_rect,
+        Paragraph::new(Line::from(vec![
+            Span::raw(" "),
+            Span::styled("●", Style::default().fg(TRAFFIC_RED).bg(t.chrome)),
+            Span::raw(" "),
+            Span::styled("●", Style::default().fg(TRAFFIC_AMBER).bg(t.chrome)),
+            Span::raw(" "),
+            Span::styled("●", Style::default().fg(TRAFFIC_GREEN).bg(t.chrome)),
+        ])),
+        Rect::new(cols[0].x, cols[0].y, cols[0].width, 1),
     );
+    let back_rect = Rect::new(
+        cols[0].x + 1,
+        cols[0].y.saturating_add(2),
+        cols[0].width.saturating_sub(2),
+        1,
+    );
+    MacButton::render_frame(
+        f,
+        back_rect,
+        "← Back to Drive",
+        ButtonVariant::Secondary,
+        ButtonState::Normal,
+        t.chrome,
+        t,
+    );
+    hits.push(back_rect, SettingsHitTarget::Back);
+
     for (i, &c) in ALL_TABS.iter().enumerate() {
-        let y = cols[0].y.saturating_add(2 + i as u16);
+        let y = cols[0].y.saturating_add(5 + i as u16);
         if y >= cols[0].bottom() {
             break;
         }
         let active = c == tab;
         let bg = if active { t.active_pill_bg } else { t.chrome };
-        let tab_rect = Rect::new(cols[0].x + 1, y, cols[0].width.saturating_sub(2), 1);
-        hits.tabs[i] = (tab_rect, c);
-        let line = Line::styled(
-            format!(
-                " {} {}",
-                if active { "●" } else { " " },
-                c.label(state.bindings.len())
-            ),
-            Style::default()
-                .fg(if active { t.text } else { t.sub })
-                .bg(bg)
-                .add_modifier(if active {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                }),
-        );
+        let r = Rect::new(cols[0].x + 1, y, cols[0].width.saturating_sub(2), 1);
+        let cnt = (c == MacSettingsTab::SyncRules).then(|| state.bindings.len().to_string());
+        let cw = cnt.as_deref().map_or(0, |s| s.len() as u16 + 1);
+        let split = Layout::horizontal([C::Min(6), C::Length(cw)]).split(r);
+        f.render_widget(Block::default().style(Style::default().bg(bg)), r);
         f.render_widget(
-            Paragraph::new(line).style(Style::default().bg(bg)),
-            tab_rect,
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    if active { " ● " } else { "   " },
+                    Style::default()
+                        .fg(if active { t.focus_ring } else { t.muted })
+                        .bg(bg),
+                ),
+                Span::styled(
+                    truncate_end(c.title(), usize::from(split[0].width.saturating_sub(3))),
+                    Style::default()
+                        .fg(if active { t.text } else { t.sub })
+                        .bg(bg)
+                        .add_modifier(if active {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+            ])),
+            split[0],
+        );
+        if let Some(cstr) = cnt {
+            f.render_widget(
+                Paragraph::new(Line::styled(
+                    format!("{cstr} "),
+                    Style::default().fg(t.muted).bg(bg),
+                ))
+                .alignment(Alignment::Right),
+                split[1],
+            );
+        }
+        hits.push(r, SettingsHitTarget::Tab(c));
+    }
+
+    // Right stage: Toolbar + hairline + body + hairline + footer
+    let stage = Layout::vertical([
+        C::Length(1),
+        C::Length(1),
+        C::Fill(1),
+        C::Length(1),
+        C::Length(1),
+    ])
+    .split(cols[2]);
+    f.render_widget(
+        Block::default().style(Style::default().bg(t.chrome)),
+        stage[0],
+    );
+    if tab == MacSettingsTab::SyncRules {
+        let add_w = MacButton::width("+ Add Folder", ButtonVariant::Primary);
+        let new_w = MacButton::width("+ New Channel", ButtonVariant::Tinted);
+        let bar = Layout::horizontal([
+            C::Length(2),
+            C::Min(8),
+            C::Length(add_w),
+            C::Length(1),
+            C::Length(new_w),
+            C::Length(1),
+        ])
+        .split(stage[0]);
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                tab.title(),
+                Style::default()
+                    .fg(t.text)
+                    .bg(t.chrome)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            bar[1],
+        );
+        MacButton::render_frame(
+            f,
+            bar[2],
+            "+ Add Folder",
+            ButtonVariant::Primary,
+            ButtonState::Normal,
+            t.chrome,
+            t,
+        );
+        MacButton::render_frame(
+            f,
+            bar[4],
+            "+ New Channel",
+            ButtonVariant::Tinted,
+            ButtonState::Normal,
+            t.chrome,
+            t,
+        );
+        hits.push(bar[2], SettingsHitTarget::AddFolder);
+        hits.push(bar[4], SettingsHitTarget::NewChannel);
+    } else {
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                format!("  {}", tab.title()),
+                Style::default()
+                    .fg(t.text)
+                    .bg(t.chrome)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            stage[0],
         );
     }
-
-    // Right inset rounded card
-    let card_area = Rect::new(
-        cols[2].x.saturating_add(2),
-        cols[2].y.saturating_add(1),
-        cols[2].width.saturating_sub(4).max(20),
-        cols[2].height.saturating_sub(2).max(6),
-    );
-    let card_block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(t.hairline).bg(t.surface))
-        .style(Style::default().bg(t.surface))
-        .title(format!(" {} ", tab.label(state.bindings.len())));
-    let inner = card_block.inner(card_area);
-    f.render_widget(card_block, card_area);
     f.render_widget(
-        Block::default().style(Style::default().bg(t.card_bg)),
-        inner,
+        Paragraph::new(Line::styled(
+            "─".repeat(usize::from(stage[1].width)),
+            Style::default().fg(t.divider).bg(t.surface),
+        )),
+        stage[1],
     );
-    hits.action_row = Rect::new(inner.x, inner.y.saturating_add(1), inner.width, 1);
-
-    let lines = tab_lines(state, tab, tech, t, usize::from(inner.width));
-    f.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(t.card_bg)),
-        inner,
+    let pad = if stage[2].width >= 60 { 2 } else { 1 };
+    let body = Rect::new(
+        stage[2].x.saturating_add(pad),
+        stage[2].y.saturating_add(u16::from(stage[2].height >= 14)),
+        stage[2].width.saturating_sub(pad * 2),
+        stage[2]
+            .height
+            .saturating_sub(u16::from(stage[2].height >= 14)),
     );
-}
-
-fn tab_lines(
-    s: &AppState,
-    tab: MacSettingsTab,
-    tech: &TechnicalPaths,
-    t: &ThemeTokens,
-    max_w: usize,
-) -> Vec<Line<'static>> {
     match tab {
-        MacSettingsTab::General => {
-            let toggle = if s.preferences.start_at_login {
-                "[  ●]"
-            } else {
-                "[●  ]"
-            };
-            let upd = match &s.update_state {
-                UpdateViewState::Available(r) => format!("Update v{} available", r.version),
-                _ => format!("v{} · Up to date", env!("CARGO_PKG_VERSION")),
-            };
-            vec![
-                Line::styled(
-                    "STARTUP & BACKGROUND",
-                    Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
-                ),
-                Line::styled(
-                    format!("Start TgTrunk when I sign in   {toggle}  (l)"),
-                    t.text_style(),
-                ),
-                Line::raw(""),
-                Line::styled(
-                    "UPDATES",
-                    Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
-                ),
-                Line::styled(
-                    format!("{upd}   [u] Check for Updates"),
-                    Style::default().fg(t.sub),
-                ),
-                Line::raw(""),
-                Line::styled("All changes save automatically.", t.muted_style()),
-            ]
-        }
+        MacSettingsTab::General => settings_macos_tabs::render_general(f, body, state, hits, t),
         MacSettingsTab::SyncRules => {
-            let def_del = if s.preferences.default_delete_policy == DeletePolicy::KeepRemote {
-                "Keep backup in Telegram"
-            } else {
-                "Delete from both places"
-            };
-            let mut out = vec![
-                Line::styled(format!("Default on delete: {def_del}  (p)"), t.text_style()),
-                Line::raw(""),
-                Line::styled(
-                    "ACTIVE MAPPINGS",
-                    Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
-                ),
-            ];
-            for b in &s.bindings {
-                let root = crate::display_binding_root(b.binding.local_root.as_deref());
-                let st = if b.binding.paused { "Paused" } else { "Active" };
-                out.push(Line::styled(
-                    truncate_text(&format!("  {root} → # {}  [{st}]", b.channel_title), max_w),
-                    Style::default().fg(t.sub),
-                ));
-            }
-            out
+            settings_macos_tabs::render_sync_rules(f, body, state, hits, t);
         }
-        MacSettingsTab::Account => {
-            let mut out = vec![Line::styled(
-                "CONNECTED ACCOUNT",
-                Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
-            )];
-            if let Some(a) = &s.account_info {
-                out.push(Line::styled(
-                    format!("Name: {}", a.display_name),
-                    t.text_style(),
-                ));
-                if let Some(p) = &a.phone_hint {
-                    out.push(Line::styled(
-                        format!("Phone: {p}"),
-                        Style::default().fg(t.sub),
-                    ));
-                }
-            } else {
-                out.push(Line::styled("Not signed in", t.muted_style()));
-            }
-            out.push(Line::styled(
-                format!("Session stored in {}", crate::os_keychain_name()),
-                t.muted_style(),
-            ));
-            out.push(Line::raw(""));
-            out.push(Line::styled(
-                "Sign Out of Telegram…  (keeps API keys & folders)",
-                Style::default().fg(t.danger),
-            ));
-            out
+        MacSettingsTab::Account => settings_macos_tabs::render_account(f, body, state, hits, t),
+        MacSettingsTab::Appearance => {
+            settings_macos_tabs::render_appearance(f, body, state, hits, t);
         }
-        MacSettingsTab::Appearance => vec![
-            Line::styled(
-                format!("Theme Base   {:?}   (t)", s.preferences.theme),
-                t.text_style(),
-            ),
-            Line::styled(
-                format!("Accent       {:?}   (a)", s.preferences.accent),
-                t.text_style(),
-            ),
-            Line::styled(
-                format!("Density      {:?}   (d)", s.preferences.density),
-                t.text_style(),
-            ),
-            Line::styled(
-                format!("Corners      {:?}   (k)", s.preferences.corners),
-                t.text_style(),
-            ),
-        ],
-        MacSettingsTab::StorageAndLimits => vec![
-            Line::styled(
-                format!("Cache size: {}", HumanBytes(tech.tdlib_cache_bytes)),
-                t.text_style(),
-            ),
-            Line::styled("[c] Clear Cache", Style::default().fg(t.accent)),
-            Line::raw(""),
-            Line::styled(
-                "Upload limit: 2 GB per raw file (never split)",
-                t.muted_style(),
-            ),
-        ],
+        MacSettingsTab::StorageAndLimits => {
+            settings_macos_tabs::render_storage(f, body, state, tech, hits, t);
+        }
         MacSettingsTab::TechnicalInfo => {
-            let mut out = vec![
-                Line::styled(
-                    "DIAGNOSTICS (INTERNAL IDS)",
-                    Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
-                ),
-                Line::styled(
-                    format!("TermProfile: {:?}", t.color_profile),
-                    Style::default().fg(t.sub),
-                ),
-                Line::styled(
-                    truncate_text(&format!("DB: {}", tech.db_path.display()), max_w),
-                    t.muted_style(),
-                ),
-                Line::styled(
-                    truncate_text(&format!("Log: {}", tech.log_path.display()), max_w),
-                    t.muted_style(),
-                ),
-            ];
-            for b in &s.bindings {
-                out.push(Line::styled(
-                    format!(
-                        "  {} -> channel_id={}",
-                        b.channel_title,
-                        b.binding.channel_id.get()
-                    ),
-                    t.muted_style(),
-                ));
-            }
-            out
+            settings_macos_tabs::render_technical(f, body, state, tech, hits, t);
         }
     }
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            "─".repeat(usize::from(stage[3].width)),
+            Style::default().fg(t.divider).bg(t.surface),
+        )),
+        stage[3],
+    );
+    f.render_widget(
+        Block::default().style(Style::default().bg(t.chrome)),
+        stage[4],
+    );
+    let foot = Layout::horizontal([C::Min(10), C::Length(34)]).split(stage[4]);
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            " All changes save automatically",
+            Style::default().fg(t.muted).bg(t.chrome),
+        )),
+        foot[0],
+    );
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            "Esc Back · ↑↓ Navigate · Space ",
+            Style::default().fg(t.muted).bg(t.chrome),
+        ))
+        .alignment(Alignment::Right),
+        foot[1],
+    );
+    let _ = SyncMode::Mirror;
 }

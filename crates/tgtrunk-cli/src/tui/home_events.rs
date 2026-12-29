@@ -31,11 +31,11 @@ pub fn handle_key(key: KeyEvent, state: &AppState, ws: &mut WorkspaceState) -> O
             None
         }
         KeyCode::Char('t') if ctrl => {
-            ws.overlay = if ws.overlay == WorkspaceOverlay::Transfers {
-                WorkspaceOverlay::None
+            if ws.scope == WorkspaceScope::LiveSync {
+                ws.go_back();
             } else {
-                WorkspaceOverlay::Transfers
-            };
+                ws.push_scope(WorkspaceScope::LiveSync);
+            }
             None
         }
         KeyCode::Char(',') if ctrl => Some(Action::OpenSettings(SettingsCategory::Updates)),
@@ -160,15 +160,30 @@ fn handle_left_click(
         | HomeHitTarget::SidebarAddFolder
         | HomeHitTarget::OverviewAddFolder => Some(Action::OpenAddSyncSheet),
         HomeHitTarget::SidebarAddChannel => Some(Action::OpenCreateChannel),
-        HomeHitTarget::TransfersBtn => {
-            let next = if ws.overlay == WorkspaceOverlay::Transfers {
-                WorkspaceOverlay::None
+        HomeHitTarget::TransfersBtn | HomeHitTarget::StatusSyncPill => {
+            ws.set_overlay(WorkspaceOverlay::None);
+            if ws.scope == WorkspaceScope::LiveSync {
+                ws.push_scope(WorkspaceScope::Home);
             } else {
-                WorkspaceOverlay::Transfers
-            };
-            ws.set_overlay(next);
+                ws.push_scope(WorkspaceScope::LiveSync);
+            }
             None
         }
+        HomeHitTarget::LiveSyncAllBtn | HomeHitTarget::OfflineRetry => Some(Action::TriggerSyncAll),
+        HomeHitTarget::LiveSyncPauseAllBtn => state
+            .bindings
+            .first()
+            .map(|b| Action::TogglePauseBinding(b.binding.binding_id)),
+        HomeHitTarget::LiveSyncClearDoneBtn => Some(Action::TransferClearDone),
+        HomeHitTarget::TransferInProgPause(i) => Some(Action::TransferTogglePause(i)),
+        HomeHitTarget::TransferInProgCancel(i) => Some(Action::TransferCancelInProg(i)),
+        HomeHitTarget::TransferQueuedCancel(i) => Some(Action::TransferCancelQueued(i)),
+        HomeHitTarget::TransferOpenDone(i) => state
+            .transfers
+            .completed
+            .get(i)
+            .map(|x| Action::OpenExternal(crate::display_path(&x.local_path))),
+        HomeHitTarget::TransferRetry(i) => Some(Action::TransferRetry(i)),
         HomeHitTarget::InspectorBtn => {
             toggle_inspector(ws);
             None
@@ -210,7 +225,6 @@ fn handle_left_click(
             None
         }
         HomeHitTarget::FileRow(_) => None,
-        HomeHitTarget::OfflineRetry => Some(Action::TriggerSyncAll),
         HomeHitTarget::InspectorClose => {
             ws.inspector_open = false;
             if ws.overlay == WorkspaceOverlay::InspectorSheet {

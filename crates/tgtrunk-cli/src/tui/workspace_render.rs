@@ -121,16 +121,18 @@ pub fn render(
         rows[3]
     };
 
-    if state.bindings.is_empty() {
+    if state.bindings.is_empty() && ws.scope != WorkspaceScope::LiveSync {
         render_empty_state(f, body, ws, t);
     } else if ws.scope == WorkspaceScope::Home {
         home_overview::render(f, body, state, &filtered, ws, t, now_unix);
+    } else if ws.scope == WorkspaceScope::LiveSync {
+        super::live_sync_render::render(f, body, state, ws, t);
     } else {
-        render_file_stage(f, body, &filtered, ws, t, now_unix);
+        render_file_stage(f, body, state, &filtered, ws, t, now_unix);
     }
 
     render_hrule(f, rows[4], t);
-    render_footer(f, rows[5], state, &filtered, t);
+    render_footer(f, rows[5], state, &filtered, ws, t);
 
     match ws.overlay {
         WorkspaceOverlay::None => {}
@@ -190,6 +192,19 @@ pub fn render(
                 t,
             );
             ws.modals.set_chrome(ModalKind::ConfirmDialog(bid), ch);
+        }
+        WorkspaceOverlay::SyncSettings(bid) => {
+            if let Some(sheet) = ws.sync_settings.as_mut() {
+                let ch = super::sync_settings_sheet::render(
+                    f,
+                    area,
+                    sheet,
+                    &state.bindings,
+                    ws.modals.is_close_hovered(ModalKind::SyncSettingsRow(bid)),
+                    t,
+                );
+                ws.modals.set_chrome(ModalKind::SyncSettingsRow(bid), ch);
+            }
         }
         WorkspaceOverlay::AddSync => {
             let top_kind = ws.modals.top().unwrap_or(ModalKind::AddSyncSheet);
@@ -330,6 +345,24 @@ fn render_sidebar(
         Some(state.file_rows.len().min(24).to_string()),
         WorkspaceScope::Recent,
     );
+    let live_n = state
+        .transfers
+        .active
+        .len()
+        .max(state.bindings.iter().map(|b| b.pending_jobs).sum::<usize>());
+    let live_lbl = if live_n > 0 {
+        format!("↑ {live_n}")
+    } else {
+        "0".to_owned()
+    };
+    item_row(
+        f,
+        ws,
+        &mut y,
+        "Live Sync",
+        Some(live_lbl),
+        WorkspaceScope::LiveSync,
+    );
     let skip_lbl = if skipped_n > 0 {
         format!("! {skipped_n}")
     } else {
@@ -452,8 +485,23 @@ fn render_toolbar(
     f.render_widget(Block::default().style(Style::default().bg(t.chrome)), area);
     // Reserve 1-col right margin inside toolbar so rightmost ` ⚙ ` pill NEVER clips.
     let inner = Rect::new(area.x, area.y, area.width.saturating_sub(1), 1);
-    let active_n = state.active_transfers.len();
-    let xfer_w = if active_n > 0 { 7_u16 } else { 0 };
+    let active_n = state
+        .active_transfers
+        .len()
+        .max(state.transfers.in_progress_items().len());
+    let xfer_lbl = if active_n > 0 {
+        match state.transfers.overall_pct() {
+            Some(pct) => format!("↑ {active_n} · {pct}%"),
+            None => format!("↑ {active_n}"),
+        }
+    } else {
+        String::new()
+    };
+    let xfer_w = if active_n > 0 {
+        MacButton::width(&xfer_lbl, ButtonVariant::Tinted)
+    } else {
+        0
+    };
     let search_w = if inner.width >= 92 {
         30
     } else if inner.width >= 72 {
@@ -464,6 +512,86 @@ fn render_toolbar(
         0
     };
     let traffic_w = if show_traffic_lights { 7_u16 } else { 0 };
+    if ws.scope == WorkspaceScope::LiveSync {
+        let sync_w = MacButton::width("Sync All", ButtonVariant::Secondary);
+        let pause_w = MacButton::width("Pause All", ButtonVariant::Secondary);
+        let clear_w = MacButton::width("Clear Done", ButtonVariant::Secondary);
+        let lcols = Layout::horizontal([
+            C::Length(traffic_w),
+            C::Length(3),
+            C::Length(3),
+            C::Min(6),
+            C::Length(sync_w),
+            C::Length(1),
+            C::Length(pause_w),
+            C::Length(1),
+            C::Length(clear_w),
+        ])
+        .split(inner);
+        MacButton::render_frame(
+            f,
+            lcols[1],
+            "‹",
+            ButtonVariant::Ghost,
+            ButtonState::Normal,
+            t.chrome,
+            t,
+        );
+        MacButton::render_frame(
+            f,
+            lcols[2],
+            "›",
+            ButtonVariant::Ghost,
+            ButtonState::Normal,
+            t.chrome,
+            t,
+        );
+        ws.hitmap.push(lcols[1], HomeHitTarget::NavBack);
+        ws.hitmap.push(lcols[2], HomeHitTarget::NavForward);
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                "Live Sync",
+                Style::default()
+                    .fg(t.text)
+                    .bg(t.chrome)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            lcols[3],
+        );
+        MacButton::render_frame(
+            f,
+            lcols[4],
+            "Sync All",
+            ButtonVariant::Secondary,
+            ButtonState::Normal,
+            t.chrome,
+            t,
+        );
+        MacButton::render_frame(
+            f,
+            lcols[6],
+            "Pause All",
+            ButtonVariant::Secondary,
+            ButtonState::Normal,
+            t.chrome,
+            t,
+        );
+        MacButton::render_frame(
+            f,
+            lcols[8],
+            "Clear Done",
+            ButtonVariant::Secondary,
+            ButtonState::Normal,
+            t.chrome,
+            t,
+        );
+        ws.hitmap.push(lcols[4], HomeHitTarget::LiveSyncAllBtn);
+        ws.hitmap.push(lcols[6], HomeHitTarget::LiveSyncPauseAllBtn);
+        ws.hitmap
+            .push(lcols[8], HomeHitTarget::LiveSyncClearDoneBtn);
+        return;
+    }
+
     let add_w = MacButton::width("+ Sync", ButtonVariant::Primary);
     let cols = Layout::horizontal([
         C::Length(traffic_w),
@@ -535,6 +663,7 @@ fn render_toolbar(
         WorkspaceScope::Home => "Home".to_owned(),
         WorkspaceScope::AllFiles => "All Files".to_owned(),
         WorkspaceScope::Recent => "Recent".to_owned(),
+        WorkspaceScope::LiveSync => "Live Sync".to_owned(),
         WorkspaceScope::Skipped => "Skipped".to_owned(),
         WorkspaceScope::Folder(bid) => state
             .bindings
@@ -596,7 +725,7 @@ fn render_toolbar(
         MacButton::render_frame(
             f,
             cols[6],
-            &format!("↑ {active_n}"),
+            &xfer_lbl,
             ButtonVariant::Tinted,
             xfer_state,
             t.chrome,
@@ -654,6 +783,7 @@ fn render_toolbar(
 fn render_file_stage(
     f: &mut Frame<'_>,
     area: Rect,
+    state: &AppState,
     rows: &[FileRow],
     ws: &mut WorkspaceState,
     t: &ThemeTokens,
@@ -681,6 +811,7 @@ fn render_file_stage(
         .map(std::path::Path::to_path_buf);
     let adapter = FileTableAdapter {
         rows,
+        transfers: &state.transfers.active,
         stage_width: area.width,
         channel_mode,
         focused,
@@ -878,14 +1009,21 @@ fn render_footer(
     area: Rect,
     state: &AppState,
     rows: &[FileRow],
+    ws: &mut WorkspaceState,
     t: &ThemeTokens,
 ) {
     let bytes: u64 = rows.iter().map(|r| r.size).sum();
+    let total_pending: usize = state.bindings.iter().map(|b| b.pending_jobs).sum();
     let (status_lbl, s_color) = match state.connection_status() {
-        ConnectionStatus::Connecting => ("Connecting…", t.muted),
-        ConnectionStatus::Syncing { .. } => ("Syncing", t.accent),
-        ConnectionStatus::Synced => ("Synced", t.ok),
-        ConnectionStatus::Offline { .. } => ("Offline", t.warn),
+        ConnectionStatus::Connecting => ("Connecting…".to_owned(), t.muted),
+        ConnectionStatus::Syncing { .. } => match (state.transfers.overall_pct(), total_pending) {
+            (Some(pct), p) if p > 0 => (format!("Syncing {pct}% · {p} left"), t.accent),
+            (Some(pct), _) => (format!("Syncing {pct}%"), t.accent),
+            (None, p) if p > 0 => (format!("Syncing · {p} left"), t.accent),
+            _ => ("Syncing".to_owned(), t.accent),
+        },
+        ConnectionStatus::Synced => ("Synced".to_owned(), t.ok),
+        ConnectionStatus::Offline { .. } => ("Offline".to_owned(), t.warn),
     };
     let right_msg = format!(
         "{} · {} · {} ",
@@ -894,22 +1032,28 @@ fn render_footer(
         HumanBytes(bytes)
     );
     let rw = display_width(&right_msg) as u16;
+    let pill_bg = if ws.hitmap.is_hovered(HomeHitTarget::StatusSyncPill) {
+        t.btn_secondary_bg
+    } else {
+        t.chrome
+    };
     f.render_widget(Block::default().style(Style::default().bg(t.chrome)), area);
     let cols = Layout::horizontal([C::Min(14), C::Length(rw.min(area.width))]).split(area);
-    let mut left_spans = vec![Span::raw(" ")];
+    let mut left_spans = vec![Span::styled(" ", Style::default().bg(pill_bg))];
     left_spans.extend(brand::lockup_spans(t));
     left_spans.push(Span::styled(
         "  ● ",
-        Style::default().fg(s_color).bg(t.chrome),
+        Style::default().fg(s_color).bg(pill_bg),
     ));
     left_spans.push(Span::styled(
         status_lbl,
-        Style::default().fg(s_color).bg(t.chrome),
+        Style::default().fg(s_color).bg(pill_bg),
     ));
     f.render_widget(
-        Paragraph::new(Line::from(left_spans)).style(Style::default().bg(t.chrome)),
+        Paragraph::new(Line::from(left_spans)).style(Style::default().bg(pill_bg)),
         cols[0],
     );
+    ws.hitmap.push(cols[0], HomeHitTarget::StatusSyncPill);
     f.render_widget(
         Paragraph::new(Line::styled(
             truncate_end(&right_msg, usize::from(cols[1].width)),

@@ -23,6 +23,7 @@ use super::home_events;
 use super::home_hitmap::HomeHitMap;
 use super::modal_host::{ModalHost, ModalKind};
 use super::state::{AppState, FileRow, FileStatusKind};
+use super::sync_settings_sheet::SyncSettingsSheetState;
 use super::theme::ThemeTokens;
 use super::toast::{ToastStack, ToastTone};
 use super::workspace_render;
@@ -36,6 +37,7 @@ pub enum WorkspaceScope {
     Home,
     AllFiles,
     Recent,
+    LiveSync,
     Skipped,
     Folder(BindingId),
     Channel(ChannelId),
@@ -50,6 +52,7 @@ pub enum WorkspaceOverlay {
     Shortcuts,
     InspectorSheet,
     ConfirmRemove(BindingId),
+    SyncSettings(BindingId),
     AddSync,
 }
 
@@ -63,6 +66,7 @@ pub struct WorkspaceState {
     pub sidebar_open: bool,
     pub sidebar_scroll: usize,
     pub overview_scroll: usize,
+    pub live_sync_scroll: usize,
     pub inspector_open: bool,
     pub file_list_focused: bool,
     pub hovered_row: Option<usize>,
@@ -72,6 +76,7 @@ pub struct WorkspaceState {
     pub throbber: ThrobberState,
     pub last_frame_at: Instant,
     pub add_sync: AddSyncSheetState,
+    pub sync_settings: Option<SyncSettingsSheetState>,
     pub last_stage_width: u16,
     pub technical_expanded: bool,
     pub selected_row: usize,
@@ -104,6 +109,7 @@ impl WorkspaceState {
             sidebar_open: true,
             sidebar_scroll: 0,
             overview_scroll: 0,
+            live_sync_scroll: 0,
             inspector_open: false,
             file_list_focused: true,
             hovered_row: None,
@@ -113,6 +119,7 @@ impl WorkspaceState {
             throbber: ThrobberState::default(),
             last_frame_at: Instant::now(),
             add_sync: AddSyncSheetState::new(DeletePolicy::KeepRemote),
+            sync_settings: None,
             last_stage_width: 0,
             technical_expanded: false,
             selected_row: 0,
@@ -203,10 +210,27 @@ impl WorkspaceState {
         self.modals.push(ModalKind::CreateChannelSheet);
     }
 
+    pub fn open_sync_settings_sheet(&mut self, binding_id: BindingId, state: &AppState) -> bool {
+        let Some(status) = state
+            .bindings
+            .iter()
+            .find(|b| b.binding.binding_id == binding_id)
+        else {
+            return false;
+        };
+        self.sync_settings = Some(SyncSettingsSheetState::from_binding(status));
+        self.overlay = WorkspaceOverlay::SyncSettings(binding_id);
+        self.modals.push(ModalKind::SyncSettingsRow(binding_id));
+        true
+    }
+
     /// Synchronizes legacy `overlay` enum with the central `ModalHost` stack.
     pub fn set_overlay(&mut self, next: WorkspaceOverlay) {
         self.overlay = next;
         self.modals.clear();
+        if !matches!(next, WorkspaceOverlay::SyncSettings(_)) {
+            self.sync_settings = None;
+        }
         let kind = match next {
             WorkspaceOverlay::None => return,
             WorkspaceOverlay::Transfers => ModalKind::TransfersPopover,
@@ -214,6 +238,7 @@ impl WorkspaceState {
             WorkspaceOverlay::Shortcuts => ModalKind::ShortcutsHud,
             WorkspaceOverlay::InspectorSheet => ModalKind::InspectorSheet,
             WorkspaceOverlay::ConfirmRemove(bid) => ModalKind::ConfirmDialog(bid),
+            WorkspaceOverlay::SyncSettings(bid) => ModalKind::SyncSettingsRow(bid),
             WorkspaceOverlay::AddSync => ModalKind::AddSyncSheet,
         };
         self.modals.push(kind);
@@ -222,13 +247,16 @@ impl WorkspaceState {
     /// Pops the topmost modal and updates `overlay` so both views stay strictly in sync.
     pub fn sync_overlay_from_modals(&mut self) {
         self.overlay = match self.modals.top() {
-            None | Some(ModalKind::Spotlight | ModalKind::QuickLook) => WorkspaceOverlay::None,
+            None | Some(ModalKind::Spotlight | ModalKind::QuickLook) => {
+                self.sync_settings = None;
+                WorkspaceOverlay::None
+            }
             Some(
                 ModalKind::AddSyncSheet
                 | ModalKind::SyncSettingsGlobal
-                | ModalKind::SyncSettingsRow(_)
                 | ModalKind::CreateChannelSheet,
             ) => WorkspaceOverlay::AddSync,
+            Some(ModalKind::SyncSettingsRow(bid)) => WorkspaceOverlay::SyncSettings(bid),
             Some(ModalKind::TransfersPopover) => WorkspaceOverlay::Transfers,
             Some(ModalKind::ContextMenu) => WorkspaceOverlay::ContextMenu,
             Some(ModalKind::ShortcutsHud) => WorkspaceOverlay::Shortcuts,
@@ -290,7 +318,10 @@ impl WorkspaceState {
             .file_rows
             .iter()
             .filter(|r| match self.scope {
-                WorkspaceScope::Home | WorkspaceScope::AllFiles | WorkspaceScope::Recent => true,
+                WorkspaceScope::Home
+                | WorkspaceScope::AllFiles
+                | WorkspaceScope::Recent
+                | WorkspaceScope::LiveSync => true,
                 WorkspaceScope::Skipped => r.status == FileStatusKind::Skipped,
                 WorkspaceScope::Folder(bid) => r.binding_id == bid,
                 WorkspaceScope::Channel(cid) => r.channel_id == cid,

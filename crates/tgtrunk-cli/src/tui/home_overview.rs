@@ -156,6 +156,7 @@ pub fn render(
                 .map(std::path::Path::to_path_buf);
             let adapter = FileTableAdapter {
                 rows: &recent,
+                transfers: &state.transfers.active,
                 stage_width: tbl_rect.width,
                 channel_mode: false,
                 focused: ws.file_list_focused,
@@ -214,15 +215,32 @@ fn render_kpi_row(
         .spacing(2)
         .split(area);
     let wide = area.width >= 78;
-    let cards = [
+    let (storage_sub, storage_fg) = if state.transfers.has_active() {
+        let active_n = state.transfers.in_progress_items().len();
+        let pct = state.transfers.overall_pct().unwrap_or(0);
         (
-            if wide { "SYNCED STORAGE" } else { "STORAGE" },
-            HumanBytes(total_bytes).to_string(),
+            format!(
+                "{} · Syncing {} ({pct}%)",
+                pluralize(rows.len(), "file", "files"),
+                pluralize(active_n, "file", "files"),
+            ),
+            t.accent_hover,
+        )
+    } else {
+        (
             format!(
                 "{} · All up to date",
                 pluralize(rows.len(), "file", "files")
             ),
             t.muted,
+        )
+    };
+    let cards = [
+        (
+            if wide { "SYNCED STORAGE" } else { "STORAGE" },
+            HumanBytes(total_bytes).to_string(),
+            storage_sub,
+            storage_fg,
         ),
         (
             if wide { "SYNCED FOLDERS" } else { "FOLDERS" },
@@ -396,10 +414,17 @@ fn render_folder_card(
         } else {
             ("Keep in Telegram", t.muted)
         };
-        let suffix = format!(
-            " · {} · {mode} · ",
-            pluralize(b.synced_count, "item", "items")
-        );
+        let sync_mid = if b.pending_jobs > 0 {
+            format!(" · Syncing ({} remaining) · {mode} · ", b.pending_jobs)
+        } else if b.sync_in_flight {
+            format!(" · Syncing · {mode} · ")
+        } else {
+            format!(
+                " · {} · {mode} · ",
+                pluralize(b.synced_count, "item", "items")
+            )
+        };
+        let suffix = sync_mid;
         let path_budget = usize::from(rows[1].width)
             .saturating_sub(3 + display_width(&suffix) + display_width(del));
         let path_shown = truncate_middle(&path, path_budget);

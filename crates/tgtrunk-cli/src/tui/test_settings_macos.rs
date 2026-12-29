@@ -122,10 +122,10 @@ fn mac_settings_tabs_isolate_numeric_ids_to_technical_info_and_persist_login() {
         .collect();
     assert!(tech_txt.contains("-100999888") && tech_txt.contains("local.db"));
 
-    // Pressing 'l' in General toggles start_at_login preference immediately.
+    // Pressing Space in General toggles start_at_login preference immediately.
     let mut tab = MacSettingsTab::General;
     let act = settings_macos::handle_key(
-        KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
         &s,
         &mut tab,
     );

@@ -47,10 +47,12 @@ pub fn handle_key_event(
                         views.quick_look = None;
                     }
                     super::modal_host::ModalKind::SyncSettingsGlobal
-                    | super::modal_host::ModalKind::SyncSettingsRow(_)
                     | super::modal_host::ModalKind::CreateChannelSheet => {
                         views.workspace.add_sync.sub_overlay =
                             super::add_sync_sheet::AddSyncSubOverlay::None;
+                    }
+                    super::modal_host::ModalKind::SyncSettingsRow(_) => {
+                        views.workspace.sync_settings = None;
                     }
                     _ => {}
                 }
@@ -59,9 +61,25 @@ pub fn handle_key_event(
             }
             super::modal_host::ModalKeyDecision::ForwardToTop(kind) => {
                 return match kind {
+                    super::modal_host::ModalKind::SyncSettingsRow(_) => {
+                        let out = views.workspace.sync_settings.as_mut().and_then(|sheet| {
+                            super::sync_settings_sheet::handle_key(key, sheet, &state.bindings)
+                        });
+                        match out {
+                            Some(super::sync_settings_sheet::SyncSettingsIntent::Close) => {
+                                views.workspace.sync_settings = None;
+                                let _ = views.workspace.modals.pop();
+                                views.workspace.sync_overlay_from_modals();
+                                None
+                            }
+                            Some(super::sync_settings_sheet::SyncSettingsIntent::Save(upd)) => {
+                                Some(Action::UpdateBinding(Box::new(upd)))
+                            }
+                            None => None,
+                        }
+                    }
                     super::modal_host::ModalKind::AddSyncSheet
                     | super::modal_host::ModalKind::SyncSettingsGlobal
-                    | super::modal_host::ModalKind::SyncSettingsRow(_)
                     | super::modal_host::ModalKind::CreateChannelSheet => {
                         let out =
                             super::add_sync_events::handle_key(key, &mut views.workspace.add_sync);
@@ -364,10 +382,12 @@ pub(super) fn handle_mouse_event_live(
                         views.quick_look = None;
                     }
                     super::modal_host::ModalKind::SyncSettingsGlobal
-                    | super::modal_host::ModalKind::SyncSettingsRow(_)
                     | super::modal_host::ModalKind::CreateChannelSheet => {
                         views.workspace.add_sync.sub_overlay =
                             super::add_sync_sheet::AddSyncSubOverlay::None;
+                    }
+                    super::modal_host::ModalKind::SyncSettingsRow(_) => {
+                        views.workspace.sync_settings = None;
                     }
                     _ => {}
                 }
@@ -376,6 +396,23 @@ pub(super) fn handle_mouse_event_live(
             }
             super::modal_host::ModalMouseDecision::ForwardToTop(kind) => {
                 return match kind {
+                    super::modal_host::ModalKind::SyncSettingsRow(_) => {
+                        let out = views.workspace.sync_settings.as_mut().and_then(|sheet| {
+                            super::sync_settings_sheet::handle_mouse(mouse, sheet, &state.bindings)
+                        });
+                        match out {
+                            Some(super::sync_settings_sheet::SyncSettingsIntent::Close) => {
+                                views.workspace.sync_settings = None;
+                                let _ = views.workspace.modals.pop();
+                                views.workspace.sync_overlay_from_modals();
+                                None
+                            }
+                            Some(super::sync_settings_sheet::SyncSettingsIntent::Save(upd)) => {
+                                Some(Action::UpdateBinding(Box::new(upd)))
+                            }
+                            None => None,
+                        }
+                    }
                     super::modal_host::ModalKind::QuickLook => {
                         let idx = views.quick_look.as_ref().map_or(0, |(i, _)| *i);
                         match super::quick_look::handle_mouse(mouse, &views.quick_look_hits) {
@@ -442,7 +479,6 @@ pub(super) fn handle_mouse_event_live(
                     }
                     super::modal_host::ModalKind::AddSyncSheet
                     | super::modal_host::ModalKind::SyncSettingsGlobal
-                    | super::modal_host::ModalKind::SyncSettingsRow(_)
                     | super::modal_host::ModalKind::CreateChannelSheet => {
                         let out = super::add_sync_events::handle_mouse(
                             mouse,

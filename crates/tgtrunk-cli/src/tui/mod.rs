@@ -23,6 +23,8 @@ pub mod folders;
 pub mod home_events;
 pub mod home_hitmap;
 pub mod home_overview;
+pub mod live_sync_render;
+pub mod mac_card;
 pub mod mac_controls;
 pub mod mac_primitives;
 pub mod mac_sheet;
@@ -38,10 +40,14 @@ pub mod quick_look;
 mod runtime;
 pub mod settings;
 pub mod settings_macos;
+mod settings_macos_tabs;
 mod settings_panels;
 pub mod shell;
 pub mod spotlight;
 pub mod state;
+pub mod sync_settings_sheet;
+#[cfg(test)]
+mod test_final_master;
 #[cfg(test)]
 mod test_first_sync;
 #[cfg(test)]
@@ -73,6 +79,7 @@ mod test_workspace;
 pub mod text_fit;
 pub mod theme;
 pub mod toast;
+pub mod transfers;
 pub mod widgets;
 pub mod workspace;
 mod workspace_overlays;

@@ -137,6 +137,38 @@ pub fn spawn_add_binding_with_promotion(
     });
 }
 
+/// Atomically updates an existing binding's mode, delete policy, and subfolder without restart.
+pub fn spawn_update_binding(
+    coordinator: Arc<CliCoordinator>,
+    update: tgtrunk_model::BindingUpdate,
+    folder_leaf: String,
+    tx: mpsc::Sender<RuntimeMsg>,
+) {
+    tokio::spawn(async move {
+        let switched_to_mirror = update.sync_mode == SyncMode::Mirror;
+        let bid = update.binding_id;
+        match coordinator.update_binding(update).await {
+            Ok(_) => {
+                let _ = tx
+                    .send(RuntimeMsg::Notice(format!(
+                        "Updated sync settings for \"{folder_leaf}\""
+                    )))
+                    .await;
+                if switched_to_mirror {
+                    spawn_sync_binding(coordinator, bid, tx);
+                }
+            }
+            Err(err) => {
+                let _ = tx
+                    .send(RuntimeMsg::TaskErr(format!(
+                        "Couldn't update sync settings: {err}"
+                    )))
+                    .await;
+            }
+        }
+    });
+}
+
 pub fn spawn_sync_binding(
     coordinator: Arc<CliCoordinator>,
     binding_id: BindingId,

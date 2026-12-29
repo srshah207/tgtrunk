@@ -211,10 +211,15 @@ impl AddSyncSheetState {
     }
 
     pub fn can_submit(&self) -> bool {
+        // INVARIANT: Valid folder + channel + zero conflict enables Start Syncing immediately,
+        // even while async metadata preview is still computing.
         !self.folder_path.trim().is_empty()
             && self.selected_channel_opt().is_some()
             && self.error.is_none()
-            && matches!(self.preview, AddSyncPreview::Ready(_))
+            && !matches!(
+                self.preview,
+                AddSyncPreview::Blocked(_) | AddSyncPreview::Error(_)
+            )
     }
 
     pub fn disabled_hint(&self) -> &'static str {
@@ -224,10 +229,8 @@ impl AddSyncSheetState {
             "Pick a channel to start"
         } else if matches!(self.preview, AddSyncPreview::Blocked(_)) || self.error.is_some() {
             "Resolve the warning above"
-        } else if matches!(self.preview, AddSyncPreview::Computing) {
-            "Checking folder…"
         } else {
-            "Waiting for folder preview"
+            "Ready to sync"
         }
     }
 

@@ -191,6 +191,61 @@ pub fn reparent_root_nodes_under_dir(
     Ok(moved)
 }
 
+/// Renames or reparents an existing virtual binding subtree inside `LoroTree` without re-uploading.
+pub fn rename_subtree_in_meta(
+    meta: &dyn MetadataStore,
+    old_prefix: Option<&RelPath>,
+    new_prefix: Option<&RelPath>,
+) -> Result<usize, TgTrunkError> {
+    if old_prefix == new_prefix {
+        return Ok(0);
+    }
+    let Some(old) = old_prefix else {
+        return match new_prefix {
+            Some(target) => reparent_root_nodes_under_dir(meta, target),
+            None => Ok(0),
+        };
+    };
+    let snap = meta.to_tree_snapshot()?;
+    let Some(old_dir) = snap.dirs.iter().find(|d| &d.rel_path == old) else {
+        return Ok(0);
+    };
+    let Some(target) = new_prefix else {
+        // Moving a namespaced subtree back to channel root reparents its direct children to Root.
+        let prefix_s = format!("{}/", old.as_str());
+        let mut moved = 0_usize;
+        for d in &snap.dirs {
+            if let Some(rest) = d.rel_path.as_str().strip_prefix(&prefix_s)
+                && !rest.contains('/')
+            {
+                meta.move_node(&d.node_id, None, &d.name)?;
+                moved += 1;
+            }
+        }
+        for f in &snap.files {
+            if let Some(rest) = f.rel_path.as_str().strip_prefix(&prefix_s)
+                && !rest.contains('/')
+            {
+                meta.move_node(&f.node_id, None, &f.name)?;
+                moved += 1;
+            }
+        }
+        return Ok(moved);
+    };
+    let segs: Vec<&str> = target.segments().collect();
+    let Some((new_leaf, parent_segs)) = segs.split_last() else {
+        return Ok(0);
+    };
+    let new_parent_id = if parent_segs.is_empty() {
+        None
+    } else {
+        let parent_rel = RelPath::parse(&parent_segs.join("/"))?;
+        Some(meta.upsert_dir(&parent_rel)?)
+    };
+    meta.move_node(&old_dir.node_id, new_parent_id.as_ref(), new_leaf)?;
+    Ok(1)
+}
+
 fn local_paths_overlap(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| {
         let s = strip_verbatim_prefix(p.to_path_buf())

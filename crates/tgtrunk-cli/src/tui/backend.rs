@@ -24,7 +24,7 @@ pub use super::backend_tasks::{
     AddBindingRequest, PreviewRequest, clear_dir_contents, dir_size_bytes,
     spawn_add_binding_with_promotion, spawn_apply_update, spawn_confirm_deletes, spawn_fetch_node,
     spawn_preview_binding, spawn_restart_after_sign_out, spawn_rollback_update, spawn_sync_all,
-    spawn_sync_binding, spawn_update_check,
+    spawn_sync_binding, spawn_update_binding, spawn_update_check,
 };
 use super::runtime::CachedSnapshot;
 use super::state::ActiveScreen;
