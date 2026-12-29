@@ -125,8 +125,13 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Check tgtrunk-transport-tdlib with static TDLib
-        run: cargo check --release --locked -p tgtrunk-transport-tdlib --features tdlib-rs/static --target ${{ matrix.target }}
+      - name: Install Linux FUSE 3 system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfuse3-dev pkg-config
+      - name: Build tgtrunk-daemon with static TDLib (verifies native linking)
+        run: cargo build --release --locked -p tgtrunk-daemon --features tgtrunk-transport-tdlib/static --target ${{ matrix.target }}
 
   publish-release:
     name: Publish GitHub Release

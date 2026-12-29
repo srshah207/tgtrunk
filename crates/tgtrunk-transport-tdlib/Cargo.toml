@@ -9,6 +9,9 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+static = ["tdlib-rs/static"]
+
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
