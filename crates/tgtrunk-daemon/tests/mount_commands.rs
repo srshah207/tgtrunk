@@ -160,13 +160,16 @@ async fn pin_blocks_dehydrate_cross_channel_rename_rejected_and_keep_remote_dele
             new_rel_path: RelPath::parse("renamed.pdf").expect("rel"),
         })
         .await;
-    match rename_same {
-        DaemonResponse::Error { message, .. } => assert!(
-            message.contains("M3.5b"),
-            "expected honest M3.5b deferral instead of fake Ack, got: {message}"
-        ),
-        other => panic!("expected Error for unimplemented live rename, got: {other:?}"),
-    }
+    assert!(matches!(rename_same, DaemonResponse::Ack));
+    assert_eq!(
+        ws.binding_store(b1)
+            .get_synced_file_by_node(&node_id)
+            .expect("get renamed")
+            .expect("row exists")
+            .rel_path
+            .as_str(),
+        "renamed.pdf"
+    );
 
     let delete_keep = backend
         .handle_command(DaemonCommand::DeleteVirtualPath {
@@ -355,4 +358,115 @@ async fn create_mount_binding_dynamically_refreshes_live_provider() {
         .await
         .expect("refresh live mount");
     assert_eq!(*recorder.published.lock().expect("lock"), vec![0, 1]);
+}
+
+#[tokio::test]
+async fn mirror_delete_enforces_mass_delete_guard_and_dirty_replay_validates_sha_and_size() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let ws = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("ws"));
+    ws.upsert_channel(&ChannelRecord {
+        channel_id: ChannelId::new(-1_077),
+        title: "MirrorDocs".to_owned(),
+        checkpoint_msg_id: None,
+        last_loro_vv: None,
+        last_snapshot_edit_date: 0,
+        last_seen_at: Some(1),
+    })
+    .expect("channel");
+    let bid = BindingId::new();
+    ws.create_mount_only_binding(&SyncBinding {
+        binding_id: bid,
+        channel_id: ChannelId::new(-1_077),
+        local_root: None,
+        remote_prefix: None,
+        sync_mode: SyncMode::OnDemand,
+        delete_policy: DeletePolicy::Mirror,
+        paused: false,
+        created_at: 1,
+    })
+    .expect("binding");
+    let sole_node = NodeId::new();
+    let staged_ok = temp.path().join("edited.txt");
+    std::fs::write(&staged_ok, b"fresh-bytes").expect("write staged");
+    let ok_sha = tgtrunk_fs::sha256_path(&staged_ok).expect("hash");
+    ws.binding_store(bid)
+        .upsert_synced_file(&FileEntry {
+            node_id: sole_node,
+            rel_path: RelPath::parse("edited.txt").expect("rel"),
+            name: "edited.txt".to_owned(),
+            size: 11,
+            mtime: 1,
+            sha256: ok_sha.clone(),
+            msg_id: None,
+            remote_file_id: None,
+            device_id: DeviceId::new(),
+        })
+        .expect("seed file");
+
+    let backend = CoordinatorDaemonBackend::new(
+        temp.path().to_path_buf(),
+        "0.1.0",
+        Arc::clone(&ws),
+        Arc::new(NoopAutostart),
+        CancellationToken::new(),
+    )
+    .with_mount_provider(None);
+
+    // Deleting 1 of 1 file (100% > 50%) trips the Mass-Delete Guard.
+    let del = backend
+        .handle_command(DaemonCommand::DeleteVirtualPath {
+            binding_id: bid,
+            node_id: sole_node,
+        })
+        .await;
+    match del {
+        DaemonResponse::Error { message, .. } => assert!(message.contains("mass-delete guard")),
+        other => panic!("expected mass-delete guard error, got {other:?}"),
+    }
+
+    // Dirty replay queues valid file and rejects >2 GiB file into Error state.
+    let huge_node = NodeId::new();
+    ws.upsert_mount_node_state(&MountNodeState {
+        binding_id: bid,
+        node_id: sole_node,
+        hydration_state: HydrationState::DirtyLocal,
+        pinned_offline: false,
+        staged_path: Some(staged_ok),
+        staged_sha256: Some(ok_sha),
+        staged_mtime: Some(10),
+        size_bytes: 11,
+        last_error: None,
+        updated_at: 1,
+    })
+    .expect("seed dirty ok");
+    ws.upsert_mount_node_state(&MountNodeState {
+        binding_id: bid,
+        node_id: huge_node,
+        hydration_state: HydrationState::DirtyLocal,
+        pinned_offline: false,
+        staged_path: Some(temp.path().join("huge.bin")),
+        staged_sha256: None,
+        staged_mtime: None,
+        size_bytes: 3 * 1024 * 1024 * 1024,
+        last_error: None,
+        updated_at: 2,
+    })
+    .expect("seed dirty huge");
+
+    let replayed = backend.replay_dirty_mount_nodes(false).expect("replay");
+    assert_eq!(replayed, 1);
+    assert_eq!(
+        ws.get_mount_node_state(bid, &huge_node)
+            .expect("get huge")
+            .expect("huge row")
+            .hydration_state,
+        HydrationState::Error
+    );
+    assert_eq!(
+        ws.binding_store(bid)
+            .list_pending_jobs()
+            .expect("pending")
+            .len(),
+        1
+    );
 }

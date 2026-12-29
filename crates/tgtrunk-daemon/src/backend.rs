@@ -12,6 +12,7 @@ use tgtrunk_engine::mount_state::{
     HydrationEvent, MountAction, MountBindingLabel, compute_mount_folder_names,
     partition_case_fold_collisions, plan_mount_delete, plan_mount_rename, transition_hydration,
 };
+use tgtrunk_engine::writeback::{FloodWaitScheduler, check_writeback_size_limit};
 use tgtrunk_engine::{EngineConfig, MultiBindingCoordinator};
 use tgtrunk_fs::{EchoGuard, LocalFs};
 use tgtrunk_ipc::DaemonRequestHandler;
@@ -84,6 +85,7 @@ pub struct CoordinatorDaemonBackend {
     mount_root_override: Option<PathBuf>,
     active_hydrations: Arc<AtomicUsize>,
     mount_requests: Arc<std::sync::Mutex<std::collections::HashMap<NodeId, HydrationRequest>>>,
+    flood_scheduler: Arc<std::sync::Mutex<FloodWaitScheduler>>,
     runtime: Arc<RwLock<RuntimeState>>,
     lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
     events: broadcast::Sender<DaemonEvent>,
@@ -127,6 +129,7 @@ impl CoordinatorDaemonBackend {
             mount_root_override: None,
             active_hydrations: Arc::new(AtomicUsize::new(0)),
             mount_requests: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            flood_scheduler: Arc::new(std::sync::Mutex::new(FloodWaitScheduler::default())),
             runtime: Arc::new(RwLock::new(RuntimeState {
                 transport: None,
                 coordinator: None,
@@ -398,6 +401,61 @@ impl CoordinatorDaemonBackend {
         if let Err(err) = self.activate_mount_if_needed().await {
             warn!("virtual mount activation skipped: {err}");
         }
+        let is_premium = coord.account_info().await.is_ok_and(|i| i.is_premium);
+        if let Err(err) = self.replay_dirty_mount_nodes(is_premium) {
+            warn!("dirty mount replay skipped: {err}");
+        }
+    }
+
+    /// Scans `dirty_local` nodes after reboot, verifies SHA-256 + size cap, and queues uploads.
+    pub fn replay_dirty_mount_nodes(&self, is_premium: bool) -> Result<usize, TgTrunkError> {
+        let dirty_nodes = self.ws.list_dirty_mount_nodes()?;
+        let mut replayed = 0_usize;
+        for mut state in dirty_nodes {
+            if let Err(err) = check_writeback_size_limit(state.size_bytes, is_premium) {
+                state.hydration_state = HydrationState::Error;
+                state.last_error = Some(err.to_string());
+                state.updated_at = SystemClock.now_unix();
+                self.ws.upsert_mount_node_state(&state)?;
+                continue;
+            }
+            let Some(staged_path) = state.staged_path.clone() else {
+                state.hydration_state = HydrationState::Error;
+                state.last_error = Some("missing staged file for pending upload".to_owned());
+                state.updated_at = SystemClock.now_unix();
+                self.ws.upsert_mount_node_state(&state)?;
+                continue;
+            };
+            if let Some(expected_sha) = &state.staged_sha256 {
+                let actual_sha = tgtrunk_fs::sha256_path(&staged_path)?;
+                if actual_sha != *expected_sha {
+                    state.hydration_state = HydrationState::Error;
+                    state.last_error =
+                        Some("staged file checksum changed before upload".to_owned());
+                    state.updated_at = SystemClock.now_unix();
+                    self.ws.upsert_mount_node_state(&state)?;
+                    continue;
+                }
+            }
+            let store = self.ws.binding_store(state.binding_id);
+            let rel_path = match store.get_synced_file_by_node(&state.node_id)? {
+                Some(entry) => entry.rel_path,
+                None => {
+                    let Some(name) = staged_path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    RelPath::parse(name)?
+                }
+            };
+            store.enqueue_job(
+                tgtrunk_model::QueueJobKind::Upload,
+                Some(state.node_id),
+                &rel_path,
+                None,
+            )?;
+            replayed += 1;
+        }
+        Ok(replayed)
     }
 
     /// Starts the OS virtual mount and publishes placeholders when mount-only bindings exist.
@@ -745,6 +803,11 @@ impl CoordinatorDaemonBackend {
         } else {
             DaemonHealth::Running
         };
+        let flood_wait_secs = self
+            .flood_scheduler
+            .lock()
+            .ok()
+            .and_then(|mut s| s.max_remaining_secs(SystemClock.now_unix()));
         DaemonStatus {
             protocol_version: DaemonProtocolVersion::CURRENT,
             daemon_version: self.version.clone(),
@@ -757,6 +820,7 @@ impl CoordinatorDaemonBackend {
             active_transfers,
             paused_deletes_total,
             tdlib_cache_bytes,
+            flood_wait_secs,
         }
     }
 
@@ -901,11 +965,37 @@ impl CoordinatorDaemonBackend {
                 let _ = self.ws.delete_mount_node_state(binding_id, &node_id);
             }
             MountAction::EnqueueMirrorDelete => {
-                // Avoid bypassing the mass-delete guard by enqueueing DeleteRemote directly.
-                return Err(TgTrunkError::InvalidState(
-                    "mirror virtual-mount delete must run through live coordinator sync (planned in M3.5b)"
-                        .to_owned(),
-                ));
+                let total_synced = store.list_synced_files()?.len();
+                let pending_deletes = store
+                    .list_pending_jobs()?
+                    .iter()
+                    .filter(|j| j.kind == tgtrunk_model::QueueJobKind::DeleteRemote)
+                    .count()
+                    + 1;
+                // Enforce the same >50% Mass-Delete Guard used by two-way mirror sync.
+                if total_synced > 0 && pending_deletes * 2 > total_synced {
+                    let _ = self.events.send(DaemonEvent::Binding(Box::new(
+                        tgtrunk_model::BindingEvent {
+                            binding_id,
+                            channel_id: self.resolve_binding_meta(binding_id)?.0,
+                            event: tgtrunk_model::SyncEvent::DeleteGuardPaused {
+                                count: pending_deletes,
+                                total_synced,
+                            },
+                        },
+                    )));
+                    return Err(TgTrunkError::InvalidState(format!(
+                        "mass-delete guard paused deleting '{}/{}' synced files; confirm explicitly",
+                        pending_deletes, total_synced
+                    )));
+                }
+                store.enqueue_job(
+                    tgtrunk_model::QueueJobKind::DeleteRemote,
+                    Some(node_id),
+                    &entry.rel_path,
+                    entry.msg_id,
+                )?;
+                let _ = self.ws.delete_mount_node_state(binding_id, &node_id);
             }
         }
         Ok(())
@@ -1161,22 +1251,32 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
             DaemonCommand::RenameVirtualPath {
                 from_binding,
                 to_binding,
-                ..
+                node_id,
+                new_rel_path,
             } => {
                 let backend = self.clone();
                 let res = run_blocking(move || {
                     let (from_ch, _) = backend.resolve_binding_meta(from_binding)?;
                     let (to_ch, _) = backend.resolve_binding_meta(to_binding)?;
                     plan_mount_rename(from_ch, to_ch)?;
-                    // Never return fake Ack until live CRDT/remote rename is wired (M3.5b).
-                    Err(TgTrunkError::InvalidState(
-                        "same-channel virtual-mount rename requires live remote metadata sync (planned in M3.5b)"
-                            .to_owned(),
-                    ))
+                    if from_binding != to_binding {
+                        return Err(TgTrunkError::InvalidState(
+                            "moving across separate binding prefixes is not supported; copy instead"
+                                .to_owned(),
+                        ));
+                    }
+                    backend
+                        .ws
+                        .rename_synced_file_rel_path(from_binding, &node_id, &new_rel_path)
                 })
                 .await;
                 match res {
-                    Ok(()) => DaemonResponse::Ack,
+                    Ok(()) => {
+                        if let Err(err) = self.refresh_mount_entries().await {
+                            warn!("mount refresh after rename skipped: {err}");
+                        }
+                        DaemonResponse::Ack
+                    }
                     Err(err) => err_reply(err),
                 }
             }

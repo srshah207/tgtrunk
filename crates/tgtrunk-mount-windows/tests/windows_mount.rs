@@ -220,6 +220,16 @@ fn smoke_register_placeholder_and_disconnect_keeps_placeholder() {
                 .exists()
         );
 
+        // Exercise M3.5b write-back conversion for a brand-new regular file dropped into TgTrunk.
+        let new_file = root.join("Courses").join("2026").join("local-new.txt");
+        fs::write(&new_file, b"created locally").expect("write local-new");
+        provider
+            .convert_file_to_placeholder(&new_file, NodeId::new())
+            .expect("convert regular file to placeholder");
+        provider
+            .mark_placeholder_in_sync(&new_file)
+            .expect("mark placeholder in sync");
+
         // Read from a child process so block_implicit_hydration() permits third-party hydration.
         let copy_dst = temp.path().join("hydrated.bin");
         let ps_cmd = format!(

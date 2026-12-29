@@ -62,6 +62,8 @@ pub struct DaemonStatus {
     pub active_transfers: usize,
     pub paused_deletes_total: usize,
     pub tdlib_cache_bytes: u64,
+    #[serde(default)]
+    pub flood_wait_secs: Option<u64>,
 }
 
 /// Draft configuration submitted when previewing or creating a channel-folder binding.

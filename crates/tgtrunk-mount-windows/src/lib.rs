@@ -115,9 +115,17 @@ mod imp {
     /// Notified when Explorer cancels an in-flight `FETCH_DATA` request for `node_id`.
     pub type CancelCallback = Arc<dyn Fn(NodeId) + Send + Sync>;
 
+    /// Policy gate invoked synchronously before Explorer deletes a placeholder.
+    pub type DeleteCallback = Arc<dyn Fn(NodeId) -> Result<(), TgTrunkError> + Send + Sync>;
+
+    /// Policy gate invoked synchronously before Explorer renames/moves a placeholder.
+    pub type RenameCallback = Arc<dyn Fn(NodeId, &str) -> Result<(), TgTrunkError> + Send + Sync>;
+
     struct CfSyncFilter {
         fetch: Option<HydrationCallback>,
         cancel: Option<CancelCallback>,
+        delete: Option<DeleteCallback>,
+        rename: Option<RenameCallback>,
     }
 
     impl SyncFilter for CfSyncFilter {
@@ -197,19 +205,37 @@ mod imp {
 
         fn delete(
             &self,
-            _request: Request,
+            request: Request,
             ticket: ticket::Delete,
             _info: info::Delete,
         ) -> CResult<()> {
+            if let (Some(on_delete), Some(node_id)) =
+                (&self.delete, parse_node_blob(request.file_blob()))
+                && on_delete(node_id).is_err()
+            {
+                return ticket
+                    .pass()
+                    .map_err(|_| CloudErrorKind::Unsuccessful)
+                    .and(Err(CloudErrorKind::AccessDenied));
+            }
             ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
         }
 
         fn rename(
             &self,
-            _request: Request,
+            request: Request,
             ticket: ticket::Rename,
-            _info: info::Rename,
+            info: info::Rename,
         ) -> CResult<()> {
+            if let (Some(on_rename), Some(node_id)) =
+                (&self.rename, parse_node_blob(request.file_blob()))
+            {
+                let target_path = info.target_path();
+                let target = target_path.to_string_lossy();
+                if on_rename(node_id, &target).is_err() {
+                    return Err(CloudErrorKind::NotSupported);
+                }
+            }
             ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
         }
     }
@@ -235,6 +261,8 @@ mod imp {
         state: Mutex<Option<ProviderState>>,
         fetch: Option<HydrationCallback>,
         cancel: Option<CancelCallback>,
+        delete: Option<DeleteCallback>,
+        rename: Option<RenameCallback>,
         provider_suffix: String,
     }
 
@@ -244,6 +272,8 @@ mod imp {
                 state: Mutex::new(None),
                 fetch: None,
                 cancel: None,
+                delete: None,
+                rename: None,
                 provider_suffix: ACCOUNT_NAME.to_owned(),
             }
         }
@@ -264,6 +294,50 @@ mod imp {
         pub fn with_cancel_callback(mut self, cancel: CancelCallback) -> Self {
             self.cancel = Some(cancel);
             self
+        }
+
+        /// Attaches a policy gate invoked on placeholder delete (`KeepRemote` / `Mirror`).
+        pub fn with_delete_callback(mut self, delete: DeleteCallback) -> Self {
+            self.delete = Some(delete);
+            self
+        }
+
+        /// Attaches a policy gate invoked on placeholder rename/move (blocks cross-channel moves).
+        pub fn with_rename_callback(mut self, rename: RenameCallback) -> Self {
+            self.rename = Some(rename);
+            self
+        }
+
+        /// Converts a newly created regular file under `mount_root` into an in-sync placeholder.
+        pub fn convert_file_to_placeholder(
+            &self,
+            full_path: &Path,
+            node_id: NodeId,
+        ) -> Result<(), TgTrunkError> {
+            let mut ph = OpenOptions::new()
+                .write_access()
+                .exclusive()
+                .open(full_path)
+                .map_err(win_err)?;
+            ph.convert_to_placeholder(
+                ConvertOptions::default()
+                    .mark_in_sync()
+                    .blob(node_id.to_string().into_bytes()),
+                None,
+            )
+            .map_err(win_err)?;
+            Ok(())
+        }
+
+        /// Marks an edited placeholder back in sync after write-back upload commits.
+        pub fn mark_placeholder_in_sync(&self, full_path: &Path) -> Result<(), TgTrunkError> {
+            let mut ph = OpenOptions::new()
+                .write_access()
+                .exclusive()
+                .open(full_path)
+                .map_err(win_err)?;
+            ph.mark_in_sync(true, None).map_err(win_err)?;
+            Ok(())
         }
 
         fn build_sync_root_id(&self) -> Result<SyncRootId, TgTrunkError> {
@@ -457,6 +531,8 @@ mod imp {
             let filter = CfSyncFilter {
                 fetch: self.fetch.clone(),
                 cancel: self.cancel.clone(),
+                delete: self.delete.clone(),
+                rename: self.rename.clone(),
             };
             let connection = Session::new()
                 .block_implicit_hydration()
@@ -692,4 +768,4 @@ mod imp {
 
 pub use imp::WindowsCfapiProvider;
 #[cfg(target_os = "windows")]
-pub use imp::{CancelCallback, HydrationCallback};
+pub use imp::{CancelCallback, DeleteCallback, HydrationCallback, RenameCallback};

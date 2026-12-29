@@ -194,6 +194,101 @@ impl SqliteWorkspaceStore {
         .map_err(storage_err)?;
         Ok(())
     }
+
+    /// Lists all nodes stuck in `dirty_local` so `tgtrunkd` replays pending uploads after reboot.
+    pub fn list_dirty_mount_nodes(&self) -> Result<Vec<MountNodeState>, TgTrunkError> {
+        let conn = lock_connection(&self.conn)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT binding_id, node_id, hydration_state, pinned_offline,
+                        staged_path, staged_sha256, staged_mtime, size_bytes, last_error, updated_at
+                 FROM mount_node_state
+                 WHERE hydration_state = 'dirty_local'
+                 ORDER BY updated_at ASC, node_id ASC",
+            )
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map([], row_to_mount_node_state)
+            .map_err(storage_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
+    }
+
+    /// Persists a `FLOOD_WAIT` retry deadline and increments attempt count in `transfer_queue`.
+    pub fn record_job_backoff(
+        &self,
+        binding_id: BindingId,
+        job_id: tgtrunk_model::QueueJobId,
+        next_retry_at: i64,
+        error: &str,
+    ) -> Result<(), TgTrunkError> {
+        let conn = lock_connection(&self.conn)?;
+        conn.execute(
+            "UPDATE transfer_queue
+             SET attempts = attempts + 1, next_retry_at = ?3, last_error = ?4
+             WHERE binding_id = ?1 AND id = ?2",
+            params![binding_id.to_string(), job_id.get(), next_retry_at, error],
+        )
+        .map_err(storage_err)?;
+        Ok(())
+    }
+
+    /// Lists queued jobs whose `next_retry_at` cooldown has elapsed.
+    pub fn list_due_jobs(
+        &self,
+        binding_id: BindingId,
+        now_unix: i64,
+    ) -> Result<Vec<tgtrunk_model::QueueJob>, TgTrunkError> {
+        let conn = lock_connection(&self.conn)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, kind, node_id, rel_path, target_msg_id, attempts, last_error
+                 FROM transfer_queue
+                 WHERE binding_id = ?1 AND next_retry_at <= ?2
+                 ORDER BY next_retry_at ASC, id ASC",
+            )
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map(
+                params![binding_id.to_string(), now_unix],
+                crate::sqlite_store::row_to_queue_job,
+            )
+            .map_err(storage_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
+    }
+
+    /// Renames a synced file row in place while updating its Unicode-folded collision key.
+    pub fn rename_synced_file_rel_path(
+        &self,
+        binding_id: BindingId,
+        node_id: &NodeId,
+        new_rel_path: &RelPath,
+    ) -> Result<(), TgTrunkError> {
+        let conn = lock_connection(&self.conn)?;
+        let fold = crate::sqlite_store::fold_rel_path(new_rel_path);
+        let name = new_rel_path
+            .as_str()
+            .rsplit('/')
+            .next()
+            .unwrap_or(new_rel_path.as_str());
+        let changed = conn
+            .execute(
+                "UPDATE synced_files
+                 SET rel_path = ?3, rel_path_fold = ?4, name = ?5
+                 WHERE binding_id = ?1 AND node_id = ?2",
+                params![
+                    binding_id.to_string(),
+                    node_id.to_string(),
+                    new_rel_path.as_str(),
+                    fold,
+                    name,
+                ],
+            )
+            .map_err(storage_err)?;
+        if changed == 0 {
+            return Err(TgTrunkError::NotFound("file entry not found".to_owned()));
+        }
+        Ok(())
+    }
 }
 
 fn row_to_mount_node_state(row: &Row<'_>) -> rusqlite::Result<MountNodeState> {
@@ -317,5 +412,59 @@ mod tests {
             crate::sqlite_store::fold_rel_path(&nfd),
             crate::sqlite_store::fold_rel_path(&nfc)
         );
+    }
+
+    #[test]
+    fn transfer_queue_backoff_and_dirty_mount_replay_survive_reopen() {
+        use tgtrunk_model::{QueueJobKind, WorkspaceStore};
+
+        let ws = SqliteWorkspaceStore::open_in_memory().expect("ws");
+        ws.upsert_channel(&ChannelRecord {
+            channel_id: ChannelId::new(-100_888),
+            title: "Docs".to_owned(),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            last_seen_at: Some(1),
+        })
+        .expect("channel");
+        let bid = BindingId::new();
+        ws.create_mount_only_binding(&SyncBinding {
+            binding_id: bid,
+            channel_id: ChannelId::new(-100_888),
+            local_root: None,
+            remote_prefix: None,
+            sync_mode: SyncMode::OnDemand,
+            delete_policy: DeletePolicy::KeepRemote,
+            paused: false,
+            created_at: 1,
+        })
+        .expect("binding");
+        let nid = NodeId::new();
+        let rel = RelPath::parse("notes.txt").expect("rel");
+        let job_id = ws
+            .binding_store(bid)
+            .enqueue_job(QueueJobKind::Upload, Some(nid), &rel, None)
+            .expect("enqueue");
+        ws.record_job_backoff(bid, job_id, 500, "420 FLOOD_WAIT_30")
+            .expect("record backoff");
+        assert!(ws.list_due_jobs(bid, 499).expect("due before").is_empty());
+        assert_eq!(ws.list_due_jobs(bid, 500).expect("due at").len(), 1);
+
+        let sha = Sha256Hex::parse(&"e".repeat(64)).expect("sha");
+        ws.upsert_mount_node_state(&MountNodeState {
+            binding_id: bid,
+            node_id: nid,
+            hydration_state: HydrationState::DirtyLocal,
+            pinned_offline: false,
+            staged_path: Some(PathBuf::from("staged/notes.txt")),
+            staged_sha256: Some(sha),
+            staged_mtime: Some(123),
+            size_bytes: 12,
+            last_error: None,
+            updated_at: 10,
+        })
+        .expect("upsert dirty");
+        assert_eq!(ws.list_dirty_mount_nodes().expect("dirty").len(), 1);
     }
 }

@@ -45,6 +45,7 @@ impl DaemonRequestHandler for TestHandler {
                 active_transfers: 0,
                 paused_deletes_total: 0,
                 tdlib_cache_bytes: 0,
+                flood_wait_secs: None,
             }),
             DaemonCommand::SetAutostart { enabled } => DaemonResponse::Autostart(enabled),
             DaemonCommand::ShutdownForUpdate => {

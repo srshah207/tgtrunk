@@ -933,7 +933,7 @@ fn row_to_file_entry(row: &Row<'_>) -> rusqlite::Result<FileEntry> {
     })
 }
 
-fn row_to_queue_job(row: &Row<'_>) -> rusqlite::Result<QueueJob> {
+pub(crate) fn row_to_queue_job(row: &Row<'_>) -> rusqlite::Result<QueueJob> {
     let id: i64 = row.get(0)?;
     let raw_kind: String = row.get(1)?;
     let raw_node_id: Option<String> = row.get(2)?;

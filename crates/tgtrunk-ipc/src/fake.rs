@@ -163,6 +163,7 @@ impl SyncDaemonClient for FakeDaemonClient {
             active_transfers: st.bindings.iter().map(|b| b.active_transfers).sum(),
             paused_deletes_total: st.bindings.iter().map(|b| b.blocked_deletes).sum(),
             tdlib_cache_bytes: st.tdlib_cache_bytes,
+            flood_wait_secs: None,
         })
     }
 
