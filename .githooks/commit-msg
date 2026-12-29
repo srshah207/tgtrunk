@@ -4,7 +4,7 @@ msg_file="$1"
 subject="$(grep -v '^#' "$msg_file" | head -n 1)"
 
 case "$subject" in
-  "Merge "*|"Revert "*|"fixup! "*|"squash! "*)
+  "Merge "* | "Revert "* | "fixup! "* | "squash! "*)
     exit 0
     ;;
 esac

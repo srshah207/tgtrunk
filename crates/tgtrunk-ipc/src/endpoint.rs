@@ -37,7 +37,7 @@ impl IpcEndpoint {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let Self::UnixSocket(path) = self;
-            return Some(path.as_path());
+            Some(path.as_path())
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
