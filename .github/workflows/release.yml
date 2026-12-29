@@ -37,11 +37,11 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Install Linux FUSE 3 system libraries
+      - name: Install Linux FUSE 3 and libc++ system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfuse3-dev pkg-config
+          sudo apt-get install -y libfuse3-dev pkg-config libc++-dev libc++abi-dev
       - name: Build tgtrunk-cli, tgtrunk-daemon, and tgtrunk-tray release binaries
         run: cargo build --release --locked -p tgtrunk-cli -p tgtrunk-daemon -p tgtrunk-tray --target ${{ matrix.target }}
       - name: Stage and zip Windows bundle
@@ -81,10 +81,8 @@ jobs:
 
           if [ "$RUNNER_OS" = "macOS" ]; then
             lib_name="libtdjson.dylib"
-            lib_glob="*.dylib"
           else
             lib_name="libtdjson.so"
-            lib_glob="*.so*"
           fi
 
           # Support both Cargo 1.100 (`tdlib-rs/<hash>`) and classic (`tdlib-rs-<hash>`) layouts.
@@ -95,7 +93,12 @@ jobs:
           fi
           tdlib_dir=$(dirname "$tdlib_lib")
           # Dereference symlinks so release zips hold regular files on every OS.
-          cp -L "$tdlib_dir"/$lib_glob "$stage_dir/"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            libs=("$tdlib_dir"/*.dylib)
+          else
+            libs=("$tdlib_dir"/*.so*)
+          fi
+          cp -L "${libs[@]}" "$stage_dir/"
 
           archive="dist/tgtrunk-${version}-${{ matrix.target }}.zip"
           (cd "$stage_dir" && zip -r "../$(basename "$archive")" .)
@@ -125,11 +128,11 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Install Linux FUSE 3 system libraries
+      - name: Install Linux FUSE 3 and libc++ system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfuse3-dev pkg-config
+          sudo apt-get install -y libfuse3-dev pkg-config libc++-dev libc++abi-dev
       - name: Build tgtrunk-daemon with static TDLib (verifies native linking)
         run: cargo build --release --locked -p tgtrunk-daemon --features tgtrunk-transport-tdlib/static --target ${{ matrix.target }}
 
