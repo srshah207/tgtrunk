@@ -72,6 +72,8 @@ const TDLIB_DOWNLOAD_PRIORITY_MAX: i32 = 32;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 const TDLIB_NOT_FOUND_CODE: i32 = 404;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub const TDLIB_LOG_VERBOSITY_LEVEL: i32 = 1;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 const TDLIB_LOG_MAX_BYTES: i64 = 10 * 1024 * 1024;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 const LOG_OUT_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -868,12 +870,37 @@ impl Drop for ClosePendingOnExit {
 }
 
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
-pub(crate) fn tdlib_log_path(db_dir: &Path) -> PathBuf {
+pub fn tdlib_log_path(db_dir: &Path) -> PathBuf {
     let parent = db_dir
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(db_dir);
     parent.join("tdlib.log")
+}
+
+/// Companion log capturing TDLib C++ startup stderr before `setLogStream` runs.
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub fn tdlib_stderr_log_path(db_dir: &Path) -> PathBuf {
+    let parent = db_dir
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(db_dir);
+    parent.join("tdlib-stderr.log")
+}
+
+/// Ensures TDLib's log directory exists and returns the `tdlib.log` file path.
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub fn ensure_tdlib_log_dir(db_dir: &Path) -> Result<PathBuf, TgTrunkError> {
+    let log_path = tdlib_log_path(db_dir);
+    if let Some(parent) = log_path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|err| {
+            TgTrunkError::Filesystem(format!(
+                "failed to create TDLib log dir '{}': {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    Ok(log_path)
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -884,16 +911,10 @@ async fn initialize_client(
     db_encryption_key_b64: String,
     device_model: &str,
 ) -> Result<(), TgTrunkError> {
-    // Redirect TDLib C++ logs away from stderr/TUI before lowering verbosity.
-    let log_path = tdlib_log_path(&cfg.db_dir);
-    if let Some(parent) = log_path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|err| {
-            TgTrunkError::Filesystem(format!(
-                "failed to create TDLib log dir '{}': {err}",
-                parent.display()
-            ))
-        })?;
-    }
+    // GOTCHA: `tdlib-rs 1.4.0` omits `td_execute` and workspace forbids `unsafe`, so the CLI
+    // redirects OS `stderr` to `tdlib-stderr.log` before client creation; still switch TDLib's
+    // own stream and verbosity immediately as the first requests on this client.
+    let log_path = ensure_tdlib_log_dir(&cfg.db_dir)?;
     functions::set_log_stream(
         LogStream::File(LogStreamFile {
             path: log_path.to_string_lossy().into_owned(),
@@ -906,7 +927,7 @@ async fn initialize_client(
     .map_err(|err| map_tdlib_error("set_log_stream", err))?;
 
     // TDLib requires at least one request before emitting updates for a new client.
-    functions::set_log_verbosity_level(1, client_id)
+    functions::set_log_verbosity_level(TDLIB_LOG_VERBOSITY_LEVEL, client_id)
         .await
         .map_err(|err| map_tdlib_error("set_log_verbosity_level", err))?;
 
@@ -1880,9 +1901,14 @@ mod tests {
             PathBuf::from("/app/tdlib/tdlib.log")
         );
         assert_eq!(
+            tdlib_stderr_log_path(Path::new("/app/tdlib/db")),
+            PathBuf::from("/app/tdlib/tdlib-stderr.log")
+        );
+        assert_eq!(
             tdlib_log_path(Path::new("db")),
             PathBuf::from("db/tdlib.log")
         );
+        const { assert!(TDLIB_LOG_VERBOSITY_LEVEL <= 1) };
     }
 
     #[test]
