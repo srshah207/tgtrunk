@@ -20,9 +20,13 @@ pub struct ThemeTokens {
     pub chrome: Color,
     pub base: Color,
     pub surface: Color,
+    pub card_bg: Color,
     pub sheet_bg: Color,
     pub input_bg: Color,
     pub raised: Color,
+    pub btn_secondary_bg: Color,
+    pub btn_primary_pressed: Color,
+    pub btn_destructive_bg: Color,
     pub hover_bg: Color,
     pub pressed_bg: Color,
     pub divider: Color,
@@ -89,26 +93,26 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb(r, g, b)
 }
 
-// Apple macOS Sequoia Dark palette (`#1C1C1E` chrome / `#242426` stage / `#2C2C2E` sheet / `#1A1A1C` input).
+// Apple macOS Sequoia Dark palette (`#1C1C1E` chrome / `#242426` stage / `#2A2A2D` card / `#2C2C2E` sheet).
 const GRAPHITE: BaseRgbSpec = BaseRgbSpec {
     name: "Graphite",
     is_light: false,
     chrome: rgb(0x1C, 0x1C, 0x1E),
-    base: rgb(0x16, 0x16, 0x18),
+    base: rgb(0x1C, 0x1C, 0x1E),
     surface: rgb(0x24, 0x24, 0x26),
     sheet_bg: rgb(0x2C, 0x2C, 0x2E),
-    input_bg: rgb(0x1A, 0x1A, 0x1C),
-    raised: rgb(0x35, 0x35, 0x3A),
-    hover_bg: rgb(0x35, 0x35, 0x3A),
-    pressed_bg: rgb(0x2C, 0x2C, 0x2E),
-    divider: rgb(0x3A, 0x3A, 0x3C),
-    shadow_bg: rgb(0x0E, 0x0E, 0x10),
-    keycap_bg: rgb(0x35, 0x35, 0x3A),
-    active_pill_bg: rgb(0x1B, 0x2D, 0x44),
-    disabled_bg: rgb(0x32, 0x32, 0x36),
-    disabled_fg: rgb(0x8E, 0x8E, 0x93),
-    hairline: rgb(0x3A, 0x3A, 0x3C),
-    border_strong: rgb(0x4A, 0x4A, 0x50),
+    input_bg: rgb(0x1C, 0x1C, 0x1E),
+    raised: rgb(0x2A, 0x2A, 0x2D),
+    hover_bg: rgb(0x48, 0x48, 0x4D),
+    pressed_bg: rgb(0x2E, 0x2E, 0x32),
+    divider: rgb(0x3A, 0x3A, 0x3E),
+    shadow_bg: rgb(0x12, 0x12, 0x14),
+    keycap_bg: rgb(0x3A, 0x3A, 0x3E),
+    active_pill_bg: rgb(0x1E, 0x32, 0x4A),
+    disabled_bg: rgb(0x34, 0x34, 0x38),
+    disabled_fg: rgb(0x7A, 0x7A, 0x80),
+    hairline: rgb(0x3A, 0x3A, 0x3E),
+    border_strong: rgb(0x42, 0x42, 0x46),
     text: rgb(0xF5, 0xF5, 0xF7),
     sub: rgb(0xC7, 0xC7, 0xCC),
     muted: rgb(0xA1, 0xA1, 0xA6),
@@ -309,9 +313,21 @@ impl ThemeTokens {
         let chrome = adapt(raw.chrome);
         let base = adapt(raw.base);
         let surface = adapt(raw.surface);
+        let card_bg = adapt(raw.raised);
         let sheet_bg = adapt(raw.sheet_bg);
         let input_bg = adapt(raw.input_bg);
         let raised = adapt(raw.raised);
+        let btn_secondary_bg = adapt(if raw.is_light {
+            rgb(0xE5, 0xE5, 0xEA)
+        } else {
+            rgb(0x3A, 0x3A, 0x3E)
+        });
+        let btn_primary_pressed = adapt(rgb(0x00, 0x5B, 0xB5));
+        let btn_destructive_bg = adapt(if raw.is_light {
+            rgb(0xFF, 0xE5, 0xE5)
+        } else {
+            rgb(0x3D, 0x22, 0x24)
+        });
         let hover_bg = adapt(raw.hover_bg);
         let pressed_bg = adapt(raw.pressed_bg);
         let divider = adapt(raw.divider);
@@ -366,9 +382,13 @@ impl ThemeTokens {
             chrome,
             base,
             surface,
+            card_bg,
             sheet_bg,
             input_bg,
             raised,
+            btn_secondary_bg,
+            btn_primary_pressed,
+            btn_destructive_bg,
             hover_bg,
             pressed_bg,
             divider,

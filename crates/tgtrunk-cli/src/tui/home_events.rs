@@ -161,11 +161,12 @@ fn handle_left_click(
         | HomeHitTarget::OverviewAddFolder => Some(Action::OpenAddSyncSheet),
         HomeHitTarget::SidebarAddChannel => Some(Action::OpenCreateChannel),
         HomeHitTarget::TransfersBtn => {
-            ws.overlay = if ws.overlay == WorkspaceOverlay::Transfers {
+            let next = if ws.overlay == WorkspaceOverlay::Transfers {
                 WorkspaceOverlay::None
             } else {
                 WorkspaceOverlay::Transfers
             };
+            ws.set_overlay(next);
             None
         }
         HomeHitTarget::InspectorBtn => {
@@ -174,7 +175,7 @@ fn handle_left_click(
         }
         HomeHitTarget::SettingsBtn => Some(Action::OpenSettings(SettingsCategory::Updates)),
         HomeHitTarget::SidebarScope(scope) => {
-            ws.overlay = WorkspaceOverlay::None;
+            ws.set_overlay(WorkspaceOverlay::None);
             ws.push_scope(scope);
             None
         }
@@ -222,15 +223,15 @@ fn handle_left_click(
             None
         }
         HomeHitTarget::Backdrop | HomeHitTarget::ConfirmRemoveCancel => {
-            ws.overlay = WorkspaceOverlay::None;
+            ws.set_overlay(WorkspaceOverlay::None);
             None
         }
         HomeHitTarget::ContextMenuItem(idx) => {
-            ws.overlay = WorkspaceOverlay::None;
+            ws.set_overlay(WorkspaceOverlay::None);
             execute_context_item(idx, state, ws)
         }
         HomeHitTarget::ConfirmRemoveConfirm(bid) => {
-            ws.overlay = WorkspaceOverlay::None;
+            ws.set_overlay(WorkspaceOverlay::None);
             Some(Action::ConfirmRemoveBinding(bid))
         }
     }
@@ -244,7 +245,7 @@ fn handle_right_click(mouse: MouseEvent, target: Option<HomeHitTarget>, ws: &mut
             ws.menu_anchor = Some((mouse.column, mouse.row));
             ws.menu_target_row = Some(idx);
             ws.menu_target_binding = None;
-            ws.overlay = WorkspaceOverlay::ContextMenu;
+            ws.set_overlay(WorkspaceOverlay::ContextMenu);
         }
         Some(
             HomeHitTarget::SidebarScope(WorkspaceScope::Folder(bid))

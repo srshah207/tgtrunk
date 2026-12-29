@@ -23,8 +23,11 @@ pub mod folders;
 pub mod home_events;
 pub mod home_hitmap;
 pub mod home_overview;
+pub mod mac_controls;
 pub mod mac_primitives;
+pub mod mac_sheet;
 mod messages;
+pub mod modal_host;
 pub mod onboarding;
 mod onboarding_port;
 mod onboarding_render;
@@ -56,11 +59,14 @@ mod test_screens_late;
 #[cfg(test)]
 mod test_sequoia_add_sync;
 #[cfg(test)]
+mod test_sequoia_rewrite;
+#[cfg(test)]
 mod test_settings;
 #[cfg(test)]
 mod test_settings_macos;
 #[cfg(test)]
 mod test_workspace;
+pub mod text_fit;
 pub mod theme;
 pub mod toast;
 pub mod widgets;

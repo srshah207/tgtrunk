@@ -330,5 +330,5 @@ fn apple_sequoia_palette_has_zero_pure_black_or_navy_surfaces() {
         Color::Rgb(0x2C, 0x2C, 0x2E),
         "border corner must match sheet_bg"
     );
-    assert_eq!(sb[(fi.x + 1, fi.y + 1)].bg, Color::Rgb(0x1A, 0x1A, 0x1C));
+    assert_eq!(sb[(fi.x + 1, fi.y + 1)].bg, Color::Rgb(0x1C, 0x1C, 0x1E));
 }

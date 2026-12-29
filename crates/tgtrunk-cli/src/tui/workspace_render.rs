@@ -20,9 +20,12 @@ use super::file_table::{
 };
 use super::home_hitmap::HomeHitTarget;
 use super::home_overview;
+use super::mac_controls::{ButtonState, ButtonVariant, MacButton};
+use super::modal_host::ModalKind;
 use super::state::{AppState, ConnectionStatus, FileRow, FileStatusKind};
+use super::text_fit::{display_width, truncate_end, truncate_filename};
 use super::theme::ThemeTokens;
-use super::widgets::{pluralize, truncate_text};
+use super::widgets::pluralize;
 use super::workspace::{WorkspaceOverlay, WorkspaceScope, WorkspaceState, leaf_folder_name};
 use super::workspace_overlays;
 
@@ -64,11 +67,12 @@ pub fn render(
 
     let conn = state.connection_status();
     let is_offline = matches!(conn, ConnectionStatus::Offline { .. });
+    // Anchor Toolbar, Hairlines, and StatusBar strictly so `area.height - 1` ALWAYS shows `TgTrunk`.
     let rows = Layout::vertical([
         C::Length(1),
         C::Length(1),
         C::Length(u16::from(is_offline)),
-        C::Min(4),
+        C::Fill(1),
         C::Length(1),
         C::Length(1),
     ])
@@ -97,9 +101,10 @@ pub fn render(
     }
     let selected = filtered.get(ws.selected_row);
 
-    let show_inspector_pane = ws.inspector_open && stage.width >= 82;
+    // Auto-collapse right Inspector below 112 cols so main stage and Inspector never clip.
+    let show_inspector_pane = ws.inspector_open && area.width >= 112 && stage.width >= 82;
     let body = if show_inspector_pane {
-        let cols = Layout::horizontal([C::Min(30), C::Length(1), C::Length(29)]).split(rows[3]);
+        let cols = Layout::horizontal([C::Min(36), C::Length(1), C::Length(34)]).split(rows[3]);
         for y in cols[1].top()..cols[1].bottom() {
             f.render_widget(
                 Paragraph::new(Line::styled(
@@ -130,32 +135,73 @@ pub fn render(
     match ws.overlay {
         WorkspaceOverlay::None => {}
         WorkspaceOverlay::Transfers => {
-            workspace_overlays::render_transfers_popover(f, area, state, &mut ws.hitmap, t);
+            let ch = workspace_overlays::render_transfers_popover(
+                f,
+                area,
+                state,
+                &mut ws.hitmap,
+                ws.modals.is_close_hovered(ModalKind::TransfersPopover),
+                t,
+            );
+            ws.modals.set_chrome(ModalKind::TransfersPopover, ch);
         }
-        WorkspaceOverlay::ContextMenu => workspace_overlays::render_context_menu(
-            f,
-            area,
-            ws.menu_idx,
-            ws.menu_anchor,
-            &mut ws.hitmap,
-            t,
-        ),
+        WorkspaceOverlay::ContextMenu => {
+            let ch = workspace_overlays::render_context_menu(
+                f,
+                area,
+                ws.menu_idx,
+                ws.menu_anchor,
+                &mut ws.hitmap,
+                ws.modals.is_close_hovered(ModalKind::ContextMenu),
+                t,
+            );
+            ws.modals.set_chrome(ModalKind::ContextMenu, ch);
+        }
         WorkspaceOverlay::Shortcuts => {
-            workspace_overlays::render_shortcuts_hud(f, area, &mut ws.hitmap, t);
+            let ch = workspace_overlays::render_shortcuts_hud(
+                f,
+                area,
+                &mut ws.hitmap,
+                ws.modals.is_close_hovered(ModalKind::ShortcutsHud),
+                t,
+            );
+            ws.modals.set_chrome(ModalKind::ShortcutsHud, ch);
         }
-        WorkspaceOverlay::InspectorSheet => workspace_overlays::render_inspector_sheet(
-            f,
-            area,
-            selected,
-            ws.technical_expanded,
-            &mut ws.hitmap,
-            t,
-        ),
+        WorkspaceOverlay::InspectorSheet => {
+            let ch = workspace_overlays::render_inspector_sheet(
+                f,
+                area,
+                selected,
+                ws.technical_expanded,
+                &mut ws.hitmap,
+                ws.modals.is_close_hovered(ModalKind::InspectorSheet),
+                t,
+            );
+            ws.modals.set_chrome(ModalKind::InspectorSheet, ch);
+        }
         WorkspaceOverlay::ConfirmRemove(bid) => {
-            workspace_overlays::render_confirm_remove(f, area, bid, state, &mut ws.hitmap, t);
+            let ch = workspace_overlays::render_confirm_remove(
+                f,
+                area,
+                bid,
+                state,
+                &mut ws.hitmap,
+                ws.modals.is_close_hovered(ModalKind::ConfirmDialog(bid)),
+                t,
+            );
+            ws.modals.set_chrome(ModalKind::ConfirmDialog(bid), ch);
         }
         WorkspaceOverlay::AddSync => {
-            super::add_sync_render::render(f, area, state, &mut ws.add_sync, t);
+            let top_kind = ws.modals.top().unwrap_or(ModalKind::AddSyncSheet);
+            let ch = super::add_sync_render::render(
+                f,
+                area,
+                state,
+                &mut ws.add_sync,
+                ws.modals.is_close_hovered(top_kind),
+                t,
+            );
+            ws.modals.set_chrome(top_kind, ch);
         }
     }
     if ws.effects.is_running() {
@@ -240,7 +286,7 @@ fn render_sidebar(
             Paragraph::new(Line::from(vec![
                 Span::styled(dot, Style::default().fg(dot_fg).bg(bg)),
                 Span::styled(
-                    truncate_text(label, usize::from(cols[0].width.saturating_sub(3))),
+                    truncate_end(label, usize::from(cols[0].width.saturating_sub(3))),
                     Style::default()
                         .fg(if active { t.text } else { t.sub })
                         .bg(bg)
@@ -350,30 +396,6 @@ fn render_sidebar(
             WorkspaceScope::Channel(cid),
         );
     }
-
-    // Bottom brand + single unified connection pill stacked cleanly for 18/24-col sidebars.
-    let (status_lbl, s_color) = match state.connection_status() {
-        ConnectionStatus::Connecting => ("Connecting…", t.muted),
-        ConnectionStatus::Syncing { .. } => ("Syncing", t.accent),
-        ConnectionStatus::Synced => ("Synced", t.ok),
-        ConnectionStatus::Offline { .. } => ("Offline", t.warn),
-    };
-    let mut brand_spans = vec![Span::raw(" ")];
-    brand_spans.extend(brand::lockup_spans(t));
-    if area.height >= 2 {
-        f.render_widget(
-            Paragraph::new(Line::from(brand_spans)).style(Style::default().bg(t.chrome)),
-            Rect::new(area.x, area.bottom().saturating_sub(2), area.width, 1),
-        );
-    }
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(" ● ", Style::default().fg(s_color).bg(t.chrome)),
-            Span::styled(status_lbl, Style::default().fg(s_color).bg(t.chrome)),
-        ]))
-        .style(Style::default().bg(t.chrome)),
-        Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1),
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -442,6 +464,7 @@ fn render_toolbar(
         0
     };
     let traffic_w = if show_traffic_lights { 7_u16 } else { 0 };
+    let add_w = MacButton::width("+ Sync", ButtonVariant::Primary);
     let cols = Layout::horizontal([
         C::Length(traffic_w),
         C::Length(3), // ‹
@@ -451,7 +474,7 @@ fn render_toolbar(
         C::Length(u16::from(search_w > 0)),
         C::Length(xfer_w),
         C::Length(u16::from(xfer_w > 0)),
-        C::Length(8), //  + Sync
+        C::Length(add_w), //   + Sync
         C::Length(1),
         C::Length(3), //  ◨
         C::Length(1),
@@ -477,43 +500,33 @@ fn render_toolbar(
         );
     }
 
-    let back_bg = if ws.hitmap.is_hovered(HomeHitTarget::NavBack) {
-        t.keycap_bg
+    let back_state = if ws.hitmap.is_hovered(HomeHitTarget::NavBack) {
+        ButtonState::Hovered
     } else {
-        t.chrome
+        ButtonState::Normal
     };
-    let fwd_bg = if ws.hitmap.is_hovered(HomeHitTarget::NavForward) {
-        t.keycap_bg
+    let fwd_state = if ws.hitmap.is_hovered(HomeHitTarget::NavForward) {
+        ButtonState::Hovered
     } else {
-        t.chrome
+        ButtonState::Normal
     };
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            " ‹ ",
-            Style::default()
-                .fg(if ws.can_go_back() {
-                    t.text
-                } else {
-                    t.disabled_fg
-                })
-                .bg(back_bg),
-        ))
-        .alignment(Alignment::Center),
+    MacButton::render_frame(
+        f,
         cols[1],
+        "‹",
+        ButtonVariant::Ghost,
+        back_state,
+        t.chrome,
+        t,
     );
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            " › ",
-            Style::default()
-                .fg(if ws.can_go_forward() {
-                    t.text
-                } else {
-                    t.disabled_fg
-                })
-                .bg(fwd_bg),
-        ))
-        .alignment(Alignment::Center),
+    MacButton::render_frame(
+        f,
         cols[2],
+        "›",
+        ButtonVariant::Ghost,
+        fwd_state,
+        t.chrome,
+        t,
     );
     ws.hitmap.push(cols[1], HomeHitTarget::NavBack);
     ws.hitmap.push(cols[2], HomeHitTarget::NavForward);
@@ -542,7 +555,7 @@ fn render_toolbar(
     };
     f.render_widget(
         Paragraph::new(Line::styled(
-            truncate_text(&title, usize::from(cols[3].width)),
+            truncate_end(&title, usize::from(cols[3].width)),
             Style::default()
                 .fg(t.text)
                 .bg(t.chrome)
@@ -566,7 +579,7 @@ fn render_toolbar(
         };
         f.render_widget(
             Paragraph::new(Line::styled(
-                truncate_text(lbl, usize::from(cols[4].width)),
+                truncate_end(lbl, usize::from(cols[4].width)),
                 Style::default().fg(fg).bg(t.input_bg),
             )),
             cols[4],
@@ -575,65 +588,65 @@ fn render_toolbar(
     }
 
     if active_n > 0 {
-        let bg = if ws.overlay == WorkspaceOverlay::Transfers
-            || ws.hitmap.is_hovered(HomeHitTarget::TransfersBtn)
-        {
-            t.active_pill_bg
+        let xfer_state = if ws.hitmap.is_hovered(HomeHitTarget::TransfersBtn) {
+            ButtonState::Hovered
         } else {
-            t.keycap_bg
+            ButtonState::Normal
         };
-        f.render_widget(
-            Paragraph::new(Line::styled(
-                format!(" ↑ {active_n} "),
-                Style::default().fg(t.accent).bg(bg),
-            ))
-            .alignment(Alignment::Center),
+        MacButton::render_frame(
+            f,
             cols[6],
+            &format!("↑ {active_n}"),
+            ButtonVariant::Tinted,
+            xfer_state,
+            t.chrome,
+            t,
         );
         ws.hitmap.push(cols[6], HomeHitTarget::TransfersBtn);
     }
 
-    let add_bg = if ws.hitmap.is_hovered(HomeHitTarget::AddSyncBtn) {
-        t.focus_ring
+    let add_state = if ws.hitmap.is_hovered(HomeHitTarget::AddSyncBtn) {
+        ButtonState::Hovered
     } else {
-        t.btn_bg
+        ButtonState::Normal
     };
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            " + Sync ",
-            Style::default()
-                .fg(t.btn_fg)
-                .bg(add_bg)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .alignment(Alignment::Center),
+    MacButton::render_frame(
+        f,
         cols[8],
+        "+ Sync",
+        ButtonVariant::Primary,
+        add_state,
+        t.chrome,
+        t,
     );
     ws.hitmap.push(cols[8], HomeHitTarget::AddSyncBtn);
 
-    let insp_bg = if ws.inspector_open || ws.overlay == WorkspaceOverlay::InspectorSheet {
-        t.active_pill_bg
-    } else if ws.hitmap.is_hovered(HomeHitTarget::InspectorBtn) {
-        t.keycap_bg
+    let insp_variant = if ws.inspector_open || ws.overlay == WorkspaceOverlay::InspectorSheet {
+        ButtonVariant::Tinted
     } else {
-        t.chrome
+        ButtonVariant::Ghost
     };
-    f.render_widget(
-        Paragraph::new(Line::styled(" ◨ ", Style::default().fg(t.text).bg(insp_bg)))
-            .alignment(Alignment::Center),
-        cols[10],
-    );
+    let insp_state = if ws.hitmap.is_hovered(HomeHitTarget::InspectorBtn) {
+        ButtonState::Hovered
+    } else {
+        ButtonState::Normal
+    };
+    MacButton::render_frame(f, cols[10], "◨", insp_variant, insp_state, t.chrome, t);
     ws.hitmap.push(cols[10], HomeHitTarget::InspectorBtn);
 
-    let set_bg = if ws.hitmap.is_hovered(HomeHitTarget::SettingsBtn) {
-        t.keycap_bg
+    let set_state = if ws.hitmap.is_hovered(HomeHitTarget::SettingsBtn) {
+        ButtonState::Hovered
     } else {
-        t.chrome
+        ButtonState::Normal
     };
-    f.render_widget(
-        Paragraph::new(Line::styled(" ⚙ ", Style::default().fg(t.text).bg(set_bg)))
-            .alignment(Alignment::Center),
+    MacButton::render_frame(
+        f,
         cols[12],
+        "⚙",
+        ButtonVariant::Ghost,
+        set_state,
+        t.chrome,
+        t,
     );
     ws.hitmap.push(cols[12], HomeHitTarget::SettingsBtn);
 }
@@ -707,15 +720,25 @@ fn render_inspector_pane(
     ws: &mut WorkspaceState,
     t: &ThemeTokens,
 ) {
-    let close_rect = Rect::new(area.right().saturating_sub(3), area.y, 3, 1);
+    let inner = Rect::new(
+        area.x.saturating_add(2),
+        area.y,
+        area.width.saturating_sub(4),
+        area.height,
+    );
+    let close_rect = Rect::new(area.right().saturating_sub(4), area.y, 3, 1);
     let mut lines = Vec::new();
+    let max_w = usize::from(inner.width);
     if let Some(r) = selected {
         lines.push(Line::styled(
-            truncate_text(&r.name, usize::from(area.width.saturating_sub(4))),
+            truncate_filename(&r.name, max_w.saturating_sub(4)),
             Style::default().fg(t.text).add_modifier(Modifier::BOLD),
         ));
         lines.push(Line::styled(
-            format!("{} · {}", HumanBytes(r.size), r.primary_channel_title),
+            truncate_end(
+                &format!("{} · {}", HumanBytes(r.size), r.primary_channel_title),
+                max_w,
+            ),
             t.muted_style(),
         ));
         lines.push(Line::raw(""));
@@ -724,7 +747,7 @@ fn render_inspector_pane(
             Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
         ));
         lines.push(Line::styled(
-            format!("Size       {}", HumanBytes(r.size)),
+            truncate_end(&format!("Size       {}", HumanBytes(r.size)), max_w),
             Style::default().fg(t.sub),
         ));
         let local_copy = if r.status == FileStatusKind::Cloud {
@@ -733,7 +756,7 @@ fn render_inspector_pane(
             "On this device"
         };
         lines.push(Line::styled(
-            format!("Local Copy {local_copy}"),
+            truncate_end(&format!("Local Copy {local_copy}"), max_w),
             Style::default().fg(t.sub),
         ));
         lines.push(Line::raw(""));
@@ -751,28 +774,36 @@ fn render_inspector_pane(
             } else {
                 "Cloud only"
             };
-            let del = if b.binding.delete_policy == DeletePolicy::Mirror {
-                "Delete both"
+            let (del, del_fg) = if b.binding.delete_policy == DeletePolicy::Mirror {
+                ("Delete both", t.warn)
             } else {
-                "Keep"
+                ("Keep", t.muted)
             };
             lines.push(Line::styled(
-                format!("[✓] # {}", b.channel_title),
+                truncate_end(&format!("✓ # {}", b.channel_title), max_w),
                 Style::default().fg(t.text),
             ));
-            lines.push(Line::styled(format!("    {mode} · {del}"), t.muted_style()));
+            let del_line = if display_width(&format!("  {mode} · {del}")) <= max_w {
+                Line::from(vec![
+                    Span::styled(format!("  {mode} · "), t.muted_style()),
+                    Span::styled(del, Style::default().fg(del_fg)),
+                ])
+            } else {
+                Line::styled(del, Style::default().fg(del_fg))
+            };
+            lines.push(del_line);
         }
         lines.push(Line::raw(""));
-        let tech_y = area.y.saturating_add(lines.len() as u16);
+        let tech_y = inner.y.saturating_add(lines.len() as u16);
         ws.hitmap.push(
-            Rect::new(area.x, tech_y, area.width, 1),
+            Rect::new(inner.x, tech_y, inner.width, 1),
             HomeHitTarget::InspectorTechToggle,
         );
         if ws.technical_expanded {
             lines.push(Line::styled("▾ Technical Info", Style::default().fg(t.sub)));
             if let Some(sha) = &r.sha256 {
                 lines.push(Line::styled(
-                    truncate_text(sha.as_str(), usize::from(area.width)),
+                    truncate_end(sha.as_str(), max_w),
                     t.muted_style(),
                 ));
             }
@@ -782,14 +813,19 @@ fn render_inspector_pane(
     } else {
         lines.push(Line::styled("Select a file to inspect", t.muted_style()));
     }
-    f.render_widget(Paragraph::new(lines), area);
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            " × ",
-            Style::default().fg(t.muted).bg(t.surface),
-        ))
-        .alignment(Alignment::Center),
+    f.render_widget(Paragraph::new(lines), inner);
+    MacButton::render_frame(
+        f,
         close_rect,
+        "×",
+        ButtonVariant::Ghost,
+        if ws.hitmap.is_hovered(HomeHitTarget::InspectorClose) {
+            ButtonState::Hovered
+        } else {
+            ButtonState::Normal
+        },
+        t.surface,
+        t,
     );
     ws.hitmap.push(close_rect, HomeHitTarget::InspectorClose);
 }
@@ -845,15 +881,43 @@ fn render_footer(
     t: &ThemeTokens,
 ) {
     let bytes: u64 = rows.iter().map(|r| r.size).sum();
-    let msg = format!(
-        " {} · {} · {}",
+    let (status_lbl, s_color) = match state.connection_status() {
+        ConnectionStatus::Connecting => ("Connecting…", t.muted),
+        ConnectionStatus::Syncing { .. } => ("Syncing", t.accent),
+        ConnectionStatus::Synced => ("Synced", t.ok),
+        ConnectionStatus::Offline { .. } => ("Offline", t.warn),
+    };
+    let right_msg = format!(
+        "{} · {} · {} ",
         pluralize(state.bindings.len(), "folder", "folders"),
         pluralize(rows.len(), "item", "items"),
         HumanBytes(bytes)
     );
+    let rw = display_width(&right_msg) as u16;
+    f.render_widget(Block::default().style(Style::default().bg(t.chrome)), area);
+    let cols = Layout::horizontal([C::Min(14), C::Length(rw.min(area.width))]).split(area);
+    let mut left_spans = vec![Span::raw(" ")];
+    left_spans.extend(brand::lockup_spans(t));
+    left_spans.push(Span::styled(
+        "  ● ",
+        Style::default().fg(s_color).bg(t.chrome),
+    ));
+    left_spans.push(Span::styled(
+        status_lbl,
+        Style::default().fg(s_color).bg(t.chrome),
+    ));
     f.render_widget(
-        Paragraph::new(Line::styled(msg, t.muted_style())).style(Style::default().bg(t.chrome)),
-        area,
+        Paragraph::new(Line::from(left_spans)).style(Style::default().bg(t.chrome)),
+        cols[0],
+    );
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            truncate_end(&right_msg, usize::from(cols[1].width)),
+            t.muted_style(),
+        ))
+        .alignment(Alignment::Right)
+        .style(Style::default().bg(t.chrome)),
+        cols[1],
     );
 }
 

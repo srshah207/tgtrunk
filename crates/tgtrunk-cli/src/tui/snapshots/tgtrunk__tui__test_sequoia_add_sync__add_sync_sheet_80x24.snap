@@ -2,27 +2,27 @@
 source: crates/tgtrunk-cli/src/tui/test_sequoia_add_sync.rs
 expression: "buf_text(&term_compact, 80, 24)"
 ---
- ● ● ●            │ ‹  › Home                       ⌕ Search…   + Sync   ◨   ⚙  
+ ● ● ●            │ ‹  › Home                     ⌕ Search…    + Sync    ◨   ⚙  
   ╭──────────────────────────────────────────────────────────────────────────╮──
- ●│ ● ● ●  Add Sync Folder                                             Esc × │  
-  │ ──────────────────────────────────────────────────────────────────────── │╮ 
-  │ FOLDER ON THIS DEVICE                                                    ││ 
-  │ ╭─────────────────────────────────────────────────────────╮              ││ 
-  │ │ D:\Photos                                               │    Browse…   │╯ 
-  │ ╰─────────────────────────────────────────────────────────╯              │  
-  │ TELEGRAM CHANNEL                                         + New Channel   │  
-  │ ╭──────────────────────────────────────────────────────────────────────╮ │╮ 
-  │ │ ○ # Shubham-Telegram                                        1 folder │ ││ 
-  │ │ ● # Work Vault                                              Empty  ✓ │ ││ 
-  │ │ ○ # Cold Archive                                               Empty │ │╯ 
+ ●│ Add Sync Folder                                                   Esc ×  │  
+  │ ──────────────────────────────────────────────────────────────────────── │  
+  │ FOLDER ON THIS DEVICE                                                    │  
+  │ ╭────────────────────────────────────────────────────────────╮           │  
+  │ │ D:\Photos▏                                                 │  Browse…  │  
+  │ ╰────────────────────────────────────────────────────────────╯           │  
+  │ TELEGRAM CHANNEL                                          + New Channel  │  
+  │ ╭──────────────────────────────────────────────────────────────────────╮ │  
+  │ │ ○ # Shubham-Telegram                                        1 folder │ │  
+  │ │ ● # Work Vault                                              Empty  ✓ │ │  
+  │ │ ○ # Cold Archive                                               Empty │ │  
   │ │ + Create new private channel…                                        │ │  
   │ ╰──────────────────────────────────────────────────────────────────────╯ │  
-  │ Keep on this device & Telegram · Keep backup in Tele…   Sync settings ▸  │s 
-  │ ↑ 142 to upload (1.02 GiB) · ↓ 0 to download · 0 skipped (>2 GB)         │✓ 
+  │ Keep on both · Keep in Telegram · Root                  Sync settings ▸  │  
+  │ ↑ 142 (1.02 GiB) · ↓ 0 · 0 skipped (>2 GB)                               │  
   │ ──────────────────────────────────────────────────────────────────────── │  
-  │   Cancel                                              Start Syncing →    │  
+  │  Cancel                                                Start Syncing →   │  
   │                                                                          │  
   │                                                                          │  
   │                                                                          │  
- ☁╰──────────────────────────────────────────────────────────────────────────╯──
- ● Synced         │ 1 folder · 1 item · 218.40 MiB
+  ╰──────────────────────────────────────────────────────────────────────────╯──
+                  │ ☁  TgTrunk  ● Synced         1 folder · 1 item · 218.40 MiB

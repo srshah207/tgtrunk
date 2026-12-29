@@ -11,6 +11,7 @@ use tgtrunk_model::{ChannelId, DeletePolicy, DryRunPreview, RelPath, SyncMode};
 
 use super::add_folder::{ChannelOption, build_dir_explorer};
 use super::first_sync::{delete_pill, mode_pill, normalize_remote_prefix, suggested_channel_title};
+use super::mac_sheet::ModalChromeHitbox;
 use super::theme::ThemeTokens;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -43,7 +44,6 @@ pub enum AddSyncPreview {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddSyncHitTarget {
-    Close,
     Cancel,
     Browse,
     FolderInput,
@@ -70,6 +70,7 @@ pub enum AddSyncHitTarget {
 pub struct AddSyncHitMap {
     entries: Vec<(Rect, AddSyncHitTarget)>,
     pub sheet: Rect,
+    pub chrome: ModalChromeHitbox,
     pub channel_list_area: Rect,
     pub hovered: Option<AddSyncHitTarget>,
 }
@@ -78,6 +79,7 @@ impl AddSyncHitMap {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.sheet = Rect::default();
+        self.chrome = ModalChromeHitbox::default();
         self.channel_list_area = Rect::default();
     }
     pub fn push(&mut self, rect: Rect, target: AddSyncHitTarget) {
@@ -213,16 +215,16 @@ impl AddSyncSheetState {
     pub fn behavior_summary(&self) -> String {
         let root = self
             .parsed_prefix()
-            .map_or_else(|| "Channel root".to_owned(), |p| format!("/{p}"));
+            .map_or_else(|| "Root".to_owned(), |p| format!("/{p}"));
         let store = if self.sync_mode == SyncMode::Mirror {
-            "Keep on this device & Telegram"
+            "Keep on both"
         } else {
-            "Keep in Telegram only"
+            "Cloud only"
         };
         let del = if self.delete_policy == DeletePolicy::KeepRemote {
-            "Keep backup in Telegram"
+            "Keep in Telegram"
         } else {
-            "Delete from both places"
+            "Delete both"
         };
         let _ = (mode_pill, delete_pill);
         format!("{store} · {del} · {root}")

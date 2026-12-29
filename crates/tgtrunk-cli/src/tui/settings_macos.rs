@@ -240,17 +240,24 @@ pub fn render(
         cols[2].width.saturating_sub(4).max(20),
         cols[2].height.saturating_sub(2).max(6),
     );
-    let block = Block::bordered()
+    let card_block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(t.hairline).bg(t.surface))
         .style(Style::default().bg(t.surface))
         .title(format!(" {} ", tab.label(state.bindings.len())));
-    let inner = block.inner(card_area);
-    f.render_widget(block, card_area);
+    let inner = card_block.inner(card_area);
+    f.render_widget(card_block, card_area);
+    f.render_widget(
+        Block::default().style(Style::default().bg(t.card_bg)),
+        inner,
+    );
     hits.action_row = Rect::new(inner.x, inner.y.saturating_add(1), inner.width, 1);
 
     let lines = tab_lines(state, tab, tech, t, usize::from(inner.width));
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(t.card_bg)),
+        inner,
+    );
 }
 
 fn tab_lines(

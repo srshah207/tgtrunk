@@ -2,31 +2,31 @@
 source: crates/tgtrunk-cli/src/tui/test_sequoia_add_sync.rs
 expression: "buf_text(&term_wide, 114, 28)"
 ---
- ● ● ●                  │ ‹  › Home                                          ⌕ Search…   Ctrl+K   + Sync   ◨   ⚙  
+ ● ● ●                  │ ‹  › Home                                        ⌕ Search…   Ctrl+K    + Sync    ◨   ⚙  
                         │─────────────────────────────────────────────────────────────────────────────────────────
  ● Home                 │                                                                                         
    All Files      ╭────────────────────────────────────────────────────────────────────────────╮───────────────╮  
-   Recent         │ ● ● ●  Add Sync Folder                                               Esc × │CHANNELS       │  
+   Recent         │ Add Sync Folder                                                     Esc ×  │CHANNELS       │  
    Skipped        │ ────────────────────────────────────────────────────────────────────────── │ Channel       │  
                   │ FOLDER ON THIS DEVICE                                                      │-Telegram      │  
-  FOLDERS         │ ╭───────────────────────────────────────────────────────────╮              │───────────────╯  
-   Amazon_SDE     │ │ D:\Photos                                                 │    Browse…   │                  
-                  │ ╰───────────────────────────────────────────────────────────╯              │   + Add Folder   
-  CHANNELS        │ TELEGRAM CHANNEL                                           + New Channel   │───────────────╮  
-   # Shubham-Teleg│ ╭────────────────────────────────────────────────────────────────────────╮ │nc    Settings │  
-                  │ │ ○ # Shubham-Telegram                                          1 folder │ │ in Telegram   │  
+  FOLDERS         │ ╭──────────────────────────────────────────────────────────────╮           │───────────────╯  
+   Amazon_SDE     │ │ D:\Photos▏                                                   │  Browse…  │                  
+                  │ ╰──────────────────────────────────────────────────────────────╯           │           + Add  
+  CHANNELS        │ TELEGRAM CHANNEL                                            + New Channel  │───────────────╮  
+   # Shubham-Teleg│ ╭────────────────────────────────────────────────────────────────────────╮ │nc   Settings  │  
+                  │ │ ○ # Shubham-Telegram                                          1 folder │ │Telegram       │  
                   │ │ ● # Work Vault                                                Empty  ✓ │ │───────────────╯  
                   │ │ ○ # Cold Archive                                                 Empty │ │                  
-                  │ │ + Create new private channel…                                          │ │     View All →   
+                  │ │ + Create new private channel…                                          │ │      View All →  
                   │ ╰────────────────────────────────────────────────────────────────────────╯ │Size      Status  
-                  │ Keep on this device & Telegram · Keep backup in Telegr…   Sync settings ▸  │ MiB           ✓  
-                  │ ↑ 142 to upload (1.02 GiB) · ↓ 0 to download · 0 skipped (>2 GB)           │                  
+                  │ Keep on both · Keep in Telegram · Root                    Sync settings ▸  │ MiB           ✓  
+                  │ ↑ 142 (1.02 GiB) · ↓ 0 · 0 skipped (>2 GB)                                 │                  
                   │ ────────────────────────────────────────────────────────────────────────── │                  
-                  │   Cancel                                                Start Syncing →    │                  
+                  │  Cancel                                                  Start Syncing →   │                  
                   │                                                                            │                  
                   │                                                                            │                  
                   │                                                                            │                  
                   ╰────────────────────────────────────────────────────────────────────────────╯                  
                         │                                                                                         
- ☁  TgTrunk             │─────────────────────────────────────────────────────────────────────────────────────────
- ● Synced               │ 1 folder · 1 item · 218.40 MiB
+                        │─────────────────────────────────────────────────────────────────────────────────────────
+                        │ ☁  TgTrunk  ● Synced                                     1 folder · 1 item · 218.40 MiB

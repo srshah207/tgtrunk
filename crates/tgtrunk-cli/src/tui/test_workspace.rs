@@ -224,9 +224,7 @@ fn workspace_inspector_transfers_context_menu_and_shortcuts_work() {
     );
     assert_eq!(ws.overlay, WorkspaceOverlay::Transfers);
     let xfer = render_ws(120, 32, &state, &mut ws);
-    assert!(
-        xfer.contains("Transfers") && xfer.contains("Mockup-v3.png") && xfer.contains("Pause All")
-    );
+    assert!(xfer.contains("Transfers") && xfer.contains("Mockup-v3.png"));
 
     let _ = workspace::handle_key(
         KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),
@@ -407,11 +405,11 @@ fn workspace_surfaces_use_graphite_with_single_vertical_hairline() {
     let buf = term.backend().buffer();
     assert_eq!(buf[(2, 1)].bg, Color::Rgb(0x1C, 0x1C, 0x1E));
     assert_eq!(buf[(2, 18)].bg, Color::Rgb(0x1C, 0x1C, 0x1E));
-    assert_eq!(buf[(2, 3)].bg, Color::Rgb(0x1B, 0x2D, 0x44));
+    assert_eq!(buf[(2, 3)].bg, Color::Rgb(0x1E, 0x32, 0x4A));
     assert_eq!(buf[(30, 10)].bg, Color::Rgb(0x24, 0x24, 0x26));
     for y in 0..32 {
         assert_eq!(buf[(24, y)].symbol(), "│");
-        assert_eq!(buf[(24, y)].fg, Color::Rgb(0x3A, 0x3A, 0x3C));
+        assert_eq!(buf[(24, y)].fg, Color::Rgb(0x3A, 0x3A, 0x3E));
         assert_eq!(buf[(24, y)].bg, Color::Rgb(0x24, 0x24, 0x26));
         assert_ne!(buf[(23, y)].symbol(), "│");
         assert_ne!(buf[(25, y)].symbol(), "│");

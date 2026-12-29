@@ -65,6 +65,12 @@ pub fn apply_runtime_msg(
                 views.workspace.add_sync.sub_overlay =
                     super::add_sync_sheet::AddSyncSubOverlay::None;
                 views.workspace.add_sync.focus = super::add_sync_sheet::AddSyncFocus::ChannelList;
+                if views.workspace.modals.top()
+                    == Some(super::modal_host::ModalKind::CreateChannelSheet)
+                {
+                    let _ = views.workspace.modals.pop();
+                    views.workspace.sync_overlay_from_modals();
+                }
             }
             views.onboarding.overlay = if views.onboarding.overlay
                 == super::first_sync::Step3Overlay::CreateChannelSheet

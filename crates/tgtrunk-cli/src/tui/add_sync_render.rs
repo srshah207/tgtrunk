@@ -1,11 +1,11 @@
-//! GOAL: Elevated Apple Sequoia `Add Sync Folder` modal renderer with visual channel picker.
-//! FLOW: `workspace_render` -> `add_sync_render::render` -> Populates `sheet.hitmap` for 1:1 mouse clicks.
-//! INVARIANT: Border cells ALWAYS keep `t.sheet_bg` (`#2C2C2E`); zero corner bleed, zero `#000000` void.
+//! GOAL: Elevated Apple Sequoia `Add Sync Folder` sheet using `MacSheet`, `MacButton`, and `MacInput`.
+//! FLOW: `workspace_render` -> `add_sync_render::render` -> Returns `ModalChromeHitbox` for `ModalHost`.
+//! INVARIANT: Zero fake traffic lights, zero corner bleed, `#0A84FF` ring on frame 1, zero clip.
 
 use indicatif::HumanBytes;
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint as C, Flex, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::{Alignment, Constraint as C, Layout, Rect};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, FrameExt as _, Paragraph};
 use tgtrunk_model::{BindingStatus, DeletePolicy, SyncMode};
@@ -14,46 +14,41 @@ use super::add_sync_sheet::{
     AddSyncFocus, AddSyncHitMap, AddSyncHitTarget, AddSyncPreview, AddSyncSheetState,
     AddSyncSubOverlay, format_channel_meta,
 };
-use super::mac_primitives::dim_backdrop;
+use super::mac_controls::{ButtonState, ButtonVariant, MacButton, MacInput};
+use super::mac_sheet::{self, ModalChromeHitbox};
 use super::state::AppState;
+use super::text_fit::{display_width, truncate_end};
 use super::theme::ThemeTokens;
-use super::widgets::truncate_text;
-use termprofile::TermProfile;
 
 pub fn render(
     f: &mut Frame<'_>,
     bounds: Rect,
     state: &AppState,
     sheet: &mut AddSyncSheetState,
+    close_hovered: bool,
     t: &ThemeTokens,
-) {
+) -> ModalChromeHitbox {
     sheet.hitmap.clear();
     let w = bounds.width.saturating_sub(4).clamp(46, 78);
-    let h = bounds.height.saturating_sub(2).clamp(18, 22);
-    let rect = centered(bounds, w, h);
-    sheet.hitmap.sheet = rect;
+    let h = bounds.height.saturating_sub(2).clamp(16, 22);
+    let rect = mac_sheet::centered_rect(bounds, w, h);
+    let (inner, mut chrome) =
+        mac_sheet::render_chrome(f, rect, bounds, t, "Add Sync Folder", close_hovered);
+    sheet.hitmap.sheet = chrome.outer;
     sheet.hitmap.push(bounds, AddSyncHitTarget::Backdrop);
 
-    let inner = draw_sequoia_sheet(
-        f,
-        rect,
-        bounds,
-        t,
-        "Add Sync Folder",
-        &mut sheet.hitmap,
-        AddSyncHitTarget::Close,
-    );
-    let show_filter = sheet.channels.len() > 6;
-    let list_h = inner.height.saturating_sub(11).clamp(4, 6);
+    // Filter row appears strictly when > 5 private channels exist (keeps 1-5 channels whisper-clean).
+    let show_filter = sheet.channels.len() > 5;
+    let list_h = inner.height.saturating_sub(11).clamp(3, 6);
     let rows = Layout::vertical([
         C::Length(1),      // 0: FOLDER ON THIS DEVICE
-        C::Length(3),      // 1: Folder input + [ Browse… ]
+        C::Length(3),      // 1: MacInput + [ Browse… ]
         C::Length(1),      // 2: TELEGRAM CHANNEL + [ + New Channel ]
-        C::Length(list_h), // 3: Inset scrollable channel box
+        C::Length(list_h), // 3: Inset scrollable private channel list
         C::Length(1),      // 4: SYNC BEHAVIOR + [ Sync settings ▸ ]
         C::Length(1),      // 5: PREVIEW
         C::Length(1),      // 6: Divider
-        C::Length(1),      // 7: [ Cancel ]   [  Start Syncing →  ]
+        C::Length(1),      // 7: [ Cancel ]   hint   [  Start Syncing →  ]
         C::Min(0),
     ])
     .split(inner);
@@ -69,42 +64,44 @@ pub fn render(
         )),
         rows[0],
     );
-    let f_cols = Layout::horizontal([C::Min(16), C::Length(1), C::Length(12)]).split(rows[1]);
-    render_recessed_box(
+    let browse_lbl = if sheet.picking_folder {
+        "Choosing…"
+    } else {
+        "Browse…"
+    };
+    let browse_w = MacButton::width(browse_lbl, ButtonVariant::Secondary);
+    let f_cols = Layout::horizontal([C::Min(14), C::Length(1), C::Length(browse_w)]).split(rows[1]);
+    MacInput::render_box(
         f,
         f_cols[0],
         &sheet.folder_path,
         "Choose a folder on this computer…",
         sheet.focus == AddSyncFocus::Folder,
+        false,
+        t.sheet_bg,
         t,
     );
     sheet.hitmap.push(f_cols[0], AddSyncHitTarget::FolderInput);
-    let browse_rect = Rect::new(f_cols[2].x, f_cols[2].y.saturating_add(1), 12, 1);
-    let browse_lbl = if sheet.picking_folder {
-        " Choosing… "
+    let browse_rect = Rect::new(f_cols[2].x, f_cols[2].y.saturating_add(1), browse_w, 1);
+    let browse_state = if sheet.hitmap.is_hovered(AddSyncHitTarget::Browse) {
+        ButtonState::Hovered
     } else {
-        " Browse… "
+        ButtonState::Normal
     };
-    let browse_bg = if sheet.hitmap.is_hovered(AddSyncHitTarget::Browse) {
-        t.border_strong
-    } else {
-        t.raised
-    };
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            browse_lbl,
-            Style::default()
-                .fg(t.text)
-                .bg(browse_bg)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .alignment(Alignment::Center),
+    MacButton::render_frame(
+        f,
         browse_rect,
+        browse_lbl,
+        ButtonVariant::Secondary,
+        browse_state,
+        t.sheet_bg,
+        t,
     );
     sheet.hitmap.push(browse_rect, AddSyncHitTarget::Browse);
 
-    // FLOW: [2/4] Visual private Telegram channel list + [ + New Channel ].
-    let ch_hdr = Layout::horizontal([C::Min(16), C::Length(17)]).split(rows[2]);
+    // FLOW: [2/4] Writable private Telegram channel list + Tinted [ + New Channel ].
+    let new_w = MacButton::width("+ New Channel", ButtonVariant::Tinted);
+    let ch_hdr = Layout::horizontal([C::Min(14), C::Length(new_w)]).split(rows[2]);
     f.render_widget(
         Paragraph::new(Line::styled(
             "TELEGRAM CHANNEL",
@@ -115,58 +112,148 @@ pub fn render(
         )),
         ch_hdr[0],
     );
-    let new_bg = if sheet.hitmap.is_hovered(AddSyncHitTarget::NewChannelBtn) {
-        t.btn_bg
+    let new_state = if sheet.hitmap.is_hovered(AddSyncHitTarget::NewChannelBtn) {
+        ButtonState::Hovered
     } else {
-        t.active_pill_bg
+        ButtonState::Normal
     };
-    let new_fg = if sheet.hitmap.is_hovered(AddSyncHitTarget::NewChannelBtn) {
-        t.btn_fg
-    } else {
-        t.accent_hover
-    };
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            " + New Channel ",
-            Style::default()
-                .fg(new_fg)
-                .bg(new_bg)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .alignment(Alignment::Center),
+    MacButton::render_frame(
+        f,
         ch_hdr[1],
+        "+ New Channel",
+        ButtonVariant::Tinted,
+        new_state,
+        t.sheet_bg,
+        t,
     );
     sheet
         .hitmap
         .push(ch_hdr[1], AddSyncHitTarget::NewChannelBtn);
-
     render_channel_list(f, rows[3], state, sheet, show_filter, t);
 
-    // FLOW: [3/4] Plain-English behavior summary + live read-only preview.
-    let beh = Layout::horizontal([C::Min(16), C::Length(19)]).split(rows[4]);
+    // FLOW: [3/4] Non-clipping behavior summary + Tinted [ Sync settings ▸ ] pill.
+    let set_w = MacButton::width("Sync settings ▸", ButtonVariant::Tinted).max(17);
+    let beh = Layout::horizontal([C::Min(10), C::Length(1), C::Length(set_w)]).split(rows[4]);
     f.render_widget(
         Paragraph::new(Line::styled(
-            truncate_text(&sheet.behavior_summary(), usize::from(beh[0].width)),
+            truncate_end(&sheet.behavior_summary(), usize::from(beh[0].width)),
             Style::default().fg(t.muted).bg(t.sheet_bg),
         )),
         beh[0],
     );
-    let set_bg = if sheet.hitmap.is_hovered(AddSyncHitTarget::SyncSettingsBtn) {
-        t.hover_bg
+    let set_state = if sheet.hitmap.is_hovered(AddSyncHitTarget::SyncSettingsBtn) {
+        ButtonState::Hovered
     } else {
-        t.sheet_bg
+        ButtonState::Normal
     };
+    MacButton::render_frame(
+        f,
+        beh[2],
+        "Sync settings ▸",
+        ButtonVariant::Tinted,
+        set_state,
+        t.sheet_bg,
+        t,
+    );
+    sheet.hitmap.push(beh[2], AddSyncHitTarget::SyncSettingsBtn);
+
+    let (prev_txt, prev_fg) = preview_line(sheet, t);
     f.render_widget(
         Paragraph::new(Line::styled(
-            " Sync settings ▸ ",
-            Style::default().fg(t.accent_hover).bg(set_bg),
-        ))
-        .alignment(Alignment::Right),
-        beh[1],
+            truncate_end(&prev_txt, usize::from(rows[5].width)),
+            Style::default().fg(prev_fg).bg(t.sheet_bg),
+        )),
+        rows[5],
     );
-    sheet.hitmap.push(beh[1], AddSyncHitTarget::SyncSettingsBtn);
 
-    let (prev_txt, prev_fg) = if sheet.picking_folder {
+    // FLOW: [4/4] Divider + Secondary [ Cancel ] / disabled hint / Primary [  Start Syncing →  ].
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            "─".repeat(usize::from(rows[6].width)),
+            Style::default().fg(t.divider).bg(t.sheet_bg),
+        )),
+        rows[6],
+    );
+    let enabled = sheet.can_submit();
+    let cancel_w = MacButton::width("Cancel", ButtonVariant::Secondary);
+    let cta_variant = if enabled {
+        ButtonVariant::Primary
+    } else {
+        ButtonVariant::Disabled
+    };
+    let cta_w = MacButton::width("Start Syncing →", cta_variant);
+    let foot =
+        Layout::horizontal([C::Length(cancel_w), C::Min(2), C::Length(cta_w)]).split(rows[7]);
+    let cancel_state = if sheet.hitmap.is_hovered(AddSyncHitTarget::Cancel) {
+        ButtonState::Hovered
+    } else {
+        ButtonState::Normal
+    };
+    MacButton::render_frame(
+        f,
+        foot[0],
+        "Cancel",
+        ButtonVariant::Secondary,
+        cancel_state,
+        t.sheet_bg,
+        t,
+    );
+    chrome.cancel_btn = foot[0];
+    sheet.hitmap.push(foot[0], AddSyncHitTarget::Cancel);
+
+    if !enabled {
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                truncate_end(
+                    sheet.disabled_hint(),
+                    usize::from(foot[1].width.saturating_sub(2)),
+                ),
+                Style::default().fg(t.disabled_fg).bg(t.sheet_bg),
+            ))
+            .alignment(Alignment::Center),
+            foot[1],
+        );
+    }
+    let cta_state = if !enabled {
+        ButtonState::Normal
+    } else if sheet.cta_pressed {
+        ButtonState::Pressed
+    } else if sheet.hitmap.is_hovered(AddSyncHitTarget::StartSyncingBtn) {
+        ButtonState::Hovered
+    } else {
+        ButtonState::Normal
+    };
+    MacButton::render_frame(
+        f,
+        foot[2],
+        "Start Syncing →",
+        cta_variant,
+        cta_state,
+        t.sheet_bg,
+        t,
+    );
+    sheet
+        .hitmap
+        .push(foot[2], AddSyncHitTarget::StartSyncingBtn);
+    sheet.hitmap.chrome = chrome;
+
+    match sheet.sub_overlay {
+        AddSyncSubOverlay::None => chrome,
+        AddSyncSubOverlay::SyncSettings => {
+            render_sync_settings_sub(f, bounds, sheet, close_hovered, t)
+        }
+        AddSyncSubOverlay::CreateChannel => {
+            render_create_channel_sub(f, bounds, sheet, close_hovered, t)
+        }
+        AddSyncSubOverlay::BrowseFallback => {
+            render_browse_fallback(f, bounds, sheet, t);
+            chrome
+        }
+    }
+}
+
+fn preview_line(sheet: &AddSyncSheetState, t: &ThemeTokens) -> (String, ratatui::style::Color) {
+    if sheet.picking_folder {
         ("Choosing folder in File Explorer…".to_owned(), t.accent)
     } else if let Some(err) = &sheet.error {
         (format!("⚠ {err}"), t.danger)
@@ -179,14 +266,14 @@ pub fn render(
             AddSyncPreview::Computing => ("Checking folder contents…".to_owned(), t.accent),
             AddSyncPreview::Error(e) => (format!("⚠ {e}"), t.danger),
             AddSyncPreview::Ready(p) if p.uploads == 0 && p.downloads == 0 => (
-                "Folder is empty — new files you add will sync automatically.".to_owned(),
+                "Folder is empty — new files sync automatically.".to_owned(),
                 t.sub,
             ),
             AddSyncPreview::Ready(p) => {
                 let sk = p.skipped_too_large.len() + p.skipped_os.len();
                 (
                     format!(
-                        "↑ {} to upload ({}) · ↓ {} to download · {} skipped (>2 GB)",
+                        "↑ {} ({}) · ↓ {} · {} skipped (>2 GB)",
                         p.uploads,
                         HumanBytes(p.upload_bytes),
                         p.downloads,
@@ -196,84 +283,6 @@ pub fn render(
                 )
             }
         }
-    };
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            truncate_text(&prev_txt, usize::from(rows[5].width)),
-            Style::default().fg(prev_fg).bg(t.sheet_bg),
-        )),
-        rows[5],
-    );
-
-    // FLOW: [4/4] Divider + unmistakable [ Cancel ] / [  Start Syncing →  ] footer.
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            "─".repeat(usize::from(rows[6].width)),
-            Style::default().fg(t.divider).bg(t.sheet_bg),
-        )),
-        rows[6],
-    );
-    let enabled = sheet.can_submit();
-    let cta_w = 21_u16;
-    let foot = Layout::horizontal([C::Length(10), C::Min(4), C::Length(cta_w)]).split(rows[7]);
-    let cancel_bg = if sheet.hitmap.is_hovered(AddSyncHitTarget::Cancel) {
-        t.border_strong
-    } else {
-        t.raised
-    };
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            " Cancel ",
-            Style::default().fg(t.text).bg(cancel_bg),
-        ))
-        .alignment(Alignment::Center),
-        foot[0],
-    );
-    sheet.hitmap.push(foot[0], AddSyncHitTarget::Cancel);
-
-    if !enabled {
-        f.render_widget(
-            Paragraph::new(Line::styled(
-                truncate_text(
-                    &format!("{}  ", sheet.disabled_hint()),
-                    usize::from(foot[1].width),
-                ),
-                Style::default().fg(t.disabled_fg).bg(t.sheet_bg),
-            ))
-            .alignment(Alignment::Right),
-            foot[1],
-        );
-    }
-    let cta_bg = if !enabled {
-        t.disabled_bg
-    } else if sheet.cta_pressed {
-        Color::Rgb(0x00, 0x5B, 0xB5)
-    } else if sheet.hitmap.is_hovered(AddSyncHitTarget::StartSyncingBtn) {
-        t.focus_ring
-    } else {
-        t.btn_bg
-    };
-    let cta_fg = if enabled { t.btn_fg } else { t.disabled_fg };
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            "  Start Syncing →  ",
-            Style::default()
-                .fg(cta_fg)
-                .bg(cta_bg)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .alignment(Alignment::Center),
-        foot[2],
-    );
-    sheet
-        .hitmap
-        .push(foot[2], AddSyncHitTarget::StartSyncingBtn);
-
-    match sheet.sub_overlay {
-        AddSyncSubOverlay::None => {}
-        AddSyncSubOverlay::SyncSettings => render_sync_settings_sub(f, bounds, sheet, t),
-        AddSyncSubOverlay::CreateChannel => render_create_channel_sub(f, bounds, sheet, t),
-        AddSyncSubOverlay::BrowseFallback => render_browse_fallback(f, bounds, sheet, t),
     }
 }
 
@@ -290,7 +299,6 @@ fn render_channel_list(
     } else {
         t.hairline
     };
-    // INVARIANT: Rounded border cells keep `t.sheet_bg` so zero dark squares bleed at corners.
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_fg).bg(t.sheet_bg))
@@ -313,23 +321,17 @@ fn render_channel_list(
             .alignment(Alignment::Center),
             Rect::new(inner.x, mid_y.saturating_sub(1), inner.width, 1),
         );
-        let btn_w = 34_u16.min(inner.width.saturating_sub(2));
-        let btn = Rect::new(
-            inner.x + (inner.width.saturating_sub(btn_w)) / 2,
-            mid_y,
-            btn_w,
-            1,
-        );
-        f.render_widget(
-            Paragraph::new(Line::styled(
-                " + Create Your First Private Channel ",
-                Style::default()
-                    .fg(t.btn_fg)
-                    .bg(t.btn_bg)
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .alignment(Alignment::Center),
+        let lbl = "+ Create Your First Private Channel";
+        let bw = MacButton::width(lbl, ButtonVariant::Primary).min(inner.width.saturating_sub(2));
+        let btn = Rect::new(inner.x + (inner.width.saturating_sub(bw)) / 2, mid_y, bw, 1);
+        MacButton::render_frame(
+            f,
             btn,
+            lbl,
+            ButtonVariant::Primary,
+            ButtonState::Normal,
+            t.input_bg,
+            t,
         );
         sheet
             .hitmap
@@ -352,7 +354,7 @@ fn render_channel_list(
         };
         f.render_widget(
             Paragraph::new(Line::styled(
-                truncate_text(txt, usize::from(fr.width)),
+                truncate_end(txt, usize::from(fr.width)),
                 Style::default().fg(fg).bg(t.input_bg),
             )),
             fr,
@@ -377,26 +379,26 @@ fn render_channel_list(
         let bg = if selected {
             t.active_pill_bg
         } else if hovered {
-            t.hover_bg
+            t.pressed_bg
         } else {
             t.input_bg
         };
         let dot = if selected { " ● " } else { " ○ " };
         let dot_fg = if selected { t.focus_ring } else { t.muted };
-        let (cnt, bytes) = channel_usage(&state.bindings, *ch_id);
+        let cnt = channel_binding_count(&state.bindings, *ch_id);
         let meta = if selected {
-            format!("{}  ✓ ", format_channel_meta(cnt, bytes))
+            format!("{}  ✓ ", format_channel_meta(cnt, 0))
         } else {
-            format!("{} ", format_channel_meta(cnt, bytes))
+            format!("{} ", format_channel_meta(cnt, 0))
         };
         let cols =
-            Layout::horizontal([C::Min(10), C::Length(meta.chars().count() as u16)]).split(r);
+            Layout::horizontal([C::Min(10), C::Length(display_width(&meta) as u16)]).split(r);
         f.render_widget(Block::default().style(Style::default().bg(bg)), r);
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(dot, Style::default().fg(dot_fg).bg(bg)),
                 Span::styled(
-                    truncate_text(
+                    truncate_end(
                         &format!("# {ch_title}"),
                         usize::from(cols[0].width.saturating_sub(3)),
                     ),
@@ -429,7 +431,7 @@ fn render_channel_list(
     if y < inner.bottom() {
         let pr = Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1);
         let bg = if sheet.hitmap.is_hovered(AddSyncHitTarget::CreateNewRow) {
-            t.hover_bg
+            t.pressed_bg
         } else {
             t.input_bg
         };
@@ -452,18 +454,12 @@ fn render_sync_settings_sub(
     f: &mut Frame<'_>,
     bounds: Rect,
     sheet: &mut AddSyncSheetState,
+    close_hovered: bool,
     t: &ThemeTokens,
-) {
-    let rect = centered(bounds, bounds.width.saturating_sub(6).clamp(44, 70), 18);
-    let inner = draw_sequoia_sheet(
-        f,
-        rect,
-        bounds,
-        t,
-        "Sync settings",
-        &mut sheet.hitmap,
-        AddSyncHitTarget::SettingsCancel,
-    );
+) -> ModalChromeHitbox {
+    let rect = mac_sheet::centered_rect(bounds, bounds.width.saturating_sub(6).clamp(44, 70), 18);
+    let (inner, mut chrome) =
+        mac_sheet::render_chrome(f, rect, bounds, t, "Sync settings", close_hovered);
     let rows = Layout::vertical([
         C::Length(1),
         C::Length(1),
@@ -488,7 +484,11 @@ fn render_sync_settings_sub(
         let bg = if sel { t.active_pill_bg } else { t.sheet_bg };
         f.render_widget(
             Paragraph::new(Line::styled(
-                format!(" {} {label}", if sel { "⬤" } else { "◯" }),
+                format!(
+                    " {} {}",
+                    if sel { "⬤" } else { "◯" },
+                    truncate_end(label, usize::from(r.width.saturating_sub(3)))
+                ),
                 Style::default().fg(t.text).bg(bg),
             ))
             .style(Style::default().bg(bg)),
@@ -499,7 +499,10 @@ fn render_sync_settings_sub(
     f.render_widget(
         Paragraph::new(Line::styled(
             "HOW FILES ARE STORED",
-            Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(t.muted)
+                .bg(t.sheet_bg)
+                .add_modifier(Modifier::BOLD),
         )),
         rows[0],
     );
@@ -522,7 +525,10 @@ fn render_sync_settings_sub(
     f.render_widget(
         Paragraph::new(Line::styled(
             "WHEN YOU DELETE A FILE LOCALLY",
-            Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(t.muted)
+                .bg(t.sheet_bg)
+                .add_modifier(Modifier::BOLD),
         )),
         rows[4],
     );
@@ -545,58 +551,63 @@ fn render_sync_settings_sub(
     f.render_widget(
         Paragraph::new(Line::styled(
             "SUBFOLDER INSIDE CHANNEL (OPTIONAL)",
-            Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(t.muted)
+                .bg(t.sheet_bg)
+                .add_modifier(Modifier::BOLD),
         )),
         rows[8],
     );
-    render_recessed_box(
+    MacInput::render_box(
         f,
         rows[9],
         &sheet.subfolder,
         "Leave blank to use channel root",
         sheet.focus == AddSyncFocus::SubfolderInput,
+        false,
+        t.sheet_bg,
         t,
     );
-    let foot = Layout::horizontal([C::Length(10), C::Min(2), C::Length(10)]).split(rows[11]);
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            " Cancel ",
-            Style::default().fg(t.text).bg(t.raised),
-        ))
-        .alignment(Alignment::Center),
+    let cancel_w = MacButton::width("Cancel", ButtonVariant::Secondary);
+    let done_w = MacButton::width("Done", ButtonVariant::Primary);
+    let foot =
+        Layout::horizontal([C::Length(cancel_w), C::Min(2), C::Length(done_w)]).split(rows[11]);
+    MacButton::render_frame(
+        f,
         foot[0],
+        "Cancel",
+        ButtonVariant::Secondary,
+        ButtonState::Normal,
+        t.sheet_bg,
+        t,
     );
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            " Done ",
-            Style::default()
-                .fg(t.btn_fg)
-                .bg(t.btn_bg)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .alignment(Alignment::Center),
+    MacButton::render_frame(
+        f,
         foot[2],
+        "Done",
+        ButtonVariant::Primary,
+        ButtonState::Normal,
+        t.sheet_bg,
+        t,
     );
+    chrome.cancel_btn = foot[0];
+    sheet.hitmap.sheet = chrome.outer;
+    sheet.hitmap.chrome = chrome;
     sheet.hitmap.push(foot[0], AddSyncHitTarget::SettingsCancel);
     sheet.hitmap.push(foot[2], AddSyncHitTarget::SettingsDone);
+    chrome
 }
 
 fn render_create_channel_sub(
     f: &mut Frame<'_>,
     bounds: Rect,
     sheet: &mut AddSyncSheetState,
+    close_hovered: bool,
     t: &ThemeTokens,
-) {
-    let rect = centered(bounds, bounds.width.saturating_sub(6).clamp(42, 62), 11);
-    let inner = draw_sequoia_sheet(
-        f,
-        rect,
-        bounds,
-        t,
-        "New Private Channel",
-        &mut sheet.hitmap,
-        AddSyncHitTarget::CreateCancel,
-    );
+) -> ModalChromeHitbox {
+    let rect = mac_sheet::centered_rect(bounds, bounds.width.saturating_sub(6).clamp(42, 62), 11);
+    let (inner, mut chrome) =
+        mac_sheet::render_chrome(f, rect, bounds, t, "New Private Channel", close_hovered);
     let rows = Layout::vertical([
         C::Length(1),
         C::Length(3),
@@ -612,12 +623,14 @@ fn render_create_channel_sub(
         )),
         rows[0],
     );
-    render_recessed_box(
+    MacInput::render_box(
         f,
         rows[1],
         &sheet.new_channel_title,
         "TgTrunk Vault",
         true,
+        false,
+        t.sheet_bg,
         t,
     );
     sheet
@@ -626,35 +639,46 @@ fn render_create_channel_sub(
     if let Some(err) = &sheet.error {
         f.render_widget(
             Paragraph::new(Line::styled(
-                truncate_text(err, usize::from(rows[2].width)),
+                truncate_end(err, usize::from(rows[2].width)),
                 Style::default().fg(t.danger).bg(t.sheet_bg),
             )),
             rows[2],
         );
     }
-    let foot = Layout::horizontal([C::Length(10), C::Min(2), C::Length(18)]).split(rows[4]);
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            " Cancel ",
-            Style::default().fg(t.text).bg(t.raised),
-        ))
-        .alignment(Alignment::Center),
-        foot[0],
-    );
     let ok = !sheet.creating_channel && !sheet.new_channel_title.trim().is_empty();
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            " Create Channel ",
-            Style::default()
-                .fg(if ok { t.btn_fg } else { t.disabled_fg })
-                .bg(if ok { t.btn_bg } else { t.disabled_bg })
-                .add_modifier(Modifier::BOLD),
-        ))
-        .alignment(Alignment::Center),
-        foot[2],
+    let cancel_w = MacButton::width("Cancel", ButtonVariant::Secondary);
+    let v = if ok {
+        ButtonVariant::Primary
+    } else {
+        ButtonVariant::Disabled
+    };
+    let create_w = MacButton::width("Create Channel", v);
+    let foot =
+        Layout::horizontal([C::Length(cancel_w), C::Min(2), C::Length(create_w)]).split(rows[4]);
+    MacButton::render_frame(
+        f,
+        foot[0],
+        "Cancel",
+        ButtonVariant::Secondary,
+        ButtonState::Normal,
+        t.sheet_bg,
+        t,
     );
+    MacButton::render_frame(
+        f,
+        foot[2],
+        "Create Channel",
+        v,
+        ButtonState::Normal,
+        t.sheet_bg,
+        t,
+    );
+    chrome.cancel_btn = foot[0];
+    sheet.hitmap.sheet = chrome.outer;
+    sheet.hitmap.chrome = chrome;
     sheet.hitmap.push(foot[0], AddSyncHitTarget::CreateCancel);
     sheet.hitmap.push(foot[2], AddSyncHitTarget::CreateSubmit);
+    chrome
 }
 
 fn render_browse_fallback(
@@ -684,131 +708,9 @@ fn render_browse_fallback(
     );
 }
 
-fn render_recessed_box(
-    f: &mut Frame<'_>,
-    area: Rect,
-    value: &str,
-    placeholder: &str,
-    focused: bool,
-    t: &ThemeTokens,
-) {
-    let border = if focused { t.focus_ring } else { t.hairline };
-    // INVARIANT: Rounded border cells use `t.sheet_bg` so zero `#1A1A1C` corner bleed occurs.
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border).bg(t.sheet_bg))
-        .style(Style::default().bg(t.sheet_bg));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    f.render_widget(
-        Block::default().style(Style::default().bg(t.input_bg)),
-        inner,
-    );
-    let shown = if value.is_empty() { placeholder } else { value };
-    let fg = if value.is_empty() {
-        t.placeholder
-    } else {
-        t.text
-    };
-    let pad = u16::from(inner.width >= 4);
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            truncate_text(shown, usize::from(inner.width.saturating_sub(pad * 2))),
-            Style::default().fg(fg).bg(t.input_bg),
-        )),
-        Rect::new(
-            inner.x.saturating_add(pad),
-            inner.y,
-            inner.width.saturating_sub(pad * 2),
-            inner.height,
-        ),
-    );
-}
-
-fn draw_sequoia_sheet(
-    f: &mut Frame<'_>,
-    sheet: Rect,
-    bounds: Rect,
-    t: &ThemeTokens,
-    title: &str,
-    hm: &mut super::add_sync_sheet::AddSyncHitMap,
-    close_tgt: AddSyncHitTarget,
-) -> Rect {
-    dim_backdrop(f, bounds, sheet);
-    let show_shadow = bounds.width >= 90
-        && bounds.height >= 28
-        && !matches!(t.color_profile, TermProfile::NoColor | TermProfile::NoTty);
-    f.render_widget(Clear, sheet);
-    if show_shadow {
-        f.render_stateful_widget(
-            rat_widget::shadow::Shadow::new()
-                .direction(rat_widget::shadow::ShadowDirection::BottomRight)
-                .style(Style::default().bg(t.shadow_bg)),
-            sheet,
-            &mut (),
-        );
-    }
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(t.hairline).bg(t.sheet_bg))
-        .style(Style::default().bg(t.sheet_bg).fg(t.text))
-        .padding(ratatui::widgets::Padding::horizontal(1));
-    let inner = block.inner(sheet);
-    f.render_widget(block, sheet);
-    let chrome = Layout::vertical([C::Length(1), C::Length(1), C::Min(2)]).split(inner);
-    let hdr = Layout::horizontal([C::Min(10), C::Length(7)]).split(chrome[0]);
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("● ● ●  ", Style::default().fg(t.muted).bg(t.sheet_bg)),
-            Span::styled(
-                title,
-                Style::default()
-                    .fg(t.text)
-                    .bg(t.sheet_bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]))
-        .style(Style::default().bg(t.sheet_bg)),
-        hdr[0],
-    );
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            "Esc ×",
-            Style::default().fg(t.muted).bg(t.sheet_bg),
-        ))
-        .alignment(Alignment::Right),
-        hdr[1],
-    );
-    hm.push(hdr[1], close_tgt);
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            "─".repeat(usize::from(chrome[1].width)),
-            Style::default().fg(t.divider).bg(t.sheet_bg),
-        )),
-        chrome[1],
-    );
-    chrome[2]
-}
-
-fn channel_usage(bindings: &[BindingStatus], cid: tgtrunk_model::ChannelId) -> (usize, u64) {
-    let mut n = 0_usize;
-    let mut bytes = 0_u64;
-    for b in bindings {
-        if b.binding.channel_id == cid {
-            n += 1;
-            bytes = bytes.saturating_add(b.synced_count as u64);
-        }
-    }
-    let _ = bytes;
-    (n, 0)
-}
-
-fn centered(area: Rect, w: u16, h: u16) -> Rect {
-    let [v] = Layout::vertical([C::Length(h)])
-        .flex(Flex::Center)
-        .areas(area);
-    let [c] = Layout::horizontal([C::Length(w)])
-        .flex(Flex::Center)
-        .areas(v);
-    c
+fn channel_binding_count(bindings: &[BindingStatus], cid: tgtrunk_model::ChannelId) -> usize {
+    bindings
+        .iter()
+        .filter(|b| b.binding.channel_id == cid)
+        .count()
 }

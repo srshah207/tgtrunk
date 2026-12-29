@@ -5,9 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ratatui::Frame;
-use ratatui::layout::Rect;
 use ratatui::text::Line;
-use ratatui::widgets::{Clear, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 use tgtrunk_model::{
     BindingId, BindingStatus, ChannelId, ChannelRecord, DeletePolicy, RelPath, SyncMode,
     WorkspaceStore,
@@ -366,6 +365,10 @@ pub fn render_screen(
             &mut views.quick_look_hits,
             theme,
         );
+        views.workspace.modals.set_chrome(
+            super::modal_host::ModalKind::QuickLook,
+            views.quick_look_hits.chrome,
+        );
     }
     if views.spotlight_open {
         let sp_hits = spotlight::search(state, &views.spotlight_query);
@@ -376,18 +379,23 @@ pub fn render_screen(
             &sp_hits,
             views.spotlight_sel.min(sp_hits.len().saturating_sub(1)),
             &mut views.spotlight_hits,
+            views
+                .workspace
+                .modals
+                .is_close_hovered(super::modal_host::ModalKind::Spotlight),
             theme,
+        );
+        views.workspace.modals.set_chrome(
+            super::modal_host::ModalKind::Spotlight,
+            views.spotlight_hits.chrome,
         );
     }
     if state.show_help {
         let w = area.width.saturating_sub(6).clamp(36, 58);
-        let h = area.height.saturating_sub(4).clamp(8, 13);
-        let pop = Rect::new(
-            area.x + (area.width.saturating_sub(w)) / 2,
-            area.y + (area.height.saturating_sub(h)) / 2,
-            w,
-            h,
-        );
+        let h = area.height.saturating_sub(4).clamp(9, 13);
+        let pop = super::mac_sheet::centered_rect(area, w, h);
+        let (inner, _) =
+            super::mac_sheet::render_chrome(frame, pop, area, theme, "Shortcuts", false);
         let lines = vec![
             Line::styled(
                 "Global: [q] Quit  [s] Sync all  [?] Help",
@@ -411,13 +419,7 @@ pub fn render_screen(
             ),
             Line::styled("Press Esc or ? to close", theme.accent_style()),
         ];
-        frame.render_widget(Clear, pop);
-        frame.render_widget(
-            Paragraph::new(lines)
-                .block(theme.panel_block().title(" Shortcuts "))
-                .wrap(Wrap { trim: false }),
-            pop,
-        );
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
 }
 

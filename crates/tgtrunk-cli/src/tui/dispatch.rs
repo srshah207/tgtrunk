@@ -29,6 +29,57 @@ pub fn handle_key_event(
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         return Some(Action::Quit);
     }
+    if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return Some(Action::Quit);
+    }
+    // Route 100% of events through central `ModalHost` first whenever any popup is open.
+    if !views.workspace.modals.is_empty() {
+        match views.workspace.modals.handle_key(key) {
+            super::modal_host::ModalKeyDecision::Quit => return Some(Action::Quit),
+            super::modal_host::ModalKeyDecision::Consumed => return None,
+            super::modal_host::ModalKeyDecision::Popped(kind) => {
+                match kind {
+                    super::modal_host::ModalKind::Spotlight => {
+                        views.spotlight_open = false;
+                        views.spotlight_query.clear();
+                    }
+                    super::modal_host::ModalKind::QuickLook => {
+                        views.quick_look = None;
+                    }
+                    super::modal_host::ModalKind::SyncSettingsGlobal
+                    | super::modal_host::ModalKind::SyncSettingsRow(_)
+                    | super::modal_host::ModalKind::CreateChannelSheet => {
+                        views.workspace.add_sync.sub_overlay =
+                            super::add_sync_sheet::AddSyncSubOverlay::None;
+                    }
+                    _ => {}
+                }
+                views.workspace.sync_overlay_from_modals();
+                return None;
+            }
+            super::modal_host::ModalKeyDecision::ForwardToTop(kind) => {
+                return match kind {
+                    super::modal_host::ModalKind::AddSyncSheet
+                    | super::modal_host::ModalKind::SyncSettingsGlobal
+                    | super::modal_host::ModalKind::SyncSettingsRow(_)
+                    | super::modal_host::ModalKind::CreateChannelSheet => {
+                        let out =
+                            super::add_sync_events::handle_key(key, &mut views.workspace.add_sync);
+                        sync_add_sync_modals(&mut views.workspace, out.as_ref());
+                        out.and_then(map_add_sync_intent)
+                    }
+                    super::modal_host::ModalKind::Spotlight => {
+                        handle_spotlight_key(key, state, views)
+                    }
+                    super::modal_host::ModalKind::QuickLook => {
+                        handle_quick_look_key(key, state, views)
+                    }
+                    _ => super::workspace::handle_key(key, state, &mut views.workspace),
+                };
+            }
+            super::modal_host::ModalKeyDecision::NotHandled => {}
+        }
+    }
     if state.screen == ActiveScreen::Files
         && views.workspace.overlay == super::workspace::WorkspaceOverlay::AddSync
     {
@@ -93,6 +144,10 @@ pub fn handle_key_event(
     if key.code == KeyCode::Char('k') && key.modifiers.contains(KeyModifiers::CONTROL) {
         views.spotlight_open = true;
         views.spotlight_sel = 0;
+        views
+            .workspace
+            .modals
+            .push(super::modal_host::ModalKind::Spotlight);
         return None;
     }
     if state.show_help && matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
@@ -128,6 +183,10 @@ pub fn handle_key_event(
         ActiveScreen::Files if key.code == KeyCode::Char('/') => {
             views.spotlight_open = true;
             views.spotlight_sel = 0;
+            views
+                .workspace
+                .modals
+                .push(super::modal_host::ModalKind::Spotlight);
             None
         }
         ActiveScreen::Files => super::workspace::handle_key(key, state, &mut views.workspace),
@@ -158,7 +217,78 @@ pub(super) fn open_quick_look_selected(state: &AppState, views: &mut UiViews) {
             views.workspace.selected_row,
             super::quick_look::load_preview_content(row),
         ));
+        views
+            .workspace
+            .modals
+            .push(super::modal_host::ModalKind::QuickLook);
     }
+}
+
+fn handle_quick_look_key(key: KeyEvent, state: &AppState, views: &mut UiViews) -> Option<Action> {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char(' ') => {
+            views.quick_look = None;
+            let _ = views.workspace.modals.pop();
+            views.workspace.sync_overlay_from_modals();
+        }
+        KeyCode::Right | KeyCode::Left => {
+            let rows = views.workspace.filtered_files(state);
+            if !rows.is_empty()
+                && let Some((idx, _)) = views.quick_look
+            {
+                let next = if key.code == KeyCode::Right {
+                    (idx + 1) % rows.len()
+                } else {
+                    (idx + rows.len() - 1) % rows.len()
+                };
+                views.workspace.selected_row = next;
+                views.quick_look =
+                    Some((next, super::quick_look::load_preview_content(&rows[next])));
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+fn handle_spotlight_key(
+    key: KeyEvent,
+    state: &mut AppState,
+    views: &mut UiViews,
+) -> Option<Action> {
+    match key.code {
+        KeyCode::Esc => {
+            views.spotlight_open = false;
+            views.spotlight_query.clear();
+            let _ = views.workspace.modals.pop();
+            views.workspace.sync_overlay_from_modals();
+        }
+        KeyCode::Backspace => {
+            views.spotlight_query.pop();
+            views.spotlight_sel = 0;
+        }
+        KeyCode::Down => {
+            let len = super::spotlight::search(state, &views.spotlight_query).len();
+            if len > 0 {
+                views.spotlight_sel = (views.spotlight_sel + 1) % len;
+            }
+        }
+        KeyCode::Up => {
+            let len = super::spotlight::search(state, &views.spotlight_query).len();
+            if len > 0 {
+                views.spotlight_sel = (views.spotlight_sel + len - 1) % len;
+            }
+        }
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            views.spotlight_query.push(ch);
+            views.spotlight_sel = 0;
+        }
+        KeyCode::Enter => {
+            return execute_spotlight_hit(views.spotlight_sel, state, views);
+        }
+        _ => {}
+    }
+    None
 }
 
 pub(super) fn execute_spotlight_hit(
@@ -170,6 +300,10 @@ pub(super) fn execute_spotlight_hit(
     let hit = hits.get(selected)?;
     views.spotlight_open = false;
     views.spotlight_query.clear();
+    if views.workspace.modals.top() == Some(super::modal_host::ModalKind::Spotlight) {
+        let _ = views.workspace.modals.pop();
+        views.workspace.sync_overlay_from_modals();
+    }
     match hit.kind {
         super::spotlight::SpotlightHitKind::File(i) => {
             views.workspace.selected_row = i;
@@ -216,7 +350,114 @@ pub(super) fn handle_mouse_event_live(
     state: &mut AppState,
     views: &mut UiViews,
 ) -> Option<Action> {
-    // Route topmost overlay first so backdrop clicks never leak to underlying panes.
+    // Route 100% of pointer events through central `ModalHost` first (zero click-through).
+    if !views.workspace.modals.is_empty() {
+        match views.workspace.modals.handle_mouse(mouse) {
+            super::modal_host::ModalMouseDecision::Consumed => return None,
+            super::modal_host::ModalMouseDecision::Popped(kind) => {
+                match kind {
+                    super::modal_host::ModalKind::Spotlight => {
+                        views.spotlight_open = false;
+                        views.spotlight_query.clear();
+                    }
+                    super::modal_host::ModalKind::QuickLook => {
+                        views.quick_look = None;
+                    }
+                    super::modal_host::ModalKind::SyncSettingsGlobal
+                    | super::modal_host::ModalKind::SyncSettingsRow(_)
+                    | super::modal_host::ModalKind::CreateChannelSheet => {
+                        views.workspace.add_sync.sub_overlay =
+                            super::add_sync_sheet::AddSyncSubOverlay::None;
+                    }
+                    _ => {}
+                }
+                views.workspace.sync_overlay_from_modals();
+                return None;
+            }
+            super::modal_host::ModalMouseDecision::ForwardToTop(kind) => {
+                return match kind {
+                    super::modal_host::ModalKind::QuickLook => {
+                        let idx = views.quick_look.as_ref().map_or(0, |(i, _)| *i);
+                        match super::quick_look::handle_mouse(mouse, &views.quick_look_hits) {
+                            super::quick_look::QuickLookMouseOutcome::Close => {
+                                views.quick_look = None;
+                                let _ = views.workspace.modals.pop();
+                                views.workspace.sync_overlay_from_modals();
+                                None
+                            }
+                            super::quick_look::QuickLookMouseOutcome::Open => {
+                                let rows = views.workspace.filtered_files(state);
+                                views.quick_look = None;
+                                let _ = views.workspace.modals.pop();
+                                views.workspace.sync_overlay_from_modals();
+                                rows.get(idx).map(super::home_events::open_or_fetch_row)
+                            }
+                            super::quick_look::QuickLookMouseOutcome::Reveal => {
+                                let rows = views.workspace.filtered_files(state);
+                                rows.get(idx).map(|r| {
+                                    Action::RevealExternal(crate::display_path(
+                                        &r.local_root.join(r.rel_path.as_str()),
+                                    ))
+                                })
+                            }
+                            super::quick_look::QuickLookMouseOutcome::None => None,
+                        }
+                    }
+                    super::modal_host::ModalKind::Spotlight => {
+                        match super::spotlight::handle_mouse(
+                            mouse,
+                            &views.spotlight_hits,
+                            views.spotlight_sel,
+                        ) {
+                            super::spotlight::SpotlightMouseOutcome::Close => {
+                                views.spotlight_open = false;
+                                views.spotlight_query.clear();
+                                let _ = views.workspace.modals.pop();
+                                views.workspace.sync_overlay_from_modals();
+                                None
+                            }
+                            super::spotlight::SpotlightMouseOutcome::Select(i) => {
+                                views.spotlight_sel = i;
+                                None
+                            }
+                            super::spotlight::SpotlightMouseOutcome::OpenSelected(i) => {
+                                execute_spotlight_hit(i, state, views)
+                            }
+                            super::spotlight::SpotlightMouseOutcome::QuickLookSelected(i) => {
+                                let sp_hits =
+                                    super::spotlight::search(state, &views.spotlight_query);
+                                if let Some(h) = sp_hits.get(i)
+                                    && let super::spotlight::SpotlightHitKind::File(fi) = h.kind
+                                {
+                                    views.spotlight_open = false;
+                                    views.spotlight_query.clear();
+                                    let _ = views.workspace.modals.pop();
+                                    views.workspace.selected_row = fi;
+                                    open_quick_look_selected(state, views);
+                                }
+                                None
+                            }
+                            super::spotlight::SpotlightMouseOutcome::None => None,
+                        }
+                    }
+                    super::modal_host::ModalKind::AddSyncSheet
+                    | super::modal_host::ModalKind::SyncSettingsGlobal
+                    | super::modal_host::ModalKind::SyncSettingsRow(_)
+                    | super::modal_host::ModalKind::CreateChannelSheet => {
+                        let out = super::add_sync_events::handle_mouse(
+                            mouse,
+                            &mut views.workspace.add_sync,
+                        );
+                        sync_add_sync_modals(&mut views.workspace, out.as_ref());
+                        out.and_then(map_add_sync_intent)
+                    }
+                    _ => super::workspace::handle_mouse(mouse, state, &mut views.workspace),
+                };
+            }
+            super::modal_host::ModalMouseDecision::NotHandled => {}
+        }
+    }
+    // Route legacy overlay fallback first so backdrop clicks never leak to underlying panes.
     if let Some((idx, _)) = &views.quick_look {
         let idx = *idx;
         return match super::quick_look::handle_mouse(mouse, &views.quick_look_hits) {
@@ -757,6 +998,32 @@ pub(super) fn submit_add_folder(state: &mut AppState, views: &mut UiViews, ctx: 
     }
 }
 
+fn sync_add_sync_modals(
+    ws: &mut super::workspace::WorkspaceState,
+    intent: Option<&super::add_sync_events::AddSyncIntent>,
+) {
+    if matches!(intent, Some(super::add_sync_events::AddSyncIntent::Close)) {
+        ws.modals.clear();
+        ws.sync_overlay_from_modals();
+        return;
+    }
+    ws.modals.clear();
+    ws.modals.push(super::modal_host::ModalKind::AddSyncSheet);
+    match ws.add_sync.sub_overlay {
+        super::add_sync_sheet::AddSyncSubOverlay::SyncSettings => {
+            ws.modals
+                .push(super::modal_host::ModalKind::SyncSettingsGlobal);
+        }
+        super::add_sync_sheet::AddSyncSubOverlay::CreateChannel => {
+            ws.modals
+                .push(super::modal_host::ModalKind::CreateChannelSheet);
+        }
+        super::add_sync_sheet::AddSyncSubOverlay::None
+        | super::add_sync_sheet::AddSyncSubOverlay::BrowseFallback => {}
+    }
+    ws.sync_overlay_from_modals();
+}
+
 fn map_add_sync_intent(intent: super::add_sync_events::AddSyncIntent) -> Option<Action> {
     use super::add_sync_events::AddSyncIntent;
     match intent {
@@ -835,7 +1102,9 @@ pub(super) fn commit_add_sync_sheet(
             sheet.folder_path.clear();
             sheet.subfolder.clear();
             sheet.preview = super::add_sync_sheet::AddSyncPreview::Idle;
-            views.workspace.overlay = super::workspace::WorkspaceOverlay::None;
+            views
+                .workspace
+                .set_overlay(super::workspace::WorkspaceOverlay::None);
             views.workspace.toasts.push(
                 format!("Now syncing \"{leaf}\" → # {}", ch.title),
                 super::toast::ToastTone::Ok,

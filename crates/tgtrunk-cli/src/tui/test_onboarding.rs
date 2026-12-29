@@ -392,7 +392,7 @@ fn apple_dark_layered_surfaces_traffic_lights_and_focus_only_ring() {
     assert!(
         buf.content()
             .iter()
-            .any(|c| c.bg == Color::Rgb(0x1A, 0x1A, 0x1C))
+            .any(|c| c.bg == Color::Rgb(0x1C, 0x1C, 0x1E))
     );
     assert!(
         buf.content()

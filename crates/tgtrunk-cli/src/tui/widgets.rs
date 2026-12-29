@@ -304,21 +304,9 @@ pub fn pluralize(count: usize, singular: &str, plural: &str) -> String {
     }
 }
 
-/// Truncates text cleanly on Unicode scalar boundaries, appending `…` when shortened.
+/// Truncates text cleanly on Unicode display columns, appending single-cell `…`.
 pub fn truncate_text(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_owned();
-    }
-    if max_chars == 1 {
-        return "…".to_owned();
-    }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
+    super::text_fit::truncate_end(text, max_chars)
 }
 
 /// Formats a Unix timestamp delta as a compact relative age (`just now`, `2m ago`, `3h ago`, `4d ago`).

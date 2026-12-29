@@ -59,7 +59,7 @@ fn mac_input_has_zero_corner_bleed_and_shows_calm_placeholder() {
     assert_eq!(buf[(31, 1)].bg, Color::Rgb(0x24, 0x24, 0x26));
     assert_eq!(buf[(2, 3)].bg, Color::Rgb(0x24, 0x24, 0x26));
     assert_eq!(buf[(31, 3)].bg, Color::Rgb(0x24, 0x24, 0x26));
-    assert_eq!(buf[(3, 2)].bg, Color::Rgb(0x1A, 0x1A, 0x1C));
+    assert_eq!(buf[(3, 2)].bg, Color::Rgb(0x1C, 0x1C, 0x1E));
     assert_eq!(buf[(4, 2)].fg, Color::Rgb(0x6E, 0x6E, 0x73));
     assert!(buf_text(buf).contains("e.g. 12345678"));
 }

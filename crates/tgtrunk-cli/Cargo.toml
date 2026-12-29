@@ -54,6 +54,7 @@ tui-input.workspace = true
 tui-qrcode.workspace = true
 tui-skeleton.workspace = true
 tui-tree-widget.workspace = true
+unicode-width.workspace = true
 zip.workspace = true
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]

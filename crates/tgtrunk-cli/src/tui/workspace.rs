@@ -21,6 +21,7 @@ use super::file_table::FileSortColumn;
 use super::folder_picker_port::os_file_manager_name;
 use super::home_events;
 use super::home_hitmap::HomeHitMap;
+use super::modal_host::{ModalHost, ModalKind};
 use super::state::{AppState, FileRow, FileStatusKind};
 use super::theme::ThemeTokens;
 use super::toast::{ToastStack, ToastTone};
@@ -58,6 +59,7 @@ pub struct WorkspaceState {
     pub nav_history: Vec<WorkspaceScope>,
     pub nav_cursor: usize,
     pub overlay: WorkspaceOverlay,
+    pub modals: ModalHost,
     pub sidebar_open: bool,
     pub sidebar_scroll: usize,
     pub overview_scroll: usize,
@@ -98,6 +100,7 @@ impl WorkspaceState {
             nav_history: vec![WorkspaceScope::Home],
             nav_cursor: 0,
             overlay: WorkspaceOverlay::None,
+            modals: ModalHost::default(),
             sidebar_open: true,
             sidebar_scroll: 0,
             overview_scroll: 0,
@@ -183,13 +186,51 @@ impl WorkspaceState {
     pub fn open_add_sync_sheet(&mut self, state: &AppState) {
         self.add_sync.delete_policy = state.preferences.default_delete_policy;
         self.add_sync.error = None;
+        self.add_sync.focus = super::add_sync_sheet::AddSyncFocus::Folder;
         self.add_sync.sub_overlay = super::add_sync_sheet::AddSyncSubOverlay::None;
         self.overlay = WorkspaceOverlay::AddSync;
+        self.modals.clear();
+        self.modals.push(ModalKind::AddSyncSheet);
     }
 
     pub fn open_create_channel_sheet(&mut self, state: &AppState) {
         self.open_add_sync_sheet(state);
         self.add_sync.open_create_channel();
+        self.modals.push(ModalKind::CreateChannelSheet);
+    }
+
+    /// Synchronizes legacy `overlay` enum with the central `ModalHost` stack.
+    pub fn set_overlay(&mut self, next: WorkspaceOverlay) {
+        self.overlay = next;
+        self.modals.clear();
+        let kind = match next {
+            WorkspaceOverlay::None => return,
+            WorkspaceOverlay::Transfers => ModalKind::TransfersPopover,
+            WorkspaceOverlay::ContextMenu => ModalKind::ContextMenu,
+            WorkspaceOverlay::Shortcuts => ModalKind::ShortcutsHud,
+            WorkspaceOverlay::InspectorSheet => ModalKind::InspectorSheet,
+            WorkspaceOverlay::ConfirmRemove(bid) => ModalKind::ConfirmDialog(bid),
+            WorkspaceOverlay::AddSync => ModalKind::AddSyncSheet,
+        };
+        self.modals.push(kind);
+    }
+
+    /// Pops the topmost modal and updates `overlay` so both views stay strictly in sync.
+    pub fn sync_overlay_from_modals(&mut self) {
+        self.overlay = match self.modals.top() {
+            None | Some(ModalKind::Spotlight | ModalKind::QuickLook) => WorkspaceOverlay::None,
+            Some(
+                ModalKind::AddSyncSheet
+                | ModalKind::SyncSettingsGlobal
+                | ModalKind::SyncSettingsRow(_)
+                | ModalKind::CreateChannelSheet,
+            ) => WorkspaceOverlay::AddSync,
+            Some(ModalKind::TransfersPopover) => WorkspaceOverlay::Transfers,
+            Some(ModalKind::ContextMenu) => WorkspaceOverlay::ContextMenu,
+            Some(ModalKind::ShortcutsHud) => WorkspaceOverlay::Shortcuts,
+            Some(ModalKind::InspectorSheet) => WorkspaceOverlay::InspectorSheet,
+            Some(ModalKind::ConfirmDialog(bid)) => WorkspaceOverlay::ConfirmRemove(bid),
+        };
     }
 
     pub fn push_scope(&mut self, next: WorkspaceScope) {
@@ -220,10 +261,12 @@ impl WorkspaceState {
         }
     }
 
+    #[allow(dead_code)]
     pub fn can_go_back(&self) -> bool {
         self.nav_cursor > 0
     }
 
+    #[allow(dead_code)]
     pub fn can_go_forward(&self) -> bool {
         self.nav_cursor + 1 < self.nav_history.len()
     }

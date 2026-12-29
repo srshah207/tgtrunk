@@ -1,6 +1,6 @@
-//! GOAL: Drive-style `Home` Overview dashboard with 3 KPI cards, folder cards, and recent files.
+//! GOAL: Drive-style `Home` Overview dashboard with 3 neutral KPI cards, folder cards, and recent files.
 //! FLOW: `workspace_render` -> KPIs | Folder Cards (`Open`/`Sync`/`Settings`) | Recent Files table.
-//! INVARIANT: Every interactive card/pill pushes its exact rect into `ws.hitmap`; zero corner bleed.
+//! INVARIANT: All 3 sections share exact 2-col left/right margins; zero white buttons or corner bleed.
 
 use std::collections::BTreeSet;
 
@@ -18,9 +18,11 @@ use super::file_table::{
     file_table_widths,
 };
 use super::home_hitmap::HomeHitTarget;
+use super::mac_controls::{ButtonState, ButtonVariant, MacButton};
 use super::state::{AppState, ConnectionStatus, FileRow};
+use super::text_fit::{display_width, truncate_end, truncate_middle};
 use super::theme::ThemeTokens;
-use super::widgets::{pluralize, truncate_text};
+use super::widgets::pluralize;
 use super::workspace::{WorkspaceState, leaf_folder_name};
 
 pub fn render(
@@ -32,22 +34,26 @@ pub fn render(
     t: &ThemeTokens,
     now_unix: i64,
 ) {
-    if area.height < 6 || area.width < 28 {
+    if area.height < 4 || area.width < 28 {
         return;
     }
-    let pad = if area.width >= 76 { 2 } else { 1 };
+    // Unified 2-col left/right inner margin across KPI cards, Folder cards, and Recent Files.
+    let pad = if area.width >= 60 { 2 } else { 1 };
+    let compact_v = area.height < 18;
+    let top_pad = u16::from(!compact_v);
+    let section_gap = u16::from(!compact_v);
     let inner = Rect::new(
         area.x.saturating_add(pad),
-        area.y.saturating_add(1),
+        area.y.saturating_add(top_pad),
         area.width.saturating_sub(pad * 2),
-        area.height.saturating_sub(1),
+        area.height.saturating_sub(top_pad),
     );
     let mut y = inner.y.saturating_sub(ws.overview_scroll.min(20) as u16);
 
-    // FLOW: [1/3] 3 inset KPI summary cards (`SYNCED STORAGE`, `SYNCED FOLDERS`, `TELEGRAM CHANNELS`).
+    // FLOW: [1/3] 3 inset KPI summary cards (`card_bg #2A2A2D`).
     let kpi_h = if area.height >= 24 && inner.width >= 78 {
         5
-    } else if inner.width >= 58 {
+    } else if inner.width >= 54 && area.height >= 14 {
         4
     } else {
         3
@@ -55,12 +61,12 @@ pub fn render(
     if y.saturating_add(kpi_h) > area.y && y < inner.bottom() {
         render_kpi_row(f, Rect::new(inner.x, y, inner.width, kpi_h), state, rows, t);
     }
-    y = y.saturating_add(kpi_h + 1);
+    y = y.saturating_add(kpi_h + section_gap);
 
-    // FLOW: [2/3] Synced folder cards with clickable Open / Sync / Settings pills.
+    // FLOW: [2/3] Synced folder cards with subtle `+ Add` link and uniform Secondary pills.
     if y >= area.y && y < inner.bottom() {
         let hdr = Rect::new(inner.x, y, inner.width, 1);
-        let cols = Layout::horizontal([C::Min(12), C::Length(16)]).split(hdr);
+        let cols = Layout::horizontal([C::Min(12), C::Length(8)]).split(hdr);
         f.render_widget(
             Paragraph::new(Line::styled(
                 "YOUR SYNCED FOLDERS",
@@ -71,24 +77,20 @@ pub fn render(
             )),
             cols[0],
         );
-        let add_btn = cols[1];
-        let add_bg = if ws.hitmap.is_hovered(HomeHitTarget::OverviewAddFolder) {
-            t.raised
+        let add_fg = if ws.hitmap.is_hovered(HomeHitTarget::OverviewAddFolder) {
+            t.text
         } else {
-            t.keycap_bg
+            t.accent_hover
         };
         f.render_widget(
             Paragraph::new(Line::styled(
-                " + Add Folder ",
-                Style::default()
-                    .fg(t.text)
-                    .bg(add_bg)
-                    .add_modifier(Modifier::BOLD),
+                " + Add",
+                Style::default().fg(add_fg).bg(t.surface),
             ))
             .alignment(Alignment::Right),
-            add_btn,
+            cols[1],
         );
-        ws.hitmap.push(add_btn, HomeHitTarget::OverviewAddFolder);
+        ws.hitmap.push(cols[1], HomeHitTarget::OverviewAddFolder);
     }
     y = y.saturating_add(1);
 
@@ -103,12 +105,12 @@ pub fn render(
         }
         y = y.saturating_add(card_h);
     }
-    y = y.saturating_add(1);
+    y = y.saturating_add(section_gap);
 
-    // FLOW: [3/3] Recent files table (top 8) reusing `FileTableAdapter`.
+    // FLOW: [3/3] Recent files table (top 8) sharing exact `inner.x` and `inner.width`.
     if y >= area.y && y < inner.bottom().saturating_sub(2) {
         let hdr = Rect::new(inner.x, y, inner.width, 1);
-        let cols = Layout::horizontal([C::Min(12), C::Length(14)]).split(hdr);
+        let cols = Layout::horizontal([C::Min(12), C::Length(12)]).split(hdr);
         f.render_widget(
             Paragraph::new(Line::styled(
                 "RECENT FILES",
@@ -119,15 +121,15 @@ pub fn render(
             )),
             cols[0],
         );
-        let view_bg = if ws.hitmap.is_hovered(HomeHitTarget::OverviewViewAll) {
-            t.raised
+        let view_fg = if ws.hitmap.is_hovered(HomeHitTarget::OverviewViewAll) {
+            t.text
         } else {
-            t.surface
+            t.accent_hover
         };
         f.render_widget(
             Paragraph::new(Line::styled(
-                " View All → ",
-                Style::default().fg(t.accent).bg(view_bg),
+                "View All →",
+                Style::default().fg(view_fg).bg(t.surface),
             ))
             .alignment(Alignment::Right),
             cols[1],
@@ -251,30 +253,30 @@ fn render_kpi_row(
         let inner = block.inner(cols[i]);
         f.render_widget(block, cols[i]);
         f.render_widget(
-            Block::default().style(Style::default().bg(t.pressed_bg)),
+            Block::default().style(Style::default().bg(t.card_bg)),
             inner,
         );
         let max_w = usize::from(inner.width.saturating_sub(2));
         let mut lines = vec![Line::styled(
-            format!(" {}", truncate_text(label, max_w)),
+            format!(" {}", truncate_end(label, max_w)),
             Style::default()
                 .fg(t.muted)
-                .bg(t.pressed_bg)
+                .bg(t.card_bg)
                 .add_modifier(Modifier::BOLD),
         )];
         if inner.height >= 2 {
             lines.push(Line::styled(
-                format!(" {}", truncate_text(big, max_w)),
+                format!(" {}", truncate_end(big, max_w)),
                 Style::default()
                     .fg(t.text)
-                    .bg(t.pressed_bg)
+                    .bg(t.card_bg)
                     .add_modifier(Modifier::BOLD),
             ));
         }
         if inner.height >= 3 {
             lines.push(Line::styled(
-                format!(" {}", truncate_text(sub, max_w)),
-                Style::default().fg(*sub_fg).bg(t.pressed_bg),
+                format!(" {}", truncate_end(sub, max_w)),
+                Style::default().fg(*sub_fg).bg(t.card_bg),
             ));
         }
         f.render_widget(Paragraph::new(lines), inner);
@@ -298,13 +300,18 @@ fn render_folder_card(
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     f.render_widget(
-        Block::default().style(Style::default().bg(t.pressed_bg)),
+        Block::default().style(Style::default().bg(t.card_bg)),
         inner,
     );
     ws.hitmap.push(rect, HomeHitTarget::FolderCard(bid));
 
     let rows = Layout::vertical([C::Length(1), C::Length(1)]).split(inner);
-    let top_cols = Layout::horizontal([C::Min(14), C::Length(28)]).split(rows[0]);
+    let open_w = MacButton::width("Open", ButtonVariant::Secondary);
+    let sync_w = MacButton::width("Sync", ButtonVariant::Secondary);
+    let set_w = MacButton::width("Settings", ButtonVariant::Secondary);
+    let btns_total = open_w + 1 + sync_w + 1 + set_w + 1;
+    let top_cols = Layout::horizontal([C::Min(10), C::Length(btns_total)]).split(rows[0]);
+
     let leaf = leaf_folder_name(b.binding.local_root.as_deref());
     let dest = b
         .binding
@@ -312,51 +319,70 @@ fn render_folder_card(
         .as_ref()
         .map_or_else(|| "Root".to_owned(), |p| format!("/{p}"));
     let max_title = usize::from(top_cols[0].width.saturating_sub(2));
-    let full_dest = format!("  →  # {} ({dest})", b.channel_title);
-    let leaf_shown = truncate_text(&format!(" ▸ {leaf}"), max_title);
-    let rem = max_title.saturating_sub(leaf_shown.chars().count());
-    let dest_shown = truncate_text(&full_dest, rem);
+    let leaf_shown = truncate_end(&format!(" ▸ {leaf}"), max_title);
+    let rem = max_title.saturating_sub(display_width(&leaf_shown));
+    let dest_shown = truncate_end(&format!("  →  # {} ({dest})", b.channel_title), rem);
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
                 leaf_shown,
                 Style::default()
                     .fg(t.text)
-                    .bg(t.pressed_bg)
+                    .bg(t.card_bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(dest_shown, Style::default().fg(t.sub).bg(t.pressed_bg)),
+            Span::styled(dest_shown, Style::default().fg(t.sub).bg(t.card_bg)),
         ])),
         top_cols[0],
     );
 
-    let btn_cols = Layout::horizontal([C::Length(8), C::Length(8), C::Length(11)])
-        .spacing(1)
-        .split(top_cols[1]);
-    let pill = |f: &mut Frame<'_>, r: Rect, label: &str, tgt: HomeHitTarget| {
-        let bg = if hovered || matches!(tgt, HomeHitTarget::FolderSync(_)) {
-            t.hover_bg
+    let btn_cols = Layout::horizontal([
+        C::Length(open_w),
+        C::Length(1),
+        C::Length(sync_w),
+        C::Length(1),
+        C::Length(set_w),
+        C::Length(1),
+    ])
+    .split(top_cols[1]);
+    let btn_state = |tgt| {
+        if ws.hitmap.is_hovered(tgt) {
+            ButtonState::Hovered
         } else {
-            t.sheet_bg
-        };
-        f.render_widget(
-            Paragraph::new(Line::styled(label, Style::default().fg(t.text).bg(bg)))
-                .alignment(Alignment::Center),
-            r,
-        );
+            ButtonState::Normal
+        }
     };
-    pill(f, btn_cols[0], " Open ", HomeHitTarget::FolderOpen(bid));
-    pill(f, btn_cols[1], " Sync ", HomeHitTarget::FolderSync(bid));
-    pill(
+    MacButton::render_frame(
+        f,
+        btn_cols[0],
+        "Open",
+        ButtonVariant::Secondary,
+        btn_state(HomeHitTarget::FolderOpen(bid)),
+        t.card_bg,
+        t,
+    );
+    MacButton::render_frame(
         f,
         btn_cols[2],
-        " Settings ",
-        HomeHitTarget::FolderSettings(bid),
+        "Sync",
+        ButtonVariant::Secondary,
+        btn_state(HomeHitTarget::FolderSync(bid)),
+        t.card_bg,
+        t,
+    );
+    MacButton::render_frame(
+        f,
+        btn_cols[4],
+        "Settings",
+        ButtonVariant::Secondary,
+        btn_state(HomeHitTarget::FolderSettings(bid)),
+        t.card_bg,
+        t,
     );
     ws.hitmap.push(btn_cols[0], HomeHitTarget::FolderOpen(bid));
-    ws.hitmap.push(btn_cols[1], HomeHitTarget::FolderSync(bid));
+    ws.hitmap.push(btn_cols[2], HomeHitTarget::FolderSync(bid));
     ws.hitmap
-        .push(btn_cols[2], HomeHitTarget::FolderSettings(bid));
+        .push(btn_cols[4], HomeHitTarget::FolderSettings(bid));
 
     if rows.len() > 1 {
         let path = crate::display_binding_root(b.binding.local_root.as_deref());
@@ -365,22 +391,26 @@ fn render_folder_card(
         } else {
             "Cloud only"
         };
-        let del = if b.binding.delete_policy == DeletePolicy::Mirror {
-            "Delete both"
+        let (del, del_fg) = if b.binding.delete_policy == DeletePolicy::Mirror {
+            ("Delete both", t.warn)
         } else {
-            "Keep in Telegram"
+            ("Keep in Telegram", t.muted)
         };
+        let suffix = format!(
+            " · {} · {mode} · ",
+            pluralize(b.synced_count, "item", "items")
+        );
+        let path_budget = usize::from(rows[1].width)
+            .saturating_sub(3 + display_width(&suffix) + display_width(del));
+        let path_shown = truncate_middle(&path, path_budget);
         f.render_widget(
-            Paragraph::new(Line::styled(
-                truncate_text(
-                    &format!(
-                        "   {path}  ·  {}  ·  {mode} · {del}",
-                        pluralize(b.synced_count, "item", "items")
-                    ),
-                    usize::from(rows[1].width),
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!("   {path_shown}{suffix}"),
+                    Style::default().fg(t.muted).bg(t.card_bg),
                 ),
-                Style::default().fg(t.muted).bg(t.pressed_bg),
-            )),
+                Span::styled(del, Style::default().fg(del_fg).bg(t.card_bg)),
+            ])),
             rows[1],
         );
     }

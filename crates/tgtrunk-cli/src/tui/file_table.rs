@@ -207,10 +207,9 @@ impl<'a> TableData<'a> for FileTableAdapter<'a> {
                 } else {
                     " ▸ "
                 };
-                (
-                    truncate_text(&format!("{prefix}{}", item.name), max_w),
-                    styles.name,
-                )
+                let fitted =
+                    super::text_fit::truncate_filename(&item.name, max_w.saturating_sub(3));
+                (format!("{prefix}{fitted}"), styles.name)
             }
             1 if self.channel_mode => {
                 let root = crate::display_path(&item.local_root);

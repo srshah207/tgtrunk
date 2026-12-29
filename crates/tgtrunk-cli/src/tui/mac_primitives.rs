@@ -2,15 +2,14 @@
 //! FLOW: Widgets call `render_mac_input` / `render_mac_sheet_frame` -> Theme tokens applied uniformly.
 //! INVARIANT: Border corner cells ALWAYS keep `parent_bg` (surface or `sheet_bg`); only inner uses `t.input_bg`.
 
-use rat_widget::shadow::{Shadow, ShadowDirection};
 use rat_widget::text_input::{TextInput, TextInputState};
 use ratatui::Frame;
-use ratatui::layout::{Constraint as C, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
-use termprofile::TermProfile;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::text::Line;
+use ratatui::widgets::{Block, BorderType, Paragraph};
 
+use super::mac_sheet;
 use super::theme::ThemeTokens;
 use super::widgets::truncate_text;
 
@@ -96,21 +95,13 @@ pub fn render_mac_input_on(
     state.area = area;
 }
 
-/// Dims cells outside `modal` so elevated floating sheets separate cleanly over full-screen windows.
+/// Dims every RGB cell outside `modal` toward `#111113` so zero `#0071E3` bleeds through.
+#[allow(dead_code)]
 pub fn dim_backdrop(f: &mut Frame<'_>, bounds: Rect, modal: Rect) {
-    let buf = f.buffer_mut();
-    for y in bounds.top()..bounds.bottom() {
-        for x in bounds.left()..bounds.right() {
-            if modal.contains((x, y).into()) {
-                continue;
-            }
-            let cell = &mut buf[(x, y)];
-            cell.set_style(cell.style().add_modifier(Modifier::DIM));
-        }
-    }
+    mac_sheet::dim_backdrop_rgb(f.buffer_mut(), bounds, modal);
 }
 
-/// Renders shared floating rounded modal chrome (`Clear` + `Shadow` >= 90x28 + title + hairline).
+/// Renders shared floating rounded modal chrome via `mac_sheet::render_chrome`.
 pub fn render_mac_sheet_frame(
     f: &mut Frame<'_>,
     sheet: Rect,
@@ -118,49 +109,5 @@ pub fn render_mac_sheet_frame(
     t: &ThemeTokens,
     title: &str,
 ) -> Rect {
-    dim_backdrop(f, bounds, sheet);
-    let show_shadow = bounds.width >= 90
-        && bounds.height >= 28
-        && sheet.width < bounds.width
-        && !matches!(t.color_profile, TermProfile::NoColor | TermProfile::NoTty);
-    f.render_widget(Clear, sheet);
-    if show_shadow {
-        f.render_stateful_widget(
-            Shadow::new()
-                .direction(ShadowDirection::BottomRight)
-                .style(Style::default().bg(t.shadow_bg)),
-            sheet,
-            &mut (),
-        );
-    }
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(t.hairline).bg(t.sheet_bg))
-        .style(Style::default().bg(t.sheet_bg).fg(t.text))
-        .padding(Padding::horizontal(1));
-    let inner = block.inner(sheet);
-    f.render_widget(block, sheet);
-    let chrome = Layout::vertical([C::Length(1), C::Length(1), C::Min(2)]).split(inner);
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("● ● ●  ", Style::default().fg(t.muted).bg(t.sheet_bg)),
-            Span::styled(
-                truncate_text(title, usize::from(chrome[0].width.saturating_sub(8))),
-                Style::default()
-                    .fg(t.text)
-                    .bg(t.sheet_bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]))
-        .style(Style::default().bg(t.sheet_bg)),
-        chrome[0],
-    );
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            "─".repeat(usize::from(chrome[1].width)),
-            Style::default().fg(t.divider).bg(t.sheet_bg),
-        )),
-        chrome[1],
-    );
-    chrome[2]
+    mac_sheet::render_chrome(f, sheet, bounds, t, title, false).0
 }

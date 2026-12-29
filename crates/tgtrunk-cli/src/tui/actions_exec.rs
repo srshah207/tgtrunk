@@ -184,16 +184,22 @@ pub async fn dispatch_action(
         }
         Action::OpenAddSyncSheet => {
             ctx.sync_channel_lists(views);
+            sort_sheet_channels(state, views);
             views.workspace.open_add_sync_sheet(state);
             state.screen = ActiveScreen::Files;
         }
         Action::OpenSpotlight => {
             views.spotlight_open = true;
             views.spotlight_sel = 0;
+            views
+                .workspace
+                .modals
+                .push(super::modal_host::ModalKind::Spotlight);
         }
         Action::OpenQuickLook => super::dispatch::open_quick_look_selected(state, views),
         Action::OpenCreateChannel => {
             ctx.sync_channel_lists(views);
+            sort_sheet_channels(state, views);
             views.workspace.open_create_channel_sheet(state);
             state.screen = ActiveScreen::Files;
         }
@@ -272,6 +278,34 @@ pub async fn dispatch_action(
         Action::Notice(msg) => state.record_notice(msg, now_unix()),
         Action::Warning(msg) => state.record_warning(msg, now_unix()),
     }
+}
+
+fn sort_sheet_channels(state: &AppState, views: &mut UiViews) {
+    let bound_ids: std::collections::HashSet<tgtrunk_model::ChannelId> = state
+        .bindings
+        .iter()
+        .map(|b| b.binding.channel_id)
+        .collect();
+    let mut summaries: Vec<tgtrunk_model::ChannelSummary> = views
+        .workspace
+        .add_sync
+        .channels
+        .iter()
+        .map(|c| tgtrunk_model::ChannelSummary {
+            id: c.channel_id,
+            title: c.title.clone(),
+        })
+        .collect();
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    tgtrunk_transport_tdlib::sort_private_channels(&mut summaries, &bound_ids);
+    let ordered = summaries
+        .into_iter()
+        .map(|c| super::add_folder::ChannelOption {
+            channel_id: c.id,
+            title: c.title,
+        })
+        .collect();
+    views.workspace.add_sync.sync_channels(ordered);
 }
 
 fn spawn_native_folder_pick(

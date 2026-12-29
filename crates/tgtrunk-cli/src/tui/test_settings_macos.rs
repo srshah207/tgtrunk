@@ -174,7 +174,7 @@ fn quick_look_cloud_and_spotlight_search_return_clean_results() {
     let mut sp_hits = spotlight::SpotlightHits::default();
     let mut term2 = Terminal::new(TestBackend::new(100, 28)).expect("term");
     term2
-        .draw(|f| spotlight::render(f, f.area(), "work", &hits, 0, &mut sp_hits, &t))
+        .draw(|f| spotlight::render(f, f.area(), "work", &hits, 0, &mut sp_hits, false, &t))
         .expect("draw");
     let sp: String = term2
         .backend()

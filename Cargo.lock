@@ -6008,6 +6008,7 @@ dependencies = [
  "tui-skeleton",
  "tui-tree-widget",
  "tui_confirm_dialog",
+ "unicode-width",
  "zip 9.10.1",
 ]
 

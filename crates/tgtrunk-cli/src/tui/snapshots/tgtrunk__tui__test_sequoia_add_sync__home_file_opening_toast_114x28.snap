@@ -2,7 +2,7 @@
 source: crates/tgtrunk-cli/src/tui/test_sequoia_add_sync.rs
 expression: out
 ---
- ● ● ●                  │ ‹  › All Files                                     ⌕ Search…   Ctrl+K   + Sync   ◨   ⚙  
+ ● ● ●                  │ ‹  › All Files                                   ⌕ Search…   Ctrl+K    + Sync    ◨   ⚙  
                         │─────────────────────────────────────────────────────────────────────────────────────────
    Home                 │ Name ▴                                                Modified          Size      Status
  ● All Files         1  │ ▸ Amazon_TestSeries.zip                                 3d ago    218.40 MiB  ↗ Opening…
@@ -28,5 +28,5 @@ expression: out
                         │                                            ╭──────────────────────────────────────────╮ 
                         │                                            │ ● Opened "Amazon_TestSeries.zip" in File…│ 
                         │                                            ╰──────────────────────────────────────────╯ 
- ☁  TgTrunk             │─────────────────────────────────────────────────────────────────────────────────────────
- ● Synced               │ 1 folder · 1 item · 218.40 MiB
+                        │─────────────────────────────────────────────────────────────────────────────────────────
+                        │ ☁  TgTrunk  ● Synced                                     1 folder · 1 item · 218.40 MiB

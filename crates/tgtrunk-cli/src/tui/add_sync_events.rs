@@ -37,6 +37,12 @@ pub fn handle_key(key: KeyEvent, sheet: &mut AddSyncSheetState) -> Option<AddSyn
                 _ => AddSyncFocus::Folder,
             };
         }
+        KeyCode::BackTab => {
+            sheet.focus = match sheet.focus {
+                AddSyncFocus::ChannelList => AddSyncFocus::Folder,
+                _ => AddSyncFocus::ChannelList,
+            };
+        }
         KeyCode::Down if !sheet.channels.is_empty() && sheet.focus == AddSyncFocus::ChannelList => {
             move_channel_selection(sheet, 1);
             return Some(AddSyncIntent::PreviewChanged);
@@ -117,7 +123,7 @@ pub fn handle_mouse(mouse: MouseEvent, sheet: &mut AddSyncSheetState) -> Option<
 
 fn handle_click(target: AddSyncHitTarget, sheet: &mut AddSyncSheetState) -> Option<AddSyncIntent> {
     match target {
-        AddSyncHitTarget::Close | AddSyncHitTarget::Cancel | AddSyncHitTarget::Backdrop => {
+        AddSyncHitTarget::Cancel | AddSyncHitTarget::Backdrop => {
             if sheet.sub_overlay == AddSyncSubOverlay::None {
                 Some(AddSyncIntent::Close)
             } else {
