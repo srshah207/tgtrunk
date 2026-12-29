@@ -8,9 +8,17 @@ targets = [
 
 [advisories]
 ignore = [
-  # `tdlib-rs 1.4.0` (latest) pins `zip = "^8"` (latest 8.x is 8.6.0) and uses `ZipArchive` (not
-  # `ZipStreamReader`) only inside build-time TDLib extraction. Remove when `tdlib-rs` bumps to zip 9+.
-  { id = "RUSTSEC-2026-0548", reason = "tdlib-rs 1.4.0 pins zip ^8; runtime updater uses zip 9.10.1 and ZipArchive" },
+  # `tdlib-rs 1.4.0` (latest) pins `zip = "^8"` (latest 8.x is 8.6.0) and uses `ZipArchive` only
+  # inside build-time TDLib archive extraction from GitHub Releases (never untrusted user zips).
+  # Our runtime updater uses `zip 9.10.1`. Remove all entries when `tdlib-rs` bumps to zip 9+.
+  { id = "RUSTSEC-2026-0367", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
+  { id = "RUSTSEC-2026-0368", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
+  { id = "RUSTSEC-2026-0369", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
+  { id = "RUSTSEC-2026-0429", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
+  { id = "RUSTSEC-2026-0545", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
+  { id = "RUSTSEC-2026-0546", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
+  { id = "RUSTSEC-2026-0547", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
+  { id = "RUSTSEC-2026-0548", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
 ]
 
 [licenses]

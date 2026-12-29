@@ -12,10 +12,10 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 tgtrunk-model = { path = "../tgtrunk-model" }
-tracing.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 cloud-filter.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

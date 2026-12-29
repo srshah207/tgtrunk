@@ -26,10 +26,9 @@ use tgtrunk_model::{
 };
 use tgtrunk_secrets::{KEY_API_HASH, KEY_API_ID, KeyringSecretStore, get_or_create_tdlib_db_key};
 use tgtrunk_store::SqliteWorkspaceStore;
-use tgtrunk_transport_tdlib::{
-    AuthorizationState, DEFAULT_HYDRATION_CACHE_BYTES, HydrationRequest, TdlibConfig,
-    TdlibHydrationBroker, TdlibTransport,
-};
+use tgtrunk_transport_tdlib::{AuthorizationState, HydrationRequest, TdlibConfig, TdlibTransport};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use tgtrunk_transport_tdlib::{DEFAULT_HYDRATION_CACHE_BYTES, TdlibHydrationBroker};
 use tokio::sync::{RwLock, broadcast};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;

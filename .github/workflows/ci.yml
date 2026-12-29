@@ -54,10 +54,13 @@ jobs:
           shellcheck .githooks/commit-msg
           shfmt -d -i 2 -ci .githooks/commit-msg
       - name: Install and run actionlint on GitHub Actions workflows
-        uses: taiki-e/install-action@v2
-        with:
-          tool: actionlint
-      - run: actionlint -color
+        run: |
+          set -euo pipefail
+          curl -sSfL -o actionlint.tar.gz "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz" | sha256sum -c -
+          tar -xzf actionlint.tar.gz actionlint
+          ./actionlint -color
+          rm -f actionlint.tar.gz actionlint
       - name: Validate agent instruction configs (agnix)
         uses: agent-sh/agnix@v0.68.0
         continue-on-error: true
