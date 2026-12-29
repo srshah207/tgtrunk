@@ -19,6 +19,7 @@ Cross-platform, multi-device, Google Drive/Dropbox-style two-way folder sync ove
 - Writing any code or comments: follow [.agents/rules/coding-standards.md](.agents/rules/coding-standards.md) (reuse-first, SOLID/DRY, minimal/optimized, concise ADHD-friendly comments)
 - Exchanging proposals, plans, reviews, or research with Neon (browser orchestrator): follow [.agents/rules/orchestrator-exchange.md](.agents/rules/orchestrator-exchange.md) (shared Drive hub `14NMhf6jkCY1gotpjjOdhMQImr7h9J2JE`)
 - Designing modules, error messages, CLI/UI flows, or reviewing PRs: read [docs/patterns-and-ux.md](docs/patterns-and-ux.md)
+- Running `ub-mode` (First Make it Work → Then Make it Right → Practice) with `crapper` / `dryer` / `mutator`: follow [.agents/skills/ub-mode/SKILL.md](.agents/skills/ub-mode/SKILL.md)
 
 ## Maintenance
 - Keep docs in sync with code: update the matching `docs/*.md`, `GLOSSARY.md`, `README.md`, or a new `docs/adr/NNNN-<slug>.md` in the same change whenever behavior, schema, public APIs, OS support, or settled decisions change.
