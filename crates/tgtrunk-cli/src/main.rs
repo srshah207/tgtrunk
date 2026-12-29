@@ -1538,6 +1538,7 @@ async fn run_tui_command(data_dir: &Path) -> Result<()> {
     if !is_interactive_tty() {
         bail!("interactive dashboard requires a TTY; use `tgtrunk sync`, `watch`, or `status`");
     }
+    let _owner_lock = daemon_client::acquire_exclusive_daemon_lock(data_dir)?;
     let secrets = KeyringSecretStore::new(KEYRING_SERVICE);
     let has_creds = has_stored_credentials(&secrets).unwrap_or(false);
     let cancel = CancellationToken::new();

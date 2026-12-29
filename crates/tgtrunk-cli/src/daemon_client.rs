@@ -34,6 +34,31 @@ pub fn daemon_lock_path(data_dir: &Path) -> PathBuf {
     data_dir.join(DAEMON_LOCK_FILE_NAME)
 }
 
+/// Acquires `tgtrunkd.lock` exclusively for direct owners (`tgtrunk tui`) to block dual-owner DB/TDLib opens.
+pub fn acquire_exclusive_daemon_lock(data_dir: &Path) -> Result<std::fs::File> {
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("failed to create '{}'", data_dir.display()))?;
+    let lock_path = daemon_lock_path(data_dir);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open lockfile '{}'", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            bail!(
+                "tgtrunkd is running and owns local.db; run `tgtrunk daemon stop` first or use `tgtrunk sync`/`watch`/`status`"
+            );
+        }
+        Err(std::fs::TryLockError::Error(err)) => {
+            bail!("failed locking '{}': {err}", lock_path.display());
+        }
+    }
+}
+
 /// Returns `true` when `tgtrunkd.lock` is currently held by another process (even before IPC binds).
 pub fn is_daemon_lock_held(data_dir: &Path) -> Result<bool> {
     let lock_path = daemon_lock_path(data_dir);
@@ -309,5 +334,18 @@ mod tests {
             "error should mention lock: {err}"
         );
         drop(file);
+    }
+
+    #[test]
+    fn acquire_exclusive_daemon_lock_fails_while_held_and_succeeds_after_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let held = acquire_exclusive_daemon_lock(dir.path()).expect("first lock succeeds");
+        let err = acquire_exclusive_daemon_lock(dir.path())
+            .expect_err("second lock must fail while tgtrunkd or TUI holds lock");
+        assert!(err.to_string().contains("tgtrunkd"));
+        drop(held);
+        let reacquired =
+            acquire_exclusive_daemon_lock(dir.path()).expect("lock succeeds after release");
+        drop(reacquired);
     }
 }
