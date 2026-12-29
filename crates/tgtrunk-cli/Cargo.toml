@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+arboard.workspace = true
 clap.workspace = true
 cliclack.workspace = true
 crossterm = { workspace = true, features = ["event-stream"] }
@@ -22,14 +23,20 @@ directories.workspace = true
 futures-core.workspace = true
 hex.workspace = true
 indicatif.workspace = true
-opaline.workspace = true
 open.workspace = true
+qrcode.workspace = true
+rat-event.workspace = true
+rat-focus.workspace = true
+rat-theme4.workspace = true
+rat-widget.workspace = true
 ratatui.workspace = true
 ratatui-explorer.workspace = true
 self_update.workspace = true
 sha2.workspace = true
+tachyonfx.workspace = true
 tempfile.workspace = true
 termprofile.workspace = true
+throbber-widgets-tui.workspace = true
 tgtrunk-engine = { path = "../tgtrunk-engine" }
 tgtrunk-fs = { path = "../tgtrunk-fs" }
 tgtrunk-ipc = { path = "../tgtrunk-ipc" }
@@ -44,9 +51,12 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tui_confirm_dialog.workspace = true
 tui-input.workspace = true
+tui-qrcode.workspace = true
+tui-skeleton.workspace = true
 tui-tree-widget.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
 tgtrunk-ipc = { path = "../tgtrunk-ipc", features = ["test-support"] }
+insta.workspace = true
 zip.workspace = true

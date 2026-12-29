@@ -107,27 +107,34 @@ impl AddFolderState {
 
     /// Opens the directory-only `ratatui-explorer` picker near the entered folder or home.
     pub fn open_explorer(&mut self, t: &ThemeTokens) {
-        let start = open_start_dir(self.resolved_folder_path());
-        let hi = Style::default()
-            .bg(t.raised)
-            .fg(t.accent)
-            .add_modifier(Modifier::BOLD);
-        let theme = ETheme::default()
-            .with_block(t.panel_block().title(" Choose folder "))
-            .with_style(Style::default().bg(t.surface).fg(t.text))
-            .with_dir_style(t.text_style())
-            .with_highlight_dir_style(hi)
-            .with_highlight_symbol("▎ ");
-        let built = FileExplorerBuilder::default()
-            .working_dir(start)
-            .filter_map(|f| f.is_dir.then_some(f))
-            .theme(theme)
-            .build();
-        match built {
+        match build_dir_explorer(self.resolved_folder_path(), t) {
             Ok(exp) => (self.explorer, self.explorer_open, self.error) = (Some(exp), true, None),
             Err(_) => self.error = Some("Could not open folder picker".into()),
         }
     }
+}
+
+/// Builds a shared directory-only `ratatui-explorer` picker for `AddFolder` and Step 3.
+pub(super) fn build_dir_explorer(
+    preferred: PathBuf,
+    t: &ThemeTokens,
+) -> std::io::Result<FileExplorer> {
+    let start = open_start_dir(preferred);
+    let hi = Style::default()
+        .bg(t.raised)
+        .fg(t.accent)
+        .add_modifier(Modifier::BOLD);
+    let theme = ETheme::default()
+        .with_block(t.panel_block().title(" Choose folder "))
+        .with_style(Style::default().bg(t.surface).fg(t.text))
+        .with_dir_style(t.text_style())
+        .with_highlight_dir_style(hi)
+        .with_highlight_symbol("▎ ");
+    FileExplorerBuilder::default()
+        .working_dir(start)
+        .filter_map(|f| f.is_dir.then_some(f))
+        .theme(theme)
+        .build()
 }
 
 fn open_start_dir(cand: PathBuf) -> PathBuf {

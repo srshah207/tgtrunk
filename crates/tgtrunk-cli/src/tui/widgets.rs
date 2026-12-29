@@ -22,6 +22,85 @@ pub enum StatusTone {
     Muted,
 }
 
+/// Renders the 4-band full-bleed window shell (titlebar, hairline, surface body, keycap bar).
+/// Returns the exact edge-to-edge `body` rect (`area.height - 3` rows, `area.width` cols).
+pub fn render_fullscreen_window_shell(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    theme: &ThemeTokens,
+    left_header: Line<'_>,
+    right_header: Line<'_>,
+    footer_hints: &[(&str, &str)],
+) -> Rect {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    // Band 1: Full-width chrome titlebar with 1-col breathing room on each edge.
+    let bar_style = Style::default().bg(theme.chrome).fg(theme.text);
+    frame.render_widget(Block::default().style(bar_style), rows[0]);
+    let padded_title = Rect::new(
+        rows[0].x.saturating_add(1),
+        rows[0].y,
+        rows[0].width.saturating_sub(2),
+        1,
+    );
+    let hdr_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(22), Constraint::Min(10)])
+        .split(padded_title);
+    frame.render_widget(Paragraph::new(left_header), hdr_cols[0]);
+    frame.render_widget(
+        Paragraph::new(right_header).alignment(ratatui::layout::Alignment::Right),
+        hdr_cols[1],
+    );
+
+    // Band 2: Full-width divider rule cleanly separating titlebar from surface body.
+    frame.render_widget(
+        Paragraph::new(Line::styled(
+            "─".repeat(usize::from(rows[1].width)),
+            Style::default().fg(theme.divider).bg(theme.surface),
+        )),
+        rows[1],
+    );
+
+    // Band 3: Full-bleed surface canvas painted edge-to-edge.
+    frame.render_widget(
+        Block::default().style(Style::default().bg(theme.surface).fg(theme.text)),
+        rows[2],
+    );
+
+    // Band 4: Full-width bottom keycap bar pinned to the terminal's last row.
+    frame.render_widget(Block::default().style(bar_style), rows[3]);
+    let mut spans = Vec::with_capacity(footer_hints.len() * 4);
+    for (idx, (key, lbl)) in footer_hints.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::raw("   "));
+        }
+        spans.push(Span::styled(
+            format!(" {key} "),
+            Style::default()
+                .bg(theme.keycap_bg)
+                .fg(theme.text)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(format!(" {lbl}"), theme.muted_style()));
+    }
+    let align = if rows[3].width < 70 {
+        ratatui::layout::Alignment::Left
+    } else {
+        ratatui::layout::Alignment::Center
+    };
+    frame.render_widget(Paragraph::new(Line::from(spans)).alignment(align), rows[3]);
+    rows[2]
+}
+
 /// Renders the shared top bar, left navigation rail, screen body, and keycap footer.
 /// Callers must call `hits.clear()` once at frame start so nested helpers keep all targets.
 pub fn render_shell(
@@ -68,14 +147,9 @@ pub fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme
     let bar_bg = Style::default().bg(theme.chrome).fg(theme.text);
     frame.render_widget(Block::default().style(bar_bg), area);
 
-    let title = Line::from(vec![
-        Span::raw(" "),
-        Span::styled(
-            "TgTrunk",
-            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(title), cols[0]);
+    let mut title_spans = vec![Span::raw(" ")];
+    title_spans.extend(super::brand::lockup_spans(theme));
+    frame.render_widget(Paragraph::new(Line::from(title_spans)), cols[0]);
 
     let (label, tone) = top_status_indicator(state);
     let dot = render_status_dot(label, tone, theme);

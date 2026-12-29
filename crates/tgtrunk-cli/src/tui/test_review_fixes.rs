@@ -119,7 +119,7 @@ fn onboarding_step2_holds_when_disconnected() {
     state.screen = ActiveScreen::Onboarding;
     (state.onboarding_step, views.onboarding.step) = (2, 2);
     views.onboarding.auth_step = AuthSubStep::Phone;
-    views.onboarding.phone = tui_input::Input::new("+15550109999".to_owned());
+    views.onboarding.phone.set_text("+15550109999");
 
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     let _ = handle_key_event(enter, &mut state, &mut views, &mut ctx);
@@ -130,7 +130,7 @@ fn onboarding_step2_holds_when_disconnected() {
     assert!(views.onboarding.auth_error.is_some());
 
     views.onboarding.auth_step = AuthSubStep::Code;
-    views.onboarding.code = tui_input::Input::new("12345".to_owned());
+    views.onboarding.code.set_text("12345");
     let _ = handle_key_event(enter, &mut state, &mut views, &mut ctx);
     assert_eq!(
         (views.onboarding.step, views.onboarding.auth_step),

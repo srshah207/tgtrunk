@@ -39,6 +39,7 @@ opt-level = 2
 
 [workspace.dependencies]
 anyhow = "1.0"
+arboard = { version = "3.7.0", default-features = false }
 async-trait = "0.1"
 auto-launch = "0.6.1"
 base64 = "0.23"
@@ -54,13 +55,18 @@ hex = "0.4"
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 indicatif = "0.18"
 interprocess = { version = "2.4.3", features = ["tokio"] }
+insta = "1.49.0"
 jiff = { version = "1.1", default-features = false, features = ["std"] }
 keyring = "4.2"
 loro = "1.21"
 muda = "0.22.3"
 notify-debouncer-full = "0.8"
-opaline = "0.5.1"
 open = "5.4.5"
+qrcode = { version = "0.14.1", default-features = false }
+rat-event = "3.0.0"
+rat-focus = "3.0.1"
+rat-theme4 = "5.0.2"
+rat-widget = "4.1.0"
 ratatui = "0.30"
 ratatui-explorer = "0.3.0"
 relative-path = { version = "1.9", features = ["serde"] }
@@ -70,10 +76,12 @@ self_update = { version = "1.4.0", default-features = false, features = ["archiv
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+tachyonfx = "0.25.3"
 tdlib-rs = { version = "1.4", features = ["download-tdlib"] }
 tempfile = "3.27"
-termprofile = "0.2.6"
+termprofile = { version = "0.2.6", features = ["convert", "ratatui", "windows-version"] }
 thiserror = "2"
+throbber-widgets-tui = "0.11.1"
 tokio = { version = "1", default-features = false, features = ["sync"] }
 tokio-util = { version = "0.7", default-features = false }
 tracing = "0.1"
@@ -81,6 +89,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tray-icon = "0.29.0"
 tui_confirm_dialog = "0.4.1"
 tui-input = "0.15.6"
+tui-qrcode = "0.2.7"
+tui-skeleton = "0.3.0"
 tui-tree-widget = "0.24.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "3.1"

@@ -1,0 +1,28 @@
+---
+source: crates/tgtrunk-cli/src/tui/test_first_sync.rs
+expression: s1
+---
+ ● ● ●  ☁  TgTrunk                      ✓ Connect › ✓ Sign In ›  3. First Sync  
+────────────────────────────────────────────────────────────────────────────────
+ Choose folders to sync with Telegram                                           
+ Pick a local folder and a private channel. Add more anytime.                   
+ Folder on this device                       Telegram channel            + New  
+ ╭──────────────────────────────╮            ╭────────────────────────────────╮ 
+ │ D:\Projects\Work             │  Browse  → │# Work Vault                  ▼ │ 
+ ╰──────────────────────────────╯            ╰────────────────────────────────╯ 
+                                                                                
+ Preview: ↑ 142 files (1.02 GiB) · 1 >2 GiB skipped · Nothing sent yet          
+ Defaults: Keep on both · Keep in Telegram                     Sync settings ▸  
+                                                                                
+ + Add another folder                                                           
+                                                                                
+ ────────────────────────────────────────────────────────────────────────────── 
+ [✓] Start background sync when I sign in                                       
+                                                                                
+   ← Back    Skip for now                                     Start Syncing →   
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+   Tab  Next    Ctrl+N  New channel    Alt+S  Settings    Enter  Start syncing

@@ -3,7 +3,8 @@
 use std::fs;
 use std::sync::Arc;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use rat_widget::text::clipboard::{Clipboard, LocalClipboard};
 use tgtrunk_model::{
     BindingId, ChannelId, ChannelRecord, RelPath, TgTrunkError, WorkspaceStore,
     strip_verbatim_prefix,
@@ -13,7 +14,8 @@ use tgtrunk_store::SqliteWorkspaceStore;
 use super::actions::Action;
 use super::add_folder::{self, AddFolderField, DryRunCounts};
 use super::backend::{self, PreviewRequest, RuntimeMsg};
-use super::onboarding::{self, AuthSubStep};
+use super::onboarding::AuthSubStep;
+use super::onboarding_port::{AuthMethod, OnboardingIntent};
 use super::runtime::{LiveContext, PreviewInputKey, UiViews};
 use super::state::{ActiveScreen, AppState};
 use super::{activity, files, folders, now_unix, settings};
@@ -49,7 +51,10 @@ pub fn handle_key_event(
         }
     }
     match state.screen {
-        ActiveScreen::Onboarding => handle_onboarding_key(key, state, views, ctx),
+        ActiveScreen::Onboarding => {
+            let clip = LocalClipboard::new();
+            handle_onboarding_event_live(&Event::Key(key), &clip, state, views, ctx)
+        }
         ActiveScreen::Files => files::handle_key(key, state, &mut views.files),
         ActiveScreen::Folders => folders::handle_key(key, state, &mut views.folders),
         ActiveScreen::AddFolder => {
@@ -69,95 +74,248 @@ pub fn handle_key_event(
     }
 }
 
-fn handle_onboarding_key(
-    key: KeyEvent,
+pub(super) fn handle_onboarding_event_live(
+    event: &Event,
+    clip: &dyn Clipboard,
     state: &mut AppState,
     views: &mut UiViews,
     ctx: &mut LiveContext,
 ) -> Option<Action> {
-    let (prev_step, prev_auth) = (views.onboarding.step, views.onboarding.auth_step);
-    let phone_val = views.onboarding.phone.value().trim().to_owned();
-    let code_val = views.onboarding.code.value().trim().to_owned();
-    let pw_val = views.onboarding.password.value().to_owned();
-    let (creating, new_title) = (
-        views.onboarding.creating_channel,
-        views.onboarding.new_channel_title.value().trim().to_owned(),
-    );
-    let act = onboarding::handle_key(key, &mut views.onboarding);
+    let intent = views.onboarding.handle_event(event, clip)?;
+    apply_onboarding_intent(intent, state, views, ctx)
+}
 
-    if prev_step == 1 && views.onboarding.step == 2 {
-        let id = views.onboarding.api_id.value().trim().to_owned();
-        let hash = views.onboarding.api_hash.value().trim().to_owned();
-        match backend::save_api_credentials(&id, &hash) {
-            Ok(()) => {
-                views.onboarding.auth_error = Some("Connecting to Telegram…".to_owned());
-                backend::spawn_tdlib_connect(
-                    ctx.data_dir.clone(),
-                    ctx.msg_tx.clone(),
-                    ctx.app_cancel.child_token(),
-                );
-            }
-            Err(err) => {
-                views.onboarding.step = 1;
-                views.onboarding.auth_error = Some(err);
-            }
-        }
-        state.onboarding_step = views.onboarding.step;
-        return None;
-    }
-    if prev_step == 2 && key.code == KeyCode::Enter {
-        // Hold step/sub-step until TDLib emits AuthorizationState updates.
-        views.onboarding.step = 2;
-        views.onboarding.auth_step = prev_auth;
-        state.onboarding_step = 2;
-        let field_val = match prev_auth {
-            AuthSubStep::Phone => phone_val,
-            AuthSubStep::Code => code_val,
-            AuthSubStep::Password => pw_val,
-        };
-        if let Err(msg) = validate_step2_submit(ctx.transport.is_some(), prev_auth, &field_val) {
-            views.onboarding.auth_error = Some(msg);
-            return None;
-        }
-        let tr = ctx.transport.clone()?;
-        views.onboarding.auth_error = None;
-        let tx = ctx.msg_tx.clone();
-        tokio::spawn(async move {
-            let res = match prev_auth {
-                AuthSubStep::Phone => tr.submit_phone(&field_val).await,
-                AuthSubStep::Code => tr.submit_code(&field_val).await,
-                AuthSubStep::Password => tr.submit_password(&field_val).await,
+fn apply_onboarding_intent(
+    intent: OnboardingIntent,
+    state: &mut AppState,
+    views: &mut UiViews,
+    ctx: &mut LiveContext,
+) -> Option<Action> {
+    match intent {
+        OnboardingIntent::Quit => Some(Action::Quit),
+        OnboardingIntent::OpenExternal(url) => Some(Action::OpenExternal(url)),
+        OnboardingIntent::CopyText(_) | OnboardingIntent::CancelBusy => None,
+        OnboardingIntent::SwitchAuthMethod(method) => {
+            views.onboarding.auth_step = match method {
+                AuthMethod::Phone => AuthSubStep::Phone,
+                AuthMethod::QrPreview => AuthSubStep::QrPreview,
             };
-            if let Err(err) = res {
-                let _ = tx.send(RuntimeMsg::AuthError(err.to_string())).await;
+            if method == AuthMethod::QrPreview
+                && let Some(tr) = ctx.transport.clone()
+            {
+                views.onboarding.set_busy("Requesting QR code…");
+                let tx = ctx.msg_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = tr.request_qr_code_auth().await {
+                        let _ = tx.send(RuntimeMsg::AuthError(err.to_string())).await;
+                    }
+                });
             }
-        });
-        return None;
-    }
-    if prev_step == 3 && matches!(act, Some(Action::Navigate(ActiveScreen::AddFolder))) {
-        if creating && !new_title.is_empty() {
+            None
+        }
+        OnboardingIntent::ConnectApi {
+            api_id,
+            api_hash,
+            method,
+        } => {
+            match backend::save_api_credentials(&api_id, &api_hash) {
+                Ok(()) => {
+                    views.onboarding.step = 2;
+                    views.onboarding.auth_step = match method {
+                        AuthMethod::Phone => AuthSubStep::Phone,
+                        AuthMethod::QrPreview => AuthSubStep::QrPreview,
+                    };
+                    views.onboarding.set_busy("Connecting to Telegram…");
+                    backend::spawn_tdlib_connect(
+                        ctx.data_dir.clone(),
+                        ctx.msg_tx.clone(),
+                        ctx.app_cancel.child_token(),
+                    );
+                }
+                Err(err) => {
+                    views.onboarding.step = 1;
+                    views.onboarding.clear_busy();
+                    views.onboarding.auth_error = Some(err);
+                }
+            }
+            state.onboarding_step = views.onboarding.step;
+            None
+        }
+        OnboardingIntent::SubmitPhone(val) => submit_step2(AuthSubStep::Phone, val, views, ctx),
+        OnboardingIntent::SubmitCode(val) => submit_step2(AuthSubStep::Code, val, views, ctx),
+        OnboardingIntent::SubmitPassword(val) => {
+            submit_step2(AuthSubStep::Password, val, views, ctx)
+        }
+        OnboardingIntent::ResendCode => {
+            let Some(tr) = ctx.transport.clone() else {
+                views
+                    .onboarding
+                    .mark_resend_err("Still connecting to Telegram — wait a moment");
+                return None;
+            };
+            let tx = ctx.msg_tx.clone();
+            tokio::spawn(async move {
+                match tr.resend_code().await {
+                    Ok(()) => {
+                        let _ = tx
+                            .send(RuntimeMsg::Notice("New code requested".to_owned()))
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = tx.send(RuntimeMsg::AuthError(err.to_string())).await;
+                    }
+                }
+            });
+            None
+        }
+        OnboardingIntent::OpenFolderPicker => {
+            views.onboarding.open_folder_picker(&ctx.theme);
+            None
+        }
+        OnboardingIntent::CreateChannel { title } => {
             if let Some(tr) = &ctx.transport {
+                views.onboarding.set_busy("Creating private channel…");
                 backend::spawn_create_channel(
                     Arc::clone(tr),
-                    new_title,
-                    ActiveScreen::AddFolder,
+                    title,
+                    ActiveScreen::Onboarding,
                     false,
                     ctx.msg_tx.clone(),
                 );
+            } else {
+                views.onboarding.auth_error = Some("Telegram not connected yet".to_owned());
+            }
+            None
+        }
+        OnboardingIntent::PreviewChanged(draft) => {
+            if !draft.local_root.is_dir() {
+                views.onboarding.preview_status = super::onboarding_port::PreviewStatus::Incomplete;
                 return None;
             }
-        } else if let Some(ch) = views
-            .onboarding
-            .channels
-            .get(views.onboarding.selected_channel)
-        {
-            let _ = ensure_channel_row(&ctx.ws, ch.channel_id, &ch.title, now_unix());
-            ctx.sync_channel_lists(views);
-            views.add_folder.selected_channel = views.onboarding.selected_channel;
+            let Some(coord) = &ctx.coordinator else {
+                views.onboarding.preview_status = super::onboarding_port::PreviewStatus::Incomplete;
+                return None;
+            };
+            if let Some(c) = ctx.preview_cancel.take() {
+                c.cancel();
+            }
+            ctx.preview_generation = ctx.preview_generation.wrapping_add(1);
+            let generation = ctx.preview_generation;
+            let cancel = ctx.app_cancel.child_token();
+            ctx.preview_cancel = Some(cancel.clone());
+            views.onboarding.preview_status = super::onboarding_port::PreviewStatus::Computing;
+            backend::spawn_preview_binding(
+                Arc::clone(coord),
+                PreviewRequest {
+                    generation,
+                    local_root: draft.local_root,
+                    channel_id: draft.channel_id,
+                    remote_prefix: draft.remote_prefix,
+                    sync_mode: draft.sync_mode,
+                    delete_policy: draft.delete_policy,
+                },
+                cancel,
+                ctx.msg_tx.clone(),
+            );
+            None
+        }
+        OnboardingIntent::Finish {
+            mappings,
+            start_at_login: _,
+        } => {
+            // Persist `start_at_login` into `UiPreferences` after rebasing onto `main @ 6dee9dd`.
+            if mappings.is_empty() {
+                return Some(Action::Navigate(ActiveScreen::Files));
+            }
+            if let Some(coord) = ctx.coordinator.clone() {
+                let mut errors = Vec::new();
+                for draft in mappings {
+                    if !draft.local_root.is_dir() {
+                        errors.push(format!(
+                            "Folder does not exist: {}",
+                            draft.local_root.display()
+                        ));
+                        continue;
+                    }
+                    let root = strip_verbatim_prefix(
+                        fs::canonicalize(&draft.local_root).unwrap_or(draft.local_root),
+                    );
+                    match coord.add_binding(
+                        &root,
+                        draft.channel_id,
+                        &draft.channel_title,
+                        draft.remote_prefix,
+                        draft.sync_mode,
+                        draft.delete_policy,
+                    ) {
+                        Ok(b) => {
+                            backend::spawn_sync_binding(
+                                Arc::clone(&coord),
+                                b.binding_id,
+                                ctx.msg_tx.clone(),
+                            );
+                        }
+                        Err(err) => errors.push(err.to_string()),
+                    }
+                }
+                if let Some(first_err) = errors.into_iter().next() {
+                    views.onboarding.auth_error = Some(first_err);
+                    return None;
+                }
+                views.onboarding.auth_error = None;
+                ctx.schedule_reload();
+                state.screen = ActiveScreen::Files;
+                None
+            } else {
+                // Pre-fill AddFolder if the coordinator is still starting up.
+                let first = &mappings[0];
+                let _ =
+                    ensure_channel_row(&ctx.ws, first.channel_id, &first.channel_title, now_unix());
+                ctx.sync_channel_lists(views);
+                views.add_folder.folder_input =
+                    tui_input::Input::new(crate::display_path(&first.local_root));
+                if let Some(pos) = views
+                    .add_folder
+                    .channels
+                    .iter()
+                    .position(|c| c.channel_id == first.channel_id)
+                {
+                    views.add_folder.selected_channel = pos;
+                }
+                views.add_folder.sync_mode = first.sync_mode;
+                views.add_folder.delete_policy = first.delete_policy;
+                Some(Action::Navigate(ActiveScreen::AddFolder))
+            }
         }
     }
-    state.onboarding_step = views.onboarding.step;
-    act
+}
+
+fn submit_step2(
+    auth_step: AuthSubStep,
+    field_val: String,
+    views: &mut UiViews,
+    ctx: &mut LiveContext,
+) -> Option<Action> {
+    if let Err(msg) = validate_step2_submit(ctx.transport.is_some(), auth_step, &field_val) {
+        views.onboarding.clear_busy();
+        views.onboarding.auth_error = Some(msg);
+        return None;
+    }
+    let tr = ctx.transport.clone()?;
+    views.onboarding.set_busy("Verifying…");
+    let tx = ctx.msg_tx.clone();
+    tokio::spawn(async move {
+        let res = match auth_step {
+            AuthSubStep::Phone => tr.submit_phone(&field_val).await,
+            AuthSubStep::Code => tr.submit_code(&field_val).await,
+            AuthSubStep::Password => tr.submit_password(&field_val).await,
+            AuthSubStep::QrPreview => Ok(()),
+        };
+        if let Err(err) = res {
+            let _ = tx.send(RuntimeMsg::AuthError(err.to_string())).await;
+        }
+    });
+    None
 }
 
 pub(super) fn validate_step2_submit(
@@ -172,6 +330,7 @@ pub(super) fn validate_step2_submit(
         AuthSubStep::Phone => "phone number",
         AuthSubStep::Code => "login code",
         AuthSubStep::Password => "two-step password",
+        AuthSubStep::QrPreview => "QR confirmation",
     };
     if value.trim().is_empty() {
         return Err(format!("Enter your {label} first."));

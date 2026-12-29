@@ -230,12 +230,10 @@ async fn sign_out_action_preserves_bindings_and_api_keys_and_opens_step_2() {
         }),
         ..AppState::new()
     };
-    let mut onboarding = OnboardingState {
-        step: 3,
-        auth_step: AuthSubStep::Password,
-        auth_attempts: 2,
-        ..OnboardingState::new()
-    };
+    let mut onboarding = OnboardingState::new();
+    onboarding.step = 3;
+    onboarding.auth_step = AuthSubStep::Password;
+    onboarding.auth_attempts = 2;
 
     sign_out_action(transport.as_ref(), &mut state, &mut onboarding, 100)
         .await

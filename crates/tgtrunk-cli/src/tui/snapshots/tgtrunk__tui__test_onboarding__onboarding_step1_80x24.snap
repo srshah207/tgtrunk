@@ -1,0 +1,28 @@
+---
+source: crates/tgtrunk-cli/src/tui/test_onboarding.rs
+expression: frame
+---
+ ● ● ●  ☁  TgTrunk                     1. Connect  › 2. Sign In › 3. First Sync 
+────────────────────────────────────────────────────────────────────────────────
+                                                                                
+         Connect TgTrunk to Telegram                                            
+         Your credentials stay local on this device.                            
+         Open my.telegram.org ↗                                                 
+         API ID                                                 Paste           
+         ╭────────────────────────────────────────────────────────────╮         
+         │ e.g. 12345678                                              │         
+         ╰────────────────────────────────────────────────────────────╯         
+         API Hash  0/32                                Show     Paste           
+         ╭────────────────────────────────────────────────────────────╮         
+         │ 32-character hex key                                       │         
+         ╰────────────────────────────────────────────────────────────╯         
+         SIGN-IN METHOD                                                         
+         ◯ QR Code (Fastest)  ⬤ Phone + Code                                    
+         ──────────────────────────────────────────────────────────────         
+                                                          Continue →            
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                   Tab  Next    Alt+S  Show    Enter  Continue

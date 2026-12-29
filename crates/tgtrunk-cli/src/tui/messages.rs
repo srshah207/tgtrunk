@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use super::onboarding_port::{CodeDeliveryKind, WaitCodeMeta};
 use tgtrunk_transport_tdlib::AuthorizationState;
 
 use super::add_folder::{ChannelOption, DryRunCounts};
@@ -22,11 +23,14 @@ pub fn apply_runtime_msg(
         RuntimeMsg::TransportReady(tr) => ctx.transport = Some(tr),
         RuntimeMsg::AuthState(st) => apply_auth_state(st, state, views, ctx),
         RuntimeMsg::AuthError(err) => {
+            views.onboarding.clear_busy();
             views.onboarding.auth_attempts = views.onboarding.auth_attempts.saturating_add(1);
             views.onboarding.auth_error = Some(err.clone());
             state.record_warning(err, now_unix());
         }
         RuntimeMsg::ChannelsLoaded(list) => {
+            views.onboarding.clear_busy();
+            views.onboarding.channels_load = super::onboarding_port::ViewLoadState::Ready;
             ctx.channels = list
                 .into_iter()
                 .map(|c| ChannelOption {
@@ -41,6 +45,7 @@ pub fn apply_runtime_msg(
             target_screen,
             submit_after_create,
         } => {
+            views.onboarding.clear_busy();
             let idx = ctx.channels.len();
             ctx.channels.push(ChannelOption {
                 channel_id: channel.id,
@@ -48,10 +53,16 @@ pub fn apply_runtime_msg(
             });
             let _ = ensure_channel_row(&ctx.ws, channel.id, &channel.title, now_unix());
             ctx.sync_channel_lists(views);
-            views.onboarding.creating_channel = false;
+            views.onboarding.overlay = if views.onboarding.overlay
+                == super::first_sync::Step3Overlay::CreateChannelSheet
+            {
+                views.onboarding.prev_overlay
+            } else {
+                views.onboarding.overlay
+            };
             views.add_folder.creating_channel = false;
             views.add_folder.selected_channel = idx;
-            views.onboarding.selected_channel = idx;
+            views.onboarding.set_selected_channel(idx);
             let should_submit = submit_after_create
                 && ctx.pending_add_after_channel
                 && state.screen == ActiveScreen::AddFolder;
@@ -97,6 +108,8 @@ pub fn apply_runtime_msg(
             if generation != ctx.preview_generation {
                 return;
             }
+            views.onboarding.preview_status =
+                super::onboarding_port::PreviewStatus::Ready(preview.clone());
             views.add_folder.preview = DryRunCounts {
                 upload: preview.uploads,
                 download: preview.downloads,
@@ -163,21 +176,68 @@ fn apply_auth_state(
 ) {
     match st {
         AuthorizationState::WaitPhoneNumber => {
-            (views.onboarding.step, views.onboarding.auth_step) = (2, AuthSubStep::Phone);
-            views.onboarding.auth_error = None;
+            state.screen = ActiveScreen::Onboarding;
             state.onboarding_step = 2;
+            views.onboarding.step = 2;
+            views.onboarding.auth_error = None;
+            if views.onboarding.selected_auth_method()
+                == super::onboarding_port::AuthMethod::QrPreview
+                && let Some(tr) = ctx.transport.clone()
+            {
+                views.onboarding.auth_step = AuthSubStep::QrPreview;
+                views.onboarding.set_busy("Requesting QR code…");
+                let tx = ctx.msg_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = tr.request_qr_code_auth().await {
+                        let _ = tx.send(RuntimeMsg::AuthError(err.to_string())).await;
+                    }
+                });
+            } else {
+                views.onboarding.auth_step = AuthSubStep::Phone;
+                views.onboarding.clear_busy();
+            }
         }
-        AuthorizationState::WaitCode(_) => {
+        AuthorizationState::WaitCode(info) => {
+            let delivery = map_code_type(&info.code_info.r#type);
+            let next_delivery = info.code_info.next_type.as_ref().map(map_code_type);
+            let timeout_secs = u32::try_from(info.code_info.timeout.max(0)).unwrap_or(0);
+            tracing::info!(
+                ?delivery,
+                ?next_delivery,
+                timeout_secs,
+                "telegram wait_code delivery metadata received"
+            );
+            state.screen = ActiveScreen::Onboarding;
             (views.onboarding.step, views.onboarding.auth_step) = (2, AuthSubStep::Code);
+            views.onboarding.set_wait_code_meta(WaitCodeMeta {
+                delivery,
+                next_delivery,
+                timeout_secs,
+                masked_target: mask_phone(&info.code_info.phone_number),
+            });
+            views.onboarding.clear_busy();
             views.onboarding.auth_error = None;
             state.onboarding_step = 2;
         }
-        AuthorizationState::WaitPassword(_) => {
+        AuthorizationState::WaitPassword(info) => {
+            state.screen = ActiveScreen::Onboarding;
             (views.onboarding.step, views.onboarding.auth_step) = (2, AuthSubStep::Password);
+            views.onboarding.password_hint =
+                (!info.password_hint.trim().is_empty()).then_some(info.password_hint);
+            views.onboarding.clear_busy();
+            views.onboarding.auth_error = None;
+            state.onboarding_step = 2;
+        }
+        AuthorizationState::WaitOtherDeviceConfirmation(info) => {
+            state.screen = ActiveScreen::Onboarding;
+            (views.onboarding.step, views.onboarding.auth_step) = (2, AuthSubStep::QrPreview);
+            views.onboarding.qr_link = info.link;
+            views.onboarding.clear_busy();
             views.onboarding.auth_error = None;
             state.onboarding_step = 2;
         }
         AuthorizationState::Ready => {
+            views.onboarding.clear_busy();
             state.online = true;
             if let Some(tr) = &ctx.transport {
                 if !state.bindings.is_empty() && ctx.coordinator.is_none() {
@@ -193,6 +253,7 @@ fn apply_auth_state(
                     }
                 } else if state.bindings.is_empty() {
                     views.onboarding.step = 3;
+                    views.onboarding.channels_load = super::onboarding_port::ViewLoadState::Loading;
                     state.onboarding_step = 3;
                     backend::spawn_load_channels(Arc::clone(tr), ctx.msg_tx.clone());
                 }
@@ -201,4 +262,22 @@ fn apply_auth_state(
         AuthorizationState::Closed if !ctx.signing_out => state.online = false,
         _ => {}
     }
+}
+
+fn map_code_type(kind: &tgtrunk_transport_tdlib::AuthenticationCodeType) -> CodeDeliveryKind {
+    use tgtrunk_transport_tdlib::AuthenticationCodeType as T;
+    match kind {
+        T::TelegramMessage(_) => CodeDeliveryKind::TelegramMessage,
+        T::Sms(_) | T::SmsWord(_) | T::SmsPhrase(_) => CodeDeliveryKind::Sms,
+        T::Call(_) | T::FlashCall(_) | T::MissedCall(_) => CodeDeliveryKind::Call,
+        _ => CodeDeliveryKind::Unknown,
+    }
+}
+
+fn mask_phone(raw: &str) -> Option<String> {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 4 {
+        return None;
+    }
+    Some(format!("••• {}", &digits[digits.len() - 4..]))
 }

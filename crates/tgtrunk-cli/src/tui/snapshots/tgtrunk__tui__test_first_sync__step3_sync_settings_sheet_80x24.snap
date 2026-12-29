@@ -1,0 +1,28 @@
+---
+source: crates/tgtrunk-cli/src/tui/test_first_sync.rs
+expression: ss
+---
+ ● ● ●  ☁  TgTrunk                      ✓ Connect › ✓ Sign In ›  3. First Sync  
+────────────────────────────────────────────────────────────────────────────────
+ Sy╭────────────────────────────────────────────────────────────────────────╮l  
+ ▸ │ ● ● ●  Sync settings — Taxes → # Work Vault                            │×  
+   │ ────────────────────────────────────────────────────────────────────── │   
+   │ HOW FILES ARE STORED                                                   │×  
+   │   ⬤ Keep on this device & Telegram                                     │   
+   │     Full copies stay on your computer for offline access; two-way.     │×  
+   │   ◯ Keep in Telegram only (save disk space)                            │   
+   │     Files live in Telegram and download only when you open them.       │   
+   │                                                                        │   
+   │ WHEN YOU DELETE A FILE LOCALLY                                         │   
+   │   ⬤ Keep backup in Telegram  (Recommended)                             │   
+   │     Deleting locally leaves the copy safe in your Telegram channel.    │   
+   │   ◯ Delete from both places                                            │   
+   │     Deleting locally also removes it from Telegram. Cannot undo.       │   
+   │                                                                        │   
+ To│ SUBFOLDER INSIDE CHANNEL (OPTIONAL)                                    │   
+ De│ ╭────────────────────────────────────────────────────────────────────╮ │▸  
+ ──│ │ Taxes                                                              │ │── 
+ [✓│ ╰────────────────────────────────────────────────────────────────────╯ │   
+   │ Preview: ↑ 18 files (14.00 MiB) · Nothing sent yet    Cancel    Done   │   
+   ╰────────────────────────────────────────────────────────────────────────╯   
+         ↑↓  Choose option    Space  Select    Esc  Cancel    Enter  Save

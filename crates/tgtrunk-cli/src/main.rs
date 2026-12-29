@@ -83,7 +83,11 @@ struct Cli {
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 enum Command {
     /// Launch the interactive live terminal dashboard
-    Tui,
+    Tui {
+        /// Preview Onboarding steps 1-3 with sample channels (no writes to keychain or local.db)
+        #[arg(long, hide = true)]
+        preview_onboarding: bool,
+    },
     /// Save Telegram API credentials and sign in
     Login,
     /// Create or select the private Telegram sync channel
@@ -177,7 +181,9 @@ async fn async_main() -> Result<()> {
     }
     let command = match cli.command {
         Some(cmd) => cmd,
-        None if io::stdin().is_terminal() && io::stdout().is_terminal() => Command::Tui,
+        None if io::stdin().is_terminal() && io::stdout().is_terminal() => Command::Tui {
+            preview_onboarding: false,
+        },
         None => {
             Cli::command()
                 .print_help()
@@ -194,10 +200,16 @@ async fn async_main() -> Result<()> {
             data_dir.display()
         )
     })?;
-    init_tracing(matches!(command, Command::Tui), &data_dir);
+    init_tracing(matches!(command, Command::Tui { .. }), &data_dir);
 
     match command {
-        Command::Tui => run_tui_command(&data_dir).await,
+        Command::Tui { preview_onboarding } => {
+            if preview_onboarding {
+                tui::run_tui_preview_onboarding(CancellationToken::new()).await
+            } else {
+                run_tui_command(&data_dir).await
+            }
+        }
         Command::Login => run_login_command(&data_dir, false).await,
         Command::Channel { create, select } => {
             run_channel_command(&data_dir, create, select, false).await
@@ -2063,7 +2075,12 @@ mod tests {
         assert_eq!(rollback.command, None);
 
         let tui = Cli::try_parse_from(["tgtrunk", "tui"]).expect("tui");
-        assert_eq!(tui.command, Some(Command::Tui));
+        assert_eq!(
+            tui.command,
+            Some(Command::Tui {
+                preview_onboarding: false
+            })
+        );
 
         let login = Cli::try_parse_from(["tgtrunk", "login"]).expect("login");
         assert_eq!(login.command, Some(Command::Login));

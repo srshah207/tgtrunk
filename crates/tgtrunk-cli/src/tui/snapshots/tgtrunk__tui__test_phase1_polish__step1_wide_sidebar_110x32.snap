@@ -1,0 +1,36 @@
+---
+source: crates/tgtrunk-cli/src/tui/test_phase1_polish.rs
+expression: text
+---
+ ● ● ●                  │                                                                                     
+                        │                                                                                     
+   ☁  TgTrunk           │                                                                                     
+                        │                                                                                     
+                        │           Connect TgTrunk to Telegram                                               
+   SETUP                │           Your credentials stay local on this device.                               
+   ● 1. Connect         │           Open my.telegram.org ↗                                                    
+   ○ 2. Sign In         │                                                                                     
+   ○ 3. First Sync      │           API ID                                                 Paste              
+                        │           ╭────────────────────────────────────────────────────────────╮            
+                        │           │ e.g. 12345678                                              │            
+                        │           ╰────────────────────────────────────────────────────────────╯            
+                        │                                                                                     
+                        │           API Hash  0/32                                Show     Paste              
+                        │           ╭────────────────────────────────────────────────────────────╮            
+                        │           │ 32-character hex key                                       │            
+                        │           ╰────────────────────────────────────────────────────────────╯            
+                        │                                                                                     
+                        │           SIGN-IN METHOD                                                            
+                        │           ◯ QR Code (Fastest)  ⬤ Phone + Code                                       
+                        │           ──────────────────────────────────────────────────────────────            
+                        │                                                            Continue →               
+                        │                                                                                     
+                        │                                                                                     
+                        │                                                                                     
+                        │                                                                                     
+                        │                                                                                     
+                        │                                                                                     
+                        │                                                                                     
+                        │                                                                                     
+   Local only · $0      │─────────────────────────────────────────────────────────────────────────────────────
+   Keys stay on device  │                     Tab  Next    Alt+S  Show    Enter  Continue

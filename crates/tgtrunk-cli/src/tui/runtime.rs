@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
@@ -25,6 +24,7 @@ use super::backend::{CliCoordinator, RuntimeMsg, dir_size_bytes};
 use super::files::{self, FilesViewState};
 use super::folders::{self, FoldersViewState};
 use super::onboarding::{self, OnboardingChannel, OnboardingState};
+use super::onboarding_port::RenderClock;
 use super::settings::{self, SettingsViewState, TechnicalPaths};
 use super::state::{ActiveScreen, AppState, FileRow, FileStatusKind};
 use super::theme::{ThemeTokens, detect_term_profile};
@@ -134,7 +134,7 @@ impl LiveContext {
     }
 
     pub fn sync_channel_lists(&self, views: &mut UiViews) {
-        views.onboarding.channels = self
+        let chs = self
             .channels
             .iter()
             .map(|c| OnboardingChannel {
@@ -142,6 +142,7 @@ impl LiveContext {
                 title: c.title.clone(),
             })
             .collect();
+        views.onboarding.set_channels(chs);
         views.add_folder.channels = self.channels.clone();
     }
 }
@@ -292,11 +293,12 @@ pub fn render_screen(
     theme: &ThemeTokens,
     hits: &mut HitRegistry,
     now: i64,
+    clock: RenderClock,
 ) {
     let area = frame.area();
     match state.screen {
         ActiveScreen::Onboarding => {
-            onboarding::render(frame, area, &views.onboarding, theme, hits);
+            onboarding::render(frame, area, &mut views.onboarding, theme, clock);
         }
         ActiveScreen::Files => {
             files::render(frame, area, state, &mut views.files, theme, hits, now);
@@ -356,18 +358,26 @@ pub fn render_screen(
     }
 }
 
-pub fn handle_mouse_event(mouse: MouseEvent, hits: &HitRegistry) -> Option<Action> {
-    if !matches!(mouse.kind, MouseEventKind::Down(_)) {
+pub fn handle_pointer_click(
+    mouse: crossterm::event::MouseEvent,
+    hits: &HitRegistry,
+) -> Option<Action> {
+    if !matches!(mouse.kind, crossterm::event::MouseEventKind::Down(_)) {
         return None;
     }
     match hits.hit_test(mouse.column, mouse.row)? {
         HitTarget::NavItem(screen) => Some(Action::Navigate(*screen)),
         HitTarget::SettingsItem(cat) => Some(Action::OpenSettings(*cat)),
         HitTarget::Action("add_folder_start") => Some(Action::SubmitAddFolder),
-        HitTarget::Action("onboarding_continue") => Some(Action::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        ))),
         _ => None,
     }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn handle_mouse_event(
+    mouse: crossterm::event::MouseEvent,
+    hits: &HitRegistry,
+) -> Option<Action> {
+    handle_pointer_click(mouse, hits)
 }

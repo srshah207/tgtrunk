@@ -7,17 +7,33 @@ pub mod add_folder;
 mod add_folder_render;
 mod backend;
 mod backend_tasks;
+pub mod brand;
+mod clipboard;
 mod dispatch;
 pub mod files;
+pub mod first_sync;
+mod first_sync_overlays;
+mod first_sync_render;
 pub mod folders;
+pub mod mac_primitives;
 mod messages;
 pub mod onboarding;
+mod onboarding_port;
+mod onboarding_render;
+mod preview;
 mod runtime;
 pub mod settings;
 mod settings_panels;
+pub mod shell;
 pub mod state;
 #[cfg(test)]
+mod test_first_sync;
+#[cfg(test)]
 mod test_helpers;
+#[cfg(test)]
+mod test_onboarding;
+#[cfg(test)]
+mod test_phase1_polish;
 #[cfg(test)]
 mod test_review_fixes;
 #[cfg(test)]
@@ -35,12 +51,12 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyEventKind,
+    EventStream, KeyCode, KeyEventKind, KeyModifiers,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -60,16 +76,30 @@ use crate::release_updater;
 use self::actions::Action;
 use self::actions_exec::dispatch_action;
 use self::backend::RuntimeMsg;
-use self::dispatch::handle_key_event;
+use self::dispatch::{handle_key_event, handle_onboarding_event_live};
 use self::messages::apply_runtime_msg;
 use self::onboarding::{AuthSubStep, OnboardingState};
-use self::runtime::{LiveContext, UiViews, handle_mouse_event, render_screen};
+use self::onboarding_port::RenderClock;
+pub use self::preview::run_tui_preview_onboarding;
+use self::runtime::{LiveContext, UiViews, handle_pointer_click, render_screen};
 use self::settings::TechnicalPaths;
 use self::state::{ActiveScreen, AppState, HitRegistry, UpdateViewState};
 use self::theme::{ThemeTokens, detect_term_profile};
 
 const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const SPINNER_TICK_INTERVAL: Duration = Duration::from_millis(120);
 const RUNTIME_MSG_CAPACITY: usize = 128;
+
+/// Chooses the initial screen and onboarding step so signed-in users skip API login.
+pub const fn launch_screen_for(has_credentials: bool, binding_count: usize) -> (ActiveScreen, u8) {
+    if !has_credentials {
+        (ActiveScreen::Onboarding, 1)
+    } else if binding_count == 0 {
+        (ActiveScreen::Onboarding, 3)
+    } else {
+        (ActiveScreen::Files, 1)
+    }
+}
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INSTALLED: Once = Once::new();
 
@@ -123,8 +153,8 @@ pub async fn sign_out_action<T: Transport + ?Sized>(
     onboarding.auth_step = AuthSubStep::Phone;
     onboarding.auth_attempts = 0;
     onboarding.auth_error = None;
-    onboarding.code.reset();
-    onboarding.password.reset();
+    onboarding.code.clear();
+    onboarding.password.clear();
     state.record_notice("Signed out; API keys and folders kept safe", now);
     Ok(())
 }
@@ -237,6 +267,7 @@ pub async fn run_tui_live(
         tdlib_cache_bytes: 0,
     };
     let mut views = UiViews::new(&state, tech);
+    // Sync to `UiPreferences::start_at_login` once `m25-background-daemon` merges.
     let theme = ThemeTokens::from_preferences(&state.preferences, detect_term_profile());
     let mut ctx = LiveContext {
         data_dir: data_dir.to_path_buf(),
@@ -259,20 +290,40 @@ pub async fn run_tui_live(
     };
     ctx.reload_cached_sync(&mut state, &mut views);
     ctx.schedule_cache_size_refresh();
-    state.screen = if has_credentials && !state.bindings.is_empty() {
-        ActiveScreen::Files
-    } else {
-        ActiveScreen::Onboarding
-    };
+    let (screen, step) = launch_screen_for(has_credentials, state.bindings.len());
+    state.screen = screen;
+    state.onboarding_step = step;
+    views.onboarding.step = step;
+    clipboard::install_global_clipboard();
+    let clip = rat_widget::text::clipboard::global_clipboard();
     let (_guard, mut terminal) =
         TerminalGuard::enter().context("failed to initialize terminal dashboard")?;
     let mut hits = HitRegistry::default();
     let mut status_tick = time::interval(STATUS_REFRESH_INTERVAL);
     status_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut spinner_tick = time::interval(SPINNER_TICK_INTERVAL);
+    spinner_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let started_at = Instant::now();
     let mut event_stream = EventStream::new();
+    let clock = || RenderClock {
+        elapsed_ms: u64::try_from(started_at.elapsed().as_millis()).unwrap_or(0),
+    };
     // Paint cached DB immediately before awaiting TDLib startup or GitHub release checks.
-    terminal.draw(|f| render_screen(f, &state, &mut views, &ctx.theme, &mut hits, now_unix()))?;
+    terminal.draw(|f| {
+        render_screen(
+            f,
+            &state,
+            &mut views,
+            &ctx.theme,
+            &mut hits,
+            now_unix(),
+            clock(),
+        )
+    })?;
     if has_credentials {
+        if step == 3 {
+            views.onboarding.set_busy("Loading channels…");
+        }
         backend::spawn_tdlib_connect(data_dir.to_path_buf(), msg_tx.clone(), cancel.child_token());
     }
     backend::spawn_update_check(current_version.to_owned(), msg_tx);
@@ -281,29 +332,58 @@ pub async fn run_tui_live(
             () = cancel.cancelled() => break,
             Some(msg) = msg_rx.recv() => apply_runtime_msg(msg, &mut state, &mut views, &mut ctx),
             _ = status_tick.tick() => dispatch_action(Action::Tick, &mut state, &mut views, &mut ctx).await,
+            _ = spinner_tick.tick(), if views.onboarding.is_animating() => {
+                views.onboarding.tick_throbber();
+            }
             event_res = next_terminal_event(&mut event_stream) => match event_res {
-                Some(Ok(Event::Key(k))) if k.kind == KeyEventKind::Press => {
-                    if let Some(act) = handle_key_event(k, &mut state, &mut views, &mut ctx) {
-                        dispatch_action(act, &mut state, &mut views, &mut ctx).await;
+                Some(Ok(ev)) => {
+                    if let Event::Key(k) = &ev
+                        && k.kind == KeyEventKind::Press
+                        && k.code == KeyCode::Char('c')
+                        && k.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        break;
+                    }
+                    if state.screen == ActiveScreen::Onboarding {
+                        if let Some(act) = handle_onboarding_event_live(&ev, clip.as_ref(), &mut state, &mut views, &mut ctx) {
+                            dispatch_action(act, &mut state, &mut views, &mut ctx).await;
+                        }
+                    } else {
+                        match ev {
+                            Event::Key(k) if k.kind == KeyEventKind::Press => {
+                                if let Some(act) = handle_key_event(k, &mut state, &mut views, &mut ctx) {
+                                    dispatch_action(act, &mut state, &mut views, &mut ctx).await;
+                                }
+                            }
+                            Event::Mouse(m) => {
+                                if let Some(act) = handle_pointer_click(m, &hits) {
+                                    dispatch_action(act, &mut state, &mut views, &mut ctx).await;
+                                }
+                            }
+                            Event::Paste(text) => state.search_query.push_str(text.trim()),
+                            Event::Resize(_, _) => {}
+                            _ => {}
+                        }
                     }
                 }
-                Some(Ok(Event::Mouse(m))) => {
-                    if let Some(act) = handle_mouse_event(m, &hits) {
-                        dispatch_action(act, &mut state, &mut views, &mut ctx).await;
-                    }
-                }
-                Some(Ok(Event::Paste(text))) => state.search_query.push_str(text.trim()),
-                Some(Ok(Event::Resize(_, _))) => {}
                 Some(Err(err)) => state.record_warning(format!("Terminal input error: {err}"), now_unix()),
                 None => break,
-                _ => {}
             },
         }
         if cancel.is_cancelled() {
             break;
         }
-        terminal
-            .draw(|f| render_screen(f, &state, &mut views, &ctx.theme, &mut hits, now_unix()))?;
+        terminal.draw(|f| {
+            render_screen(
+                f,
+                &state,
+                &mut views,
+                &ctx.theme,
+                &mut hits,
+                now_unix(),
+                clock(),
+            )
+        })?;
     }
     if let Some(wc) = ctx.watch_cancel.take() {
         wc.cancel();

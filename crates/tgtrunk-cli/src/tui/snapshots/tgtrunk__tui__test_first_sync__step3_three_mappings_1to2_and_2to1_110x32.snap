@@ -1,0 +1,36 @@
+---
+source: crates/tgtrunk-cli/src/tui/test_first_sync.rs
+expression: s3_110
+---
+ ● ● ●                  │                                                                                     
+                        │ Choose folders to sync with Telegram                                                
+   ☁  TgTrunk           │ Each # channel is a private Telegram chat. Use /subfolders to share one.            
+                        │ Synced folders (3)                                   + Add folder    + New channel  
+                        │ ▸ C:\Use…ex\Docs\Taxes → # Work Vault / Taxes (shared)               [Settings]  ×  
+   SETUP                │     Keep on both · Keep in Telegram · ↑ 18 files (14.00 MiB) · /Taxes               
+   ✓ 1. Connect         │   D:\Projects\Work   → # Work Vault (shared)                         [Settings]  ×  
+   ✓ 2. Sign In         │     Keep on both · Keep in Telegram · ↑ 142 files (1.02 GiB)                        
+   ● 3. First Sync      │   ├─ same folder     → # Cold Archive / Work                         [Settings]  ×  
+                        │     Cloud only · Keep in Telegram · ↑ 142 files (1.02 GiB) · /Work                  
+                        │                                                                                     
+                        │                                                                                     
+                        │                                                                                     
+                        │                                                                                     
+                        │                                                                                     
+                        │                                                                                     
+                        │                                                                                     
+                        │                                                                                     
+                        │                                                                                     
+                        │                                                                                     
+                        │                                                                                     
+                        │                                                                                     
+                        │   Showing 1–3 of 3                                                                  
+                        │ Total: ↑ 302 files (2.05 GiB) · Nothing sent yet                                    
+                        │ Defaults: Keep on both · Keep in Telegram                          Sync settings ▸  
+                        │ ─────────────────────────────────────────────────────────────────────────────────── 
+                        │ [✓] Start background sync when I sign in                                            
+                        │                                                                                     
+                        │   ← Back    Skip for now                                      Start Syncing (3) →   
+                        │                                                                                     
+   Local only · $0      │─────────────────────────────────────────────────────────────────────────────────────
+   Keys stay on device  │       ↑↓  Select    Enter  Settings    A  Add    Del  Remove    Ctrl+↵  Start

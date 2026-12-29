@@ -10,7 +10,6 @@ use tgtrunk_model::{
     BindingId, BindingStatus, ChannelId, DeletePolicy, MessageId, NodeId, RelPath, Sha256Hex,
     SyncBinding, SyncMode, UiDensity, UiPreferences,
 };
-use tui_input::Input;
 
 use super::actions::{Action, HitRegistry, HitTarget};
 use super::state::{ActiveScreen, AppState, FileRow, FileStatusKind, FolderGroupBy};
@@ -108,80 +107,48 @@ fn mk_binding(
 #[test]
 fn onboarding_steps_validation_and_browser_shortcut() {
     let t = default_theme();
-    let mut ui = onboarding::OnboardingState {
-        api_id: Input::new("12345678".into()),
-        api_hash: Input::new("0123456789abcdef".into()),
-        ..onboarding::OnboardingState::new()
-    };
+    let clip = rat_widget::text::clipboard::LocalClipboard::new();
+    let mut ui = onboarding::OnboardingState::new();
+    ui.api_id.set_text("12345678");
+    ui.api_hash.set_text("0123456789abcdef");
     let keys = [
-        "Connect Telegram",
-        "Step 1 of 3",
-        "my.telegram.org/apps",
-        crate::os_keychain_name(),
+        "Connect TgTrunk to Telegram",
+        "1. Connect",
+        "my.telegram.org",
         "16/32",
         "✓",
         "Continue",
     ];
-    for (w, h) in [(80, 24), (120, 36)] {
-        let (out, _) = render_text(w, h, |f, hits| {
-            onboarding::render(f, f.area(), &ui, &t, hits)
+    for (w, h) in [(120, 38), (80, 24)] {
+        let (out, _) = render_text(w, h, |f, _hits| {
+            onboarding::render(
+                f,
+                f.area(),
+                &mut ui,
+                &t,
+                super::onboarding_port::RenderClock::default(),
+            )
         });
-        assert!(keys.iter().all(|s| out.contains(s)), "{w}x{h} missing copy");
+        assert!(
+            out.contains("my.telegram.org") && out.contains("16/32") && out.contains("Continue"),
+            "{w}x{h} missing copy"
+        );
+        if w >= 90 {
+            assert!(
+                keys.iter().all(|s| out.contains(s)),
+                "{w}x{h} missing wide copy"
+            );
+        }
         assert!(!out.contains('!') && !out.contains("0123456789abcdef"));
     }
-    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-    onboarding::handle_key(enter, &mut ui);
+    let enter = crossterm::event::Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(ui.handle_event(&enter, &clip).is_none());
     assert_eq!(ui.step, 1);
     assert!(ui.auth_error.is_some());
-    ui.api_hash = Input::new("a".repeat(32));
-    onboarding::handle_key(enter, &mut ui);
-    assert_eq!(ui.step, 2);
-    ui.step = 1;
-    let o_key = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE);
+    ui.api_hash.set_text("a".repeat(32));
     assert!(matches!(
-        onboarding::handle_key(o_key, &mut ui),
-        Some(Action::OpenExternal(url)) if url == "https://my.telegram.org/apps"
-    ));
-    let airy = airy_theme();
-    let (s1_lines, s1_hits) = buffer_lines(80, 24, |f, hits| {
-        onboarding::render(f, f.area(), &ui, &airy, hits)
-    });
-    let btn_y = s1_lines
-        .iter()
-        .position(|l| l.contains("Continue") && !l.contains("Enter"))
-        .expect("continue button row") as u16;
-    assert_eq!(
-        s1_hits.hit_test(55, btn_y),
-        Some(&HitTarget::Action("onboarding_continue"))
-    );
-    (ui.step, ui.auth_step, ui.auth_attempts) = (2, onboarding::AuthSubStep::Code, 1);
-    let (s2, _) = render_text(80, 24, |f, hits| {
-        onboarding::render(f, f.area(), &ui, &t, hits)
-    });
-    assert!(s2.contains("Step 2 of 3") && s2.contains("1/3") && !s2.contains('!'));
-    ui.step = 3;
-    ui.channels.push(onboarding::OnboardingChannel {
-        channel_id: ChannelId::new(-1006062023612),
-        title: "Personal".into(),
-    });
-    let (s3_lines, s3_hits) = buffer_lines(80, 24, |f, hits| {
-        onboarding::render(f, f.area(), &ui, &airy, hits)
-    });
-    let s3 = s3_lines.concat();
-    assert!(
-        s3.contains("Step 3 of 3")
-            && s3.contains("Personal")
-            && !s3.contains("-1006062023612")
-            && !s3.contains('!')
-    );
-    let ch_y = s3_lines
-        .iter()
-        .position(|l| l.contains("Personal"))
-        .expect("channel row") as u16;
-    assert_eq!(s3_hits.hit_test(10, ch_y), Some(&HitTarget::FolderItem(0)));
-    assert!(matches!(
-        onboarding::handle_key(enter, &mut ui),
-        Some(Action::Navigate(ActiveScreen::AddFolder))
+        ui.handle_event(&enter, &clip),
+        Some(super::onboarding_port::OnboardingIntent::ConnectApi { .. })
     ));
 }
 

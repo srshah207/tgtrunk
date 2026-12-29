@@ -93,7 +93,7 @@ fn settings_appearance_swatches_updates_account_signout_and_technical_isolation(
         .flat_map(|y| (0..80).map(move |x| (x, y)))
         .rfind(|&(x, y)| pbuf[(x, y)].symbol() == "■")
         .map(|(x, y)| pbuf[(x, y)].fg);
-    assert_eq!(mono_fg, Some(Color::Rgb(0x17, 0x17, 0x17)));
+    assert_eq!(mono_fg, Some(Color::Rgb(0x1D, 0x1D, 0x1F)));
 
     let rs = |st: &AppState, vw: &mut settings::SettingsViewState, th: &ThemeTokens| {
         render_text(80, 24, |f, hits| {
