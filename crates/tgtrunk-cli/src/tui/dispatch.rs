@@ -18,7 +18,7 @@ use super::onboarding::AuthSubStep;
 use super::onboarding_port::{AuthMethod, OnboardingIntent};
 use super::runtime::{LiveContext, PreviewInputKey, UiViews};
 use super::state::{ActiveScreen, AppState};
-use super::{activity, files, folders, now_unix, settings};
+use super::{activity, folders, now_unix};
 
 pub fn handle_key_event(
     key: KeyEvent,
@@ -28,6 +28,101 @@ pub fn handle_key_event(
 ) -> Option<Action> {
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         return Some(Action::Quit);
+    }
+    if views.quick_look.is_some() {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char(' ') => views.quick_look = None,
+            KeyCode::Right | KeyCode::Left => {
+                let rows = views.workspace.filtered_files(state);
+                if !rows.is_empty()
+                    && let Some((idx, _)) = views.quick_look
+                {
+                    let next = if key.code == KeyCode::Right {
+                        (idx + 1) % rows.len()
+                    } else {
+                        (idx + rows.len() - 1) % rows.len()
+                    };
+                    views.workspace.selected_row = next;
+                    views.quick_look =
+                        Some((next, super::quick_look::load_preview_content(&rows[next])));
+                }
+            }
+            _ => {}
+        }
+        return None;
+    }
+    if views.spotlight_open {
+        match key.code {
+            KeyCode::Esc => {
+                views.spotlight_open = false;
+                views.spotlight_query.clear();
+            }
+            KeyCode::Backspace => {
+                views.spotlight_query.pop();
+                views.spotlight_sel = 0;
+            }
+            KeyCode::Down => {
+                let len = super::spotlight::search(state, &views.spotlight_query).len();
+                if len > 0 {
+                    views.spotlight_sel = (views.spotlight_sel + 1) % len;
+                }
+            }
+            KeyCode::Up => {
+                let len = super::spotlight::search(state, &views.spotlight_query).len();
+                if len > 0 {
+                    views.spotlight_sel = (views.spotlight_sel + len - 1) % len;
+                }
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                views.spotlight_query.push(ch);
+                views.spotlight_sel = 0;
+            }
+            KeyCode::Enter => {
+                let hits = super::spotlight::search(state, &views.spotlight_query);
+                if let Some(hit) = hits.get(views.spotlight_sel) {
+                    views.spotlight_open = false;
+                    views.spotlight_query.clear();
+                    return match hit.kind {
+                        super::spotlight::SpotlightHitKind::File(i) => {
+                            views.workspace.selected_row = i;
+                            state.file_rows.get(i).map(|r| {
+                                Action::OpenExternal(crate::display_path(
+                                    &r.local_root.join(r.rel_path.as_str()),
+                                ))
+                            })
+                        }
+                        super::spotlight::SpotlightHitKind::Folder(i) => {
+                            if let Some(b) = state.bindings.get(i) {
+                                views.workspace.scope =
+                                    super::workspace::WorkspaceScope::Folder(b.binding.binding_id);
+                            }
+                            Some(Action::Navigate(ActiveScreen::Files))
+                        }
+                        super::spotlight::SpotlightHitKind::Channel(cid) => {
+                            views.workspace.scope = super::workspace::WorkspaceScope::Channel(cid);
+                            Some(Action::Navigate(ActiveScreen::Files))
+                        }
+                        super::spotlight::SpotlightHitKind::Command("add_folder") => {
+                            Some(Action::Navigate(ActiveScreen::AddFolder))
+                        }
+                        super::spotlight::SpotlightHitKind::Command("settings") => {
+                            Some(Action::Navigate(ActiveScreen::Settings))
+                        }
+                        super::spotlight::SpotlightHitKind::Command("sync_now") => {
+                            Some(Action::TriggerSyncAll)
+                        }
+                        super::spotlight::SpotlightHitKind::Command(_) => None,
+                    };
+                }
+            }
+            _ => {}
+        }
+        return None;
+    }
+    if key.code == KeyCode::Char('k') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        views.spotlight_open = true;
+        views.spotlight_sel = 0;
+        return None;
     }
     if state.show_help && matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
         return Some(Action::ToggleHelp);
@@ -55,7 +150,22 @@ pub fn handle_key_event(
             let clip = LocalClipboard::new();
             handle_onboarding_event_live(&Event::Key(key), &clip, state, views, ctx)
         }
-        ActiveScreen::Files => files::handle_key(key, state, &mut views.files),
+        ActiveScreen::Files if key.code == KeyCode::Char(' ') => {
+            let rows = views.workspace.filtered_files(state);
+            if let Some(row) = rows.get(views.workspace.selected_row) {
+                views.quick_look = Some((
+                    views.workspace.selected_row,
+                    super::quick_look::load_preview_content(row),
+                ));
+            }
+            None
+        }
+        ActiveScreen::Files if key.code == KeyCode::Char('/') => {
+            views.spotlight_open = true;
+            views.spotlight_sel = 0;
+            None
+        }
+        ActiveScreen::Files => super::workspace::handle_key(key, state, &mut views.workspace),
         ActiveScreen::Folders => folders::handle_key(key, state, &mut views.folders),
         ActiveScreen::AddFolder => {
             let was_creating = views.add_folder.creating_channel
@@ -70,7 +180,9 @@ pub fn handle_key_event(
             act
         }
         ActiveScreen::Activity => activity::handle_key(key, state, &mut views.activity),
-        ActiveScreen::Settings => settings::handle_key(key, state, &mut views.settings),
+        ActiveScreen::Settings => {
+            super::settings_macos::handle_key(key, state, &mut views.mac_settings_tab)
+        }
     }
 }
 
@@ -96,6 +208,7 @@ fn apply_onboarding_intent(
         OnboardingIntent::OpenExternal(url) => Some(Action::OpenExternal(url)),
         OnboardingIntent::CopyText(_) | OnboardingIntent::CancelBusy => None,
         OnboardingIntent::SwitchAuthMethod(method) => {
+            let prev_step = views.onboarding.auth_step;
             views.onboarding.auth_step = match method {
                 AuthMethod::Phone => AuthSubStep::Phone,
                 AuthMethod::QrPreview => AuthSubStep::QrPreview,
@@ -109,6 +222,19 @@ fn apply_onboarding_intent(
                     if let Err(err) = tr.request_qr_code_auth().await {
                         let _ = tx.send(RuntimeMsg::AuthError(err.to_string())).await;
                     }
+                });
+            } else if method == AuthMethod::Phone
+                && prev_step == AuthSubStep::QrPreview
+                && let Some(tr) = ctx.transport.take()
+            {
+                // GOTCHA: TDLib rejects switching directly from QR state back to phone input; close and re-init cleanly.
+                views.onboarding.set_busy("Switching to phone sign-in…");
+                let data_dir = ctx.data_dir.clone();
+                let tx = ctx.msg_tx.clone();
+                let cancel = ctx.app_cancel.child_token();
+                tokio::spawn(async move {
+                    let _ = tr.close().await;
+                    backend::spawn_tdlib_connect(data_dir, tx, cancel);
                 });
             }
             None
@@ -221,9 +347,13 @@ fn apply_onboarding_intent(
         }
         OnboardingIntent::Finish {
             mappings,
-            start_at_login: _,
+            start_at_login,
         } => {
-            // Persist `start_at_login` into `UiPreferences` after rebasing onto `main @ 6dee9dd`.
+            // Persist `start_at_login` immediately into SQLite `ui_preferences` (migration 0004).
+            if state.preferences.start_at_login != start_at_login {
+                state.preferences.start_at_login = start_at_login;
+                let _ = ctx.ws.save_ui_preferences(&state.preferences);
+            }
             if mappings.is_empty() {
                 return Some(Action::Navigate(ActiveScreen::Files));
             }

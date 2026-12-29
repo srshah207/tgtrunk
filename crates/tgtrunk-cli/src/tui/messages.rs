@@ -1,6 +1,7 @@
 //! Async `RuntimeMsg` reducers updating `AppState` and `UiViews` from background tasks.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use super::onboarding_port::{CodeDeliveryKind, WaitCodeMeta};
 use tgtrunk_transport_tdlib::AuthorizationState;
@@ -12,6 +13,7 @@ use super::now_unix;
 use super::onboarding::AuthSubStep;
 use super::runtime::{LiveContext, UiViews, apply_cached_snapshot};
 use super::state::{ActiveScreen, AppState, UpdateViewState};
+use super::toast::ToastTone;
 
 pub fn apply_runtime_msg(
     msg: RuntimeMsg,
@@ -118,10 +120,26 @@ pub fn apply_runtime_msg(
             };
         }
         RuntimeMsg::TaskOk(m) | RuntimeMsg::Notice(m) => {
+            views
+                .workspace
+                .toasts
+                .push(m.clone(), ToastTone::Ok, Instant::now());
             state.record_notice(m, now_unix());
             ctx.schedule_reload();
         }
-        RuntimeMsg::TaskErr(m) | RuntimeMsg::Warning(m) => {
+        RuntimeMsg::TaskErr(m) => {
+            views
+                .workspace
+                .toasts
+                .push(m.clone(), ToastTone::Error, Instant::now());
+            state.record_warning(m, now_unix());
+            ctx.schedule_reload();
+        }
+        RuntimeMsg::Warning(m) => {
+            views
+                .workspace
+                .toasts
+                .push(m.clone(), ToastTone::Warn, Instant::now());
             state.record_warning(m, now_unix());
             ctx.schedule_reload();
         }

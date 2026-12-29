@@ -25,17 +25,27 @@ use super::files::{self, FilesViewState};
 use super::folders::{self, FoldersViewState};
 use super::onboarding::{self, OnboardingChannel, OnboardingState};
 use super::onboarding_port::RenderClock;
-use super::settings::{self, SettingsViewState, TechnicalPaths};
+use super::quick_look::{self, QuickLookContent};
+use super::settings::{SettingsViewState, TechnicalPaths};
+use super::settings_macos::{self, MacSettingsTab};
+use super::spotlight;
 use super::state::{ActiveScreen, AppState, FileRow, FileStatusKind};
 use super::theme::{ThemeTokens, detect_term_profile};
+use super::workspace::{self, WorkspaceState};
 
 pub struct UiViews {
     pub onboarding: OnboardingState,
+    pub workspace: WorkspaceState,
     pub files: FilesViewState,
     pub folders: FoldersViewState,
     pub add_folder: AddFolderState,
     pub activity: activity::ActivityViewState,
     pub settings: SettingsViewState,
+    pub mac_settings_tab: MacSettingsTab,
+    pub quick_look: Option<(usize, QuickLookContent)>,
+    pub spotlight_open: bool,
+    pub spotlight_query: String,
+    pub spotlight_sel: usize,
 }
 
 impl UiViews {
@@ -44,11 +54,17 @@ impl UiViews {
         settings_view.tech = tech;
         Self {
             onboarding: OnboardingState::new(),
+            workspace: WorkspaceState::new(),
             files: FilesViewState::default(),
             folders: FoldersViewState::new(),
             add_folder: AddFolderState::from_preferences(&state.preferences),
             activity: activity::ActivityViewState::new(),
             settings: settings_view,
+            mac_settings_tab: MacSettingsTab::General,
+            quick_look: None,
+            spotlight_open: false,
+            spotlight_query: String::new(),
+            spotlight_sel: 0,
         }
     }
 }
@@ -301,7 +317,8 @@ pub fn render_screen(
             onboarding::render(frame, area, &mut views.onboarding, theme, clock);
         }
         ActiveScreen::Files => {
-            files::render(frame, area, state, &mut views.files, theme, hits, now);
+            workspace::render(frame, area, state, &mut views.workspace, theme, now);
+            let _ = files::render;
         }
         ActiveScreen::Folders => {
             folders::render(frame, area, state, &mut views.folders, theme, hits);
@@ -313,8 +330,32 @@ pub fn render_screen(
             activity::render(frame, area, state, &mut views.activity, theme, hits, now);
         }
         ActiveScreen::Settings => {
-            settings::render(frame, area, state, &mut views.settings, theme, hits);
+            settings_macos::render(
+                frame,
+                area,
+                state,
+                views.mac_settings_tab,
+                &views.settings.tech,
+                theme,
+            );
         }
+    }
+    if let Some((idx, ref content)) = views.quick_look
+        && let Some(row) = views.workspace.filtered_files(state).get(idx)
+    {
+        let total = views.workspace.filtered_files(state).len();
+        quick_look::render(frame, area, row, content, idx, total, theme);
+    }
+    if views.spotlight_open {
+        let sp_hits = spotlight::search(state, &views.spotlight_query);
+        spotlight::render(
+            frame,
+            area,
+            &views.spotlight_query,
+            &sp_hits,
+            views.spotlight_sel.min(sp_hits.len().saturating_sub(1)),
+            theme,
+        );
     }
     if state.show_help {
         let w = area.width.saturating_sub(6).clamp(36, 58);

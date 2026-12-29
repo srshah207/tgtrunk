@@ -1,0 +1,174 @@
+//! GOAL: Headless TDD tests for Phase 3 6-tab System Settings and Phase 4 Quick Look / Spotlight.
+//! FLOW: Render Settings tabs, Quick Look capped text/cloud, Spotlight queries -> Assert clean behavior.
+//! INVARIANT: Numeric channel_id appears ONLY inside `Technical Info` tab.
+
+use std::path::PathBuf;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use termprofile::TermProfile;
+use tgtrunk_model::{
+    BindingId, BindingStatus, ChannelId, DeletePolicy, NodeId, RelPath, SyncBinding, SyncMode,
+    UiPreferences,
+};
+
+use super::actions::Action;
+use super::quick_look::{self, QuickLookContent};
+use super::settings::TechnicalPaths;
+use super::settings_macos::{self, MacSettingsTab};
+use super::spotlight;
+use super::state::{AppState, FileRow, FileStatusKind};
+use super::theme::ThemeTokens;
+
+fn theme() -> ThemeTokens {
+    ThemeTokens::from_preferences(&UiPreferences::default(), TermProfile::TrueColor)
+}
+
+fn sample_state() -> AppState {
+    let mut s = AppState::new();
+    let bid = BindingId::new();
+    s.bindings.push(BindingStatus {
+        binding: SyncBinding {
+            binding_id: bid,
+            channel_id: ChannelId::new(-100_999_888),
+            local_root: Some(PathBuf::from(r"D:\Projects\Work")),
+            remote_prefix: None,
+            sync_mode: SyncMode::Mirror,
+            delete_policy: DeletePolicy::KeepRemote,
+            paused: false,
+            created_at: 0,
+        },
+        channel_title: "Work Vault".to_owned(),
+        checkpoint_msg_id: None,
+        pending_jobs: 0,
+        blocked_deletes: 0,
+        index_unavailable: false,
+        active_transfers: 0,
+        synced_count: 1,
+        sync_in_flight: false,
+    });
+    s.file_rows.push(FileRow {
+        node_id: NodeId::new(),
+        binding_id: bid,
+        rel_path: RelPath::parse("notes.md").unwrap(),
+        local_root: PathBuf::from(r"D:\Projects\Work"),
+        name: "notes.md".to_owned(),
+        size: 120,
+        modified_unix: 100,
+        primary_channel_title: "Work Vault".to_owned(),
+        channel_id: ChannelId::new(-100_999_888),
+        other_channels: Vec::new(),
+        status: FileStatusKind::Cloud,
+        msg_id: None,
+        sha256: None,
+        checkpoint_msg_id: None,
+        skip_reason: None,
+    });
+    s
+}
+
+#[test]
+fn mac_settings_tabs_isolate_numeric_ids_to_technical_info_and_persist_login() {
+    let s = sample_state();
+    let tech = TechnicalPaths {
+        data_dir: PathBuf::from(r"C:\data"),
+        db_path: PathBuf::from(r"C:\data\local.db"),
+        log_path: PathBuf::from(r"C:\data\tgtrunk.log"),
+        device_id: None,
+        tdlib_cache_bytes: 1_048_576,
+    };
+    let t = theme();
+    for tab in [
+        MacSettingsTab::General,
+        MacSettingsTab::SyncRules,
+        MacSettingsTab::Account,
+        MacSettingsTab::Appearance,
+        MacSettingsTab::StorageAndLimits,
+    ] {
+        let mut term = Terminal::new(TestBackend::new(100, 26)).expect("term");
+        term.draw(|f| settings_macos::render(f, f.area(), &s, tab, &tech, &t))
+            .expect("draw");
+        let txt: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!txt.contains("-100999888"), "numeric id leaked in {tab:?}");
+    }
+    let mut term = Terminal::new(TestBackend::new(100, 26)).expect("term");
+    term.draw(|f| {
+        settings_macos::render(f, f.area(), &s, MacSettingsTab::TechnicalInfo, &tech, &t)
+    })
+    .expect("draw");
+    let tech_txt: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(tech_txt.contains("-100999888") && tech_txt.contains("local.db"));
+
+    // Pressing 'l' in General toggles start_at_login preference immediately.
+    let mut tab = MacSettingsTab::General;
+    let act = settings_macos::handle_key(
+        KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE),
+        &s,
+        &mut tab,
+    );
+    assert!(
+        matches!(act, Some(Action::UpdatePreferences(p)) if p.start_at_login != s.preferences.start_at_login)
+    );
+}
+
+#[test]
+fn quick_look_cloud_and_spotlight_search_return_clean_results() {
+    let s = sample_state();
+    let t = theme();
+    assert_eq!(
+        quick_look::load_preview_content(&s.file_rows[0]),
+        QuickLookContent::CloudOnly
+    );
+    let mut term = Terminal::new(TestBackend::new(100, 28)).expect("term");
+    term.draw(|f| {
+        quick_look::render(
+            f,
+            f.area(),
+            &s.file_rows[0],
+            &QuickLookContent::CloudOnly,
+            0,
+            1,
+            &t,
+        )
+    })
+    .expect("draw");
+    let ql: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(ql.contains("notes.md") && ql.contains("Telegram only"));
+
+    let hits = spotlight::search(&s, "work");
+    assert!(
+        hits.iter()
+            .any(|h| h.group == "CHANNELS" && h.label == "# Work Vault")
+    );
+    let mut term2 = Terminal::new(TestBackend::new(100, 28)).expect("term");
+    term2
+        .draw(|f| spotlight::render(f, f.area(), "work", &hits, 0, &t))
+        .expect("draw");
+    let sp: String = term2
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(sp.contains("Spotlight") && sp.contains("Work Vault") && !sp.contains("-100999888"));
+}

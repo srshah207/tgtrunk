@@ -10,6 +10,7 @@ mod backend_tasks;
 pub mod brand;
 mod clipboard;
 mod dispatch;
+pub mod file_table;
 pub mod files;
 pub mod first_sync;
 mod first_sync_overlays;
@@ -20,11 +21,14 @@ mod messages;
 pub mod onboarding;
 mod onboarding_port;
 mod onboarding_render;
-mod preview;
+pub mod preview;
+pub mod quick_look;
 mod runtime;
 pub mod settings;
+pub mod settings_macos;
 mod settings_panels;
 pub mod shell;
+pub mod spotlight;
 pub mod state;
 #[cfg(test)]
 mod test_first_sync;
@@ -42,8 +46,16 @@ mod test_runtime;
 mod test_screens_late;
 #[cfg(test)]
 mod test_settings;
+#[cfg(test)]
+mod test_settings_macos;
+#[cfg(test)]
+mod test_workspace;
 pub mod theme;
+pub mod toast;
 pub mod widgets;
+pub mod workspace;
+mod workspace_overlays;
+mod workspace_render;
 
 use std::future::poll_fn;
 use std::io::{self, IsTerminal};
@@ -267,7 +279,7 @@ pub async fn run_tui_live(
         tdlib_cache_bytes: 0,
     };
     let mut views = UiViews::new(&state, tech);
-    // Sync to `UiPreferences::start_at_login` once `m25-background-daemon` merges.
+    views.onboarding.autostart.checked = state.preferences.start_at_login;
     let theme = ThemeTokens::from_preferences(&state.preferences, detect_term_profile());
     let mut ctx = LiveContext {
         data_dir: data_dir.to_path_buf(),
@@ -331,7 +343,10 @@ pub async fn run_tui_live(
         tokio::select! {
             () = cancel.cancelled() => break,
             Some(msg) = msg_rx.recv() => apply_runtime_msg(msg, &mut state, &mut views, &mut ctx),
-            _ = status_tick.tick() => dispatch_action(Action::Tick, &mut state, &mut views, &mut ctx).await,
+            _ = status_tick.tick() => {
+                views.workspace.toasts.prune_expired(Instant::now());
+                dispatch_action(Action::Tick, &mut state, &mut views, &mut ctx).await;
+            }
             _ = spinner_tick.tick(), if views.onboarding.is_animating() => {
                 views.onboarding.tick_throbber();
             }
@@ -356,7 +371,11 @@ pub async fn run_tui_live(
                                 }
                             }
                             Event::Mouse(m) => {
-                                if let Some(act) = handle_pointer_click(m, &hits) {
+                                let consumed = state.screen == ActiveScreen::Files
+                                    && views.workspace.toasts.handle_mouse(m);
+                                if !consumed
+                                    && let Some(act) = handle_pointer_click(m, &hits)
+                                {
                                     dispatch_action(act, &mut state, &mut views, &mut ctx).await;
                                 }
                             }
