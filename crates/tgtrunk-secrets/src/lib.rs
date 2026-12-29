@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 pub const KEY_API_ID: &str = "api_id";
 /// Canonical secret key name for the Telegram API hash.
 pub const KEY_API_HASH: &str = "api_hash";
-/// Canonical secret key name for the local TDLib database encryption key.
+/// Canonical secret key name for the local `TDLib` database encryption key.
 pub const KEY_TDLIB_DB_KEY: &str = "tdlib_db_key";
 
 /// OS keychain-backed [`SecretStore`] using `keyring` on desktop targets.
@@ -121,6 +121,10 @@ fn describe_keyring_error(err: &keyring::Error) -> String {
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "used directly in Result::map_err callbacks"
+)]
 fn map_keyring_error(operation: &str, key: &str, err: keyring::Error) -> TgTrunkError {
     TgTrunkError::SecretStore(format!(
         "{operation} failed for key '{key}': {}",

@@ -2,7 +2,19 @@
 all-features = false
 
 [advisories]
-ignore = []
+# Flag unmaintained direct dependencies without blocking on transitive deps (loro, rat-widget, keyring).
+unmaintained = "workspace"
+ignore = [
+  # Build-dep-only zip 8.6.0 inside tdlib-rs 1.4.0 (runtime TgTrunk uses zip 9.10.1); remove once tdlib-rs bumps zip.
+  "RUSTSEC-2026-0367",
+  "RUSTSEC-2026-0368",
+  "RUSTSEC-2026-0369",
+  "RUSTSEC-2026-0429",
+  "RUSTSEC-2026-0545",
+  "RUSTSEC-2026-0546",
+  "RUSTSEC-2026-0547",
+  "RUSTSEC-2026-0548",
+]
 
 [licenses]
 unused-allowed-license = "allow"

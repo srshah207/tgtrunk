@@ -270,17 +270,15 @@ where
         let mut statuses = Vec::with_capacity(bindings.len());
         for binding in bindings {
             let channel = channels.get(&binding.channel_id);
-            let channel_title = channel
-                .map(|c| c.title.clone())
-                .unwrap_or_else(|| UNTITLED_CHANNEL_TITLE.to_owned());
+            let channel_title =
+                channel.map_or_else(|| UNTITLED_CHANNEL_TITLE.to_owned(), |c| c.title.clone());
             let checkpoint_msg_id = channel.and_then(|c| c.checkpoint_msg_id);
             let binding_store = self.workspace_store.binding_store(binding.binding_id);
             let pending_jobs = binding_store.list_pending_jobs()?.len();
             let synced_count = binding_store.list_synced_files()?.len();
             let (blocked_deletes, index_unavailable, sync_in_flight, active_transfers) = runtimes
                 .get(&binding.binding_id)
-                .map(|rt| rt.engine.live_status())
-                .unwrap_or((0, false, false, 0));
+                .map_or((0, false, false, 0), |rt| rt.engine.live_status());
             statuses.push(BindingStatus {
                 binding,
                 channel_title,
@@ -604,8 +602,7 @@ where
         };
         runtimes
             .get(&binding_id)
-            .map(|rt| rt.engine.list_blocked_delete_paths())
-            .unwrap_or_default()
+            .map_or_default(|rt| rt.engine.list_blocked_delete_paths())
     }
 
     pub async fn account_info(&self) -> Result<AccountInfo, TgTrunkError> {

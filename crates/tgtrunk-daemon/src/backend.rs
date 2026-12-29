@@ -68,7 +68,7 @@ struct RuntimeState {
     active_transfers: usize,
 }
 
-/// Single-process owner coordinating TDLib, SQLite, autostart, virtual mount, and IPC fan-out.
+/// Single-process owner coordinating `TDLib`, SQLite, autostart, virtual mount, and IPC fan-out.
 #[derive(Clone)]
 pub struct CoordinatorDaemonBackend {
     data_dir: PathBuf,
@@ -165,7 +165,7 @@ impl CoordinatorDaemonBackend {
         Ok(())
     }
 
-    /// Starts TDLib automatically when API credentials already exist in the OS keychain.
+    /// Starts `TDLib` automatically when API credentials already exist in the OS keychain.
     pub async fn bootstrap(self: &Arc<Self>) {
         let secrets = KeyringSecretStore::new(KEYRING_SERVICE);
         let has_creds = secrets.get(KEY_API_ID).ok().flatten().is_some()
@@ -181,7 +181,7 @@ impl CoordinatorDaemonBackend {
         }
     }
 
-    /// Cancels active watchers, awaits teardown, and closes TDLib before releasing `tgtrunkd.lock`.
+    /// Cancels active watchers, awaits teardown, and closes `TDLib` before releasing `tgtrunkd.lock`.
     pub async fn stop_services(&self) {
         let _guard = self.lifecycle_lock.lock().await;
         let (wc, wt, tr) = {
@@ -497,8 +497,7 @@ impl CoordinatorDaemonBackend {
             out.push(tgtrunk_model::BindingStatus {
                 checkpoint_msg_id: ch.and_then(|c| c.checkpoint_msg_id),
                 channel_title: ch
-                    .map(|c| c.title.clone())
-                    .unwrap_or_else(|| "Untitled channel".to_owned()),
+                    .map_or_else(|| "Untitled channel".to_owned(), |c| c.title.clone()),
                 pending_jobs: store.list_pending_jobs()?.len(),
                 blocked_deletes: 0,
                 index_unavailable: false,
@@ -631,7 +630,7 @@ impl CoordinatorDaemonBackend {
     fn list_cached_files_page(
         &self,
         binding_id: BindingId,
-        cursor: Option<String>,
+        cursor: Option<&str>,
         limit: u32,
     ) -> Result<CachedFilePage, TgTrunkError> {
         let Some(binding) = self.ws.get_binding(binding_id)? else {
@@ -645,7 +644,6 @@ impl CoordinatorDaemonBackend {
         let files = store.list_synced_files()?;
         let page_size = usize::try_from(limit.clamp(1, 1000)).unwrap_or(500);
         let start = cursor
-            .as_deref()
             .and_then(|raw| raw.parse::<usize>().ok())
             .unwrap_or(0)
             .min(files.len());
@@ -675,6 +673,10 @@ impl CoordinatorDaemonBackend {
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "ergonomic helper called with both owned errors and &str literals"
+)]
 fn err_reply(err: impl ToString) -> DaemonResponse {
     DaemonResponse::Error {
         message: err.to_string(),
@@ -746,7 +748,7 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
             } => {
                 let backend = self.clone();
                 match run_blocking(move || {
-                    backend.list_cached_files_page(binding_id, cursor, limit)
+                    backend.list_cached_files_page(binding_id, cursor.as_deref(), limit)
                 })
                 .await
                 {
@@ -760,8 +762,7 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
                     let mut binding_ids: Vec<BindingId> = backend
                         .ws
                         .list_bindings()
-                        .map(|list| list.into_iter().map(|b| b.binding_id).collect())
-                        .unwrap_or_default();
+                        .map_or_default(|list| list.into_iter().map(|b| b.binding_id).collect());
                     if let Ok(mount_list) = backend.ws.list_mount_only_bindings() {
                         binding_ids.extend(mount_list.into_iter().map(|b| b.binding_id));
                     }

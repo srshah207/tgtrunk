@@ -1,4 +1,4 @@
-//! TDLib `Transport` adapter backed by `tdlib-rs` with canonical staging-cache cleanup.
+//! `TDLib` `Transport` adapter backed by `tdlib-rs` with canonical staging-cache cleanup.
 
 pub mod client;
 

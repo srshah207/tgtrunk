@@ -85,7 +85,7 @@ fn mk_binding(
     BindingStatus {
         binding: SyncBinding {
             binding_id: BindingId::new(),
-            channel_id: ChannelId::new(-1006062023612),
+            channel_id: ChannelId::new(-1_006_062_023_612),
             local_root: Some(PathBuf::from(root)),
             remote_prefix: None,
             sync_mode: mode,
@@ -127,7 +127,7 @@ fn onboarding_steps_validation_and_browser_shortcut() {
                 &mut ui,
                 &t,
                 super::onboarding_port::RenderClock::default(),
-            )
+            );
         });
         assert!(
             out.contains("my.telegram.org") && out.contains("16/32") && out.contains("Continue"),
@@ -166,21 +166,21 @@ fn files_screen_dedups_peek_hittest_cloud_relpath_and_airy_drawer() {
     state.file_rows = vec![
         mk_row(
             "Personal",
-            -1006062023612,
+            -1_006_062_023_612,
             r"D:\Photos",
             "Trips/beach.jpg",
             FileStatusKind::Synced,
         ),
         mk_row(
             "Family",
-            -1009999888877,
+            -1_009_999_888_877,
             r"D:\Photos",
             "Trips/beach.jpg",
             FileStatusKind::Synced,
         ),
         mk_row(
             "Work",
-            -1006062023612,
+            -1_006_062_023_612,
             "",
             "Archive/plan.pdf",
             FileStatusKind::Cloud,
@@ -188,7 +188,7 @@ fn files_screen_dedups_peek_hittest_cloud_relpath_and_airy_drawer() {
     ];
     for (w, h) in [(80, 24), (120, 36)] {
         let (out, hits) = render_text(w, h, |f, h| {
-            files::render(f, f.area(), &state, &mut view, &t, h, 1_120)
+            files::render(f, f.area(), &state, &mut view, &t, h, 1_120);
         });
         for s in [
             "TgTrunk",
@@ -208,7 +208,7 @@ fn files_screen_dedups_peek_hittest_cloud_relpath_and_airy_drawer() {
     }
     state.selected_file = 1;
     let (cloud_out, _) = render_text(80, 24, |f, h| {
-        files::render(f, f.area(), &state, &mut view, &t, h, 1_120)
+        files::render(f, f.area(), &state, &mut view, &t, h, 1_120);
     });
     assert!(cloud_out.contains("[d] Download"));
     let i_key = KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE);
@@ -221,7 +221,7 @@ fn files_screen_dedups_peek_hittest_cloud_relpath_and_airy_drawer() {
     let sha_hex = "a".repeat(64);
     for (w, h, theme) in [(80, 24, &t), (120, 36, &airy)] {
         let (lines, _) = buffer_lines(w, h, |f, h| {
-            files::render(f, f.area(), &state, &mut view, theme, h, 1_120)
+            files::render(f, f.area(), &state, &mut view, theme, h, 1_120);
         });
         let joined: String = lines
             .iter()
@@ -261,7 +261,7 @@ fn folders_tree_selection_rules_actions_confirm_and_airy_disclosure() {
     let mut view = folders::FoldersViewState::new();
     for (w, h) in [(80, 24), (120, 36)] {
         let (out, _) = render_text(w, h, |f, hits| {
-            folders::render(f, f.area(), &state, &mut view, &t, hits)
+            folders::render(f, f.area(), &state, &mut view, &t, hits);
         });
         for s in [
             "Folders",
@@ -286,7 +286,7 @@ fn folders_tree_selection_rules_actions_confirm_and_airy_disclosure() {
     ));
     state.folder_group_by = FolderGroupBy::ByChannel;
     let (flipped, _) = render_text(80, 24, |f, hits| {
-        folders::render(f, f.area(), &state, &mut view, &t, hits)
+        folders::render(f, f.area(), &state, &mut view, &t, hits);
     });
     assert!(flipped.contains("By folder"));
 
@@ -297,7 +297,7 @@ fn folders_tree_selection_rules_actions_confirm_and_airy_disclosure() {
     let personal_group = vec!["group:Personal".to_owned()];
     assert!(view.tree_state.close(&personal_group));
     render_text(80, 24, |f, hits| {
-        folders::render(f, f.area(), &state, &mut view, &t, hits)
+        folders::render(f, f.area(), &state, &mut view, &t, hits);
     });
     assert!(
         !view.tree_state.opened().contains(&personal_group),
@@ -321,7 +321,7 @@ fn folders_tree_selection_rules_actions_confirm_and_airy_disclosure() {
     let airy = airy_theme();
     for (w, h, theme) in [(80, 24, &t), (120, 36, &airy)] {
         let (rules_out, _) = render_text(w, h, |f, hits| {
-            folders::render(f, f.area(), &state, &mut view, theme, hits)
+            folders::render(f, f.area(), &state, &mut view, theme, hits);
         });
         assert!(
             rules_out.contains("4 previously removed files stay kept in Telegram")
@@ -334,7 +334,7 @@ fn folders_tree_selection_rules_actions_confirm_and_airy_disclosure() {
     folders::handle_key(k('x'), &mut state, &mut view);
     for (w, h) in [(80, 24), (120, 36)] {
         let (modal, _) = render_text(w, h, |f, hits| {
-            folders::render(f, f.area(), &state, &mut view, &t, hits)
+            folders::render(f, f.area(), &state, &mut view, &t, hits);
         });
         assert!(
             modal.contains("Local files and Telegram messages stay untouched")

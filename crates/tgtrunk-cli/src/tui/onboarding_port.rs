@@ -20,7 +20,7 @@ pub enum ViewLoadState {
     Loading,
 }
 
-/// Delivery channel reported by TDLib `AuthorizationState::WaitCode`.
+/// Delivery channel reported by `TDLib` `AuthorizationState::WaitCode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CodeDeliveryKind {
     #[default]
@@ -32,7 +32,7 @@ pub enum CodeDeliveryKind {
     Unknown,
 }
 
-/// Structured resend & delivery info from TDLib `WaitCode` (never holds OTP values).
+/// Structured resend & delivery info from `TDLib` `WaitCode` (never holds OTP values).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WaitCodeMeta {
     pub delivery: CodeDeliveryKind,
@@ -63,7 +63,7 @@ pub enum PreviewStatus {
     Ready(DryRunPreview),
 }
 
-/// Typed user intents emitted by Screen 1 (`Onboarding`) without calling TDLib or SQLite.
+/// Typed user intents emitted by Screen 1 (`Onboarding`) without calling `TDLib` or SQLite.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OnboardingIntent {
     Quit,

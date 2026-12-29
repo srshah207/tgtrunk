@@ -176,7 +176,7 @@ fn grace_period_gc_requires_two_dominating_snapshots_and_age_threshold() {
         GcCandidate {
             msg_id: MessageId::new(10),
             created_unix: 1_000,
-            vv: s1_vv.clone(),
+            vv: s1_vv,
         },
         GcCandidate {
             msg_id: MessageId::new(11),
@@ -191,14 +191,14 @@ fn grace_period_gc_requires_two_dominating_snapshots_and_age_threshold() {
     };
 
     // Too young: even with 2 dominating snapshots, grace period blocks deletion.
-    assert!(
+    assert_eq!(
         select_gc_deletions(
             &snapshots,
             &candidates,
             1_000 + SNAPSHOT_GC_GRACE_SECS - 1,
             dominates
-        )
-        .is_empty()
+        ),
+        [] as [tgtrunk_model::MessageId; 0]
     );
 
     // Old enough: deletes strictly dominated msg 10, preserves concurrent msg 11.
@@ -211,14 +211,14 @@ fn grace_period_gc_requires_two_dominating_snapshots_and_age_threshold() {
     assert_eq!(del, vec![MessageId::new(10)]);
 
     // Only 1 dominating snapshot: blocks deletion.
-    assert!(
+    assert_eq!(
         select_gc_deletions(
             &snapshots[..2],
             &candidates,
             1_000 + SNAPSHOT_GC_GRACE_SECS + 100,
             dominates
-        )
-        .is_empty()
+        ),
+        [] as [tgtrunk_model::MessageId; 0]
     );
 }
 

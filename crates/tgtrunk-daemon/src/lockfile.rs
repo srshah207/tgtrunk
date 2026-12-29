@@ -14,7 +14,7 @@ pub enum AcquireOutcome {
     AlreadyRunning(DaemonHandshake),
 }
 
-/// Held exclusive file lock ensuring only one `tgtrunkd` owns TDLib and `local.db`.
+/// Held exclusive file lock ensuring only one `tgtrunkd` owns `TDLib` and `local.db`.
 #[derive(Debug)]
 pub struct DaemonLock {
     _file: File,

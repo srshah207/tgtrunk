@@ -76,8 +76,7 @@ impl MetadataStore for LoroMetadataStore {
 
     fn version_vector(&self) -> Vec<u8> {
         self.lock_state()
-            .map(|state| state.doc.oplog_vv().encode())
-            .unwrap_or_default()
+            .map_or_default(|state| state.doc.oplog_vv().encode())
     }
 
     fn vv_strictly_dominates(

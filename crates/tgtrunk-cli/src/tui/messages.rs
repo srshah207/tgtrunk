@@ -195,7 +195,7 @@ pub fn apply_runtime_msg(
             ctx.schedule_reload();
         }
         RuntimeMsg::UpdateChecked(Ok(Some(r))) => {
-            state.update_state = UpdateViewState::Available(r)
+            state.update_state = UpdateViewState::Available(r);
         }
         RuntimeMsg::UpdateChecked(Ok(None)) => state.update_state = UpdateViewState::Idle,
         RuntimeMsg::UpdateChecked(Err(e)) => state.update_state = UpdateViewState::Error(e),
@@ -344,7 +344,7 @@ fn map_code_type(kind: &tgtrunk_transport_tdlib::AuthenticationCodeType) -> Code
 }
 
 fn mask_phone(raw: &str) -> Option<String> {
-    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
     if digits.len() < 4 {
         return None;
     }

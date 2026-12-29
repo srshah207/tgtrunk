@@ -39,7 +39,7 @@ pub fn handle_key(key: KeyEvent, state: &AppState, ws: &mut WorkspaceState) -> O
             None
         }
         KeyCode::Char(',') if ctrl => Some(Action::OpenSettings(SettingsCategory::Updates)),
-        KeyCode::Char('m') | KeyCode::Char('.') if !ctrl => {
+        KeyCode::Char('m' | '.') if !ctrl => {
             ws.menu_idx = 0;
             ws.menu_anchor = None;
             ws.menu_target_row = Some(ws.selected_row);
@@ -55,7 +55,7 @@ pub fn handle_key(key: KeyEvent, state: &AppState, ws: &mut WorkspaceState) -> O
             };
             None
         }
-        KeyCode::Char('r') | KeyCode::Char('R') if !ctrl => Some(Action::TriggerSyncAll),
+        KeyCode::Char('r' | 'R') if !ctrl => Some(Action::TriggerSyncAll),
         KeyCode::Char('a') if !ctrl => Some(Action::OpenAddSyncSheet),
         KeyCode::Char('o') if ctrl => {
             let rows = ws.filtered_files(state);
@@ -221,17 +221,13 @@ fn handle_left_click(
             ws.technical_expanded = !ws.technical_expanded;
             None
         }
-        HomeHitTarget::Backdrop => {
+        HomeHitTarget::Backdrop | HomeHitTarget::ConfirmRemoveCancel => {
             ws.overlay = WorkspaceOverlay::None;
             None
         }
         HomeHitTarget::ContextMenuItem(idx) => {
             ws.overlay = WorkspaceOverlay::None;
             execute_context_item(idx, state, ws)
-        }
-        HomeHitTarget::ConfirmRemoveCancel => {
-            ws.overlay = WorkspaceOverlay::None;
-            None
         }
         HomeHitTarget::ConfirmRemoveConfirm(bid) => {
             ws.overlay = WorkspaceOverlay::None;
@@ -250,8 +246,10 @@ fn handle_right_click(mouse: MouseEvent, target: Option<HomeHitTarget>, ws: &mut
             ws.menu_target_binding = None;
             ws.overlay = WorkspaceOverlay::ContextMenu;
         }
-        Some(HomeHitTarget::SidebarScope(WorkspaceScope::Folder(bid)))
-        | Some(HomeHitTarget::FolderCard(bid)) => {
+        Some(
+            HomeHitTarget::SidebarScope(WorkspaceScope::Folder(bid))
+            | HomeHitTarget::FolderCard(bid),
+        ) => {
             ws.menu_idx = 0;
             ws.menu_anchor = Some((mouse.column, mouse.row));
             ws.menu_target_row = None;

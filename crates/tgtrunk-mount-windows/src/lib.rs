@@ -101,6 +101,10 @@ mod imp {
         }
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "used directly in Result::map_err callbacks"
+    )]
     fn map_hydration_err(err: TgTrunkError) -> CloudErrorKind {
         match err {
             TgTrunkError::NotFound(_) => CloudErrorKind::InvalidRequest,

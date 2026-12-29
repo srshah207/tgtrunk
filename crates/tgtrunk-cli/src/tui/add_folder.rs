@@ -189,7 +189,7 @@ pub fn handle_key(key: KeyEvent, ui: &mut AddFolderState, t: &ThemeTokens) -> Op
         KeyCode::Esc => return Some(Action::Back),
         KeyCode::Tab | KeyCode::Down => ui.focused = FIELDS[(idx + 1) % FIELDS.len()],
         KeyCode::BackTab | KeyCode::Up => {
-            ui.focused = FIELDS[(idx + FIELDS.len() - 1) % FIELDS.len()]
+            ui.focused = FIELDS[(idx + FIELDS.len() - 1) % FIELDS.len()];
         }
         _ => match ui.focused {
             AddFolderField::ComputerFolder if key.code == KeyCode::Enter => ui.open_explorer(t),

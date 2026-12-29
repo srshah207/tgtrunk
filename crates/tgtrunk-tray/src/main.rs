@@ -128,7 +128,7 @@ mod desktop {
 
     fn connect_with_retry(
         rt: &tokio::runtime::Runtime,
-        endpoint: tgtrunk_ipc::IpcEndpoint,
+        endpoint: &tgtrunk_ipc::IpcEndpoint,
     ) -> Result<IpcDaemonClient> {
         let mut last_err = None;
         for attempt in 0..5 {
@@ -157,7 +157,7 @@ mod desktop {
             .build()
             .context("failed to start tray async runtime")?;
         let endpoint = resolve_ipc_endpoint(&data_dir()?)?;
-        let client = connect_with_retry(&rt, endpoint)?;
+        let client = connect_with_retry(&rt, &endpoint)?;
 
         let status = rt.block_on(client.status())?;
         let mut current_model = build_tray_menu_model(&status);
@@ -172,7 +172,7 @@ mod desktop {
             .context("failed to create OS tray icon")?;
 
         let menu_rx = MenuEvent::receiver();
-        let mut last_refresh = std::time::Instant::now();
+        let mut last_refresh = Some(std::time::Instant::now());
 
         loop {
             if let Ok(event) = menu_rx.recv_timeout(POLL_INTERVAL)
@@ -180,7 +180,7 @@ mod desktop {
             {
                 match rt.block_on(execute_menu_action(&client, action)) {
                     Ok(res) if res.should_exit_tray => break,
-                    Ok(_) => last_refresh = std::time::Instant::now() - REFRESH_INTERVAL,
+                    Ok(_) => last_refresh = None,
                     Err(err) => {
                         handles
                             .autostart_item
@@ -190,8 +190,8 @@ mod desktop {
                 }
             }
 
-            if last_refresh.elapsed() >= REFRESH_INTERVAL {
-                last_refresh = std::time::Instant::now();
+            if last_refresh.is_none_or(|t| t.elapsed() >= REFRESH_INTERVAL) {
+                last_refresh = Some(std::time::Instant::now());
                 match rt.block_on(client.status()) {
                     Ok(next_status) => {
                         let next_model = build_tray_menu_model(&next_status);

@@ -30,7 +30,7 @@ fn icon_state_maps_all_four_visual_states() {
 
     let syncing = build_tray_menu_model(&status(DaemonHealth::Syncing, 0, 2));
     assert_eq!(syncing.icon_state, TrayIconState::Syncing);
-    assert!(syncing.status_line.contains("2"));
+    assert!(syncing.status_line.contains('2'));
 
     let paused = build_tray_menu_model(&status(DaemonHealth::Paused, 0, 0));
     assert_eq!(paused.icon_state, TrayIconState::Paused);

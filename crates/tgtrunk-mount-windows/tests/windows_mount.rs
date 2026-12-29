@@ -39,7 +39,10 @@ fn desktop_ini_is_written_only_at_mount_root_never_subfolders() {
 #[test]
 fn hkcu_context_menu_targets_current_user_only_without_admin_or_paid_cert() {
     let entries = build_hkcu_open_menu_entries(Path::new(r"C:\Apps\TgTrunk\tgtrunk.exe"));
-    assert!(!entries.is_empty());
+    assert_ne!(
+        entries,
+        [] as [(std::string::String, std::string::String); 0]
+    );
     for (key, _) in &entries {
         assert!(
             key.starts_with(r"HKCU\Software\Classes\"),

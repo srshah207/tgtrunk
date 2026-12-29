@@ -24,6 +24,6 @@ Before writing a helper, check whether one of these mature crates already solves
 ## Deep Modules & Code Hygiene
 - Expose small, capability-oriented interfaces; keep implementation details crate-private.
 - Return `TgTrunkError` from library crates; reserve `anyhow::Result` for binary entrypoints (`tgtrunk-cli`, `tgtrunk-daemon`).
-- Build caching & static analysis: `.cargo/config.toml` (`lld` on Windows GNU), `rustfmt.toml`, `clippy.toml`, `[workspace.lints]`, `deny.toml` (`.github/workflows/ci.yml`), and `.github/workflows/analyzers.yml` (`cargo-udeps`, `cargo-semver-checks`, `cargo-bloat`, `cargo-geiger`).
+- Build caching & static analysis: `.cargo/config.toml` (`lld` on Windows GNU), `rustfmt.toml`, `clippy.toml`, `[workspace.lints]`, `taplo.toml`, `_typos.toml`, `deny.toml` (`.github/workflows/ci.yml`), `.github/workflows/analyzers.yml` (`cargo-udeps`, `cargo-semver-checks`, `cargo-bloat`, `cargo-geiger`), and local `ub-mode` gates (`crapper`, `dryer`, `mutator`, pinned to `tree-sitter-language-pack<2`).
 - Never hardcode or commit `api_id`, `api_hash`, TDLib DB keys, `*.db`, `*.db-wal`, `*.db-shm`, or `.env`.
 - Never encrypt, compress, wrap, or split synced user files.

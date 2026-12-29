@@ -34,7 +34,7 @@ fn settings_appearance_swatches_updates_account_signout_and_technical_isolation(
     };
     state
         .bindings
-        .push(mk_binding("Personal", r"D:\Photos", -1006062023612, 0));
+        .push(mk_binding("Personal", r"D:\Photos", -1_006_062_023_612, 0));
     let mut view = settings::SettingsViewState::new();
     let dev_id = DeviceId::new();
     view.tech = settings::TechnicalPaths {
@@ -63,7 +63,7 @@ fn settings_appearance_swatches_updates_account_signout_and_technical_isolation(
     ];
     for (w, h, theme) in [(80, 24, &compact), (80, 24, &airy), (120, 36, &compact)] {
         let (buf, hits) = render_buf(w, h, |f, hits| {
-            settings::render(f, f.area(), &state, &mut view, theme, hits)
+            settings::render(f, f.area(), &state, &mut view, theme, hits);
         });
         let rows: Vec<String> = (0..h)
             .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect())
@@ -87,7 +87,7 @@ fn settings_appearance_swatches_updates_account_signout_and_technical_isolation(
     state.preferences.theme = ThemeBase::Paper;
     let paper = ThemeTokens::from_preferences(&state.preferences, TermProfile::TrueColor);
     let (pbuf, _) = render_buf(80, 24, |f, hits| {
-        settings::render(f, f.area(), &state, &mut view, &paper, hits)
+        settings::render(f, f.area(), &state, &mut view, &paper, hits);
     });
     let mono_fg = (0..24)
         .flat_map(|y| (0..80).map(move |x| (x, y)))
@@ -97,7 +97,7 @@ fn settings_appearance_swatches_updates_account_signout_and_technical_isolation(
 
     let rs = |st: &AppState, vw: &mut settings::SettingsViewState, th: &ThemeTokens| {
         render_text(80, 24, |f, hits| {
-            settings::render(f, f.area(), st, vw, th, hits)
+            settings::render(f, f.area(), st, vw, th, hits);
         })
     };
     state.preferences.accent = ThemeAccent::Sage;

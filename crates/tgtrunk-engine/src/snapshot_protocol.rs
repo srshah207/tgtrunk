@@ -155,7 +155,6 @@ pub(crate) fn plan_recovery_messages<'a>(
     legacy.truncate(1);
     let replay_after = legacy
         .first()
-        .map(|(_, d)| d.base_max_msg_id)
-        .unwrap_or_else(|| MessageId::new(0));
+        .map_or_else(|| MessageId::new(0), |(_, d)| d.base_max_msg_id);
     (legacy, replay_after)
 }

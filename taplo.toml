@@ -1,0 +1,12 @@
+# Align TOML formatting with .editorconfig and rustfmt.toml.
+include = ["**/*.toml"]
+exclude = ["target/**", ".metrics/**"]
+
+[formatting]
+column_width = 100
+indent_string = "  "
+allowed_blank_lines = 1
+trailing_newline = true
+crlf = false
+reorder_keys = false
+reorder_arrays = false

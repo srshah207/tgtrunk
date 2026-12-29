@@ -40,7 +40,10 @@ impl EchoGuard {
 
     /// Marks `path` as actively being written with `expected_sha256`.
     pub fn mark_in_flight(&self, path: &RelPath, expected_sha256: Sha256Hex) {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.insert(
             path.clone(),
             EchoEntry {
@@ -53,7 +56,10 @@ impl EchoGuard {
 
     /// Transitions `path` from in-flight to recently committed so asynchronous watcher events are suppressed.
     pub fn finish(&self, path: &RelPath) {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = guard.get_mut(path) {
             entry.in_flight = false;
             entry.finished_at = Some(Instant::now());
@@ -62,20 +68,29 @@ impl EchoGuard {
 
     /// Clears `path` if a commit aborted before modifying the destination.
     pub fn cancel(&self, path: &RelPath) {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.remove(path);
     }
 
     /// Returns `true` if `path` has an unexpired or in-flight echo-suppression entry.
     pub fn has_active_entry(&self, path: &RelPath) -> bool {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         prune_expired(&mut guard, self.ttl);
         guard.contains_key(path)
     }
 
     /// Returns `true` when `current_sha256` matches a recent or in-flight commit for `path`.
     pub fn should_suppress(&self, path: &RelPath, current_sha256: &Sha256Hex) -> bool {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         prune_expired(&mut guard, self.ttl);
 
         match guard.get(path) {

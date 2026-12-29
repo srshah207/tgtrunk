@@ -242,7 +242,7 @@ async fn list_cached_files_pages_through_all_entries_and_duplicate_bind_is_rejec
         .list_cached_files_page(bid, None, 2)
         .await
         .expect("empty page");
-    assert!(p1.entries.is_empty());
+    assert_eq!(p1.entries, [] as [tgtrunk_model::CachedFileEntry; 0]);
     assert!(p1.next_cursor.is_none());
 
     #[cfg(target_os = "windows")]

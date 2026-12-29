@@ -118,7 +118,7 @@ impl SnapshotCaptionV1 {
         for (key, value) in parse_versioned_kv(raw, SNAPSHOT_HEADER)? {
             match key {
                 "checkpoint_msg_id" => {
-                    checkpoint_msg_id = value.parse::<i64>().ok().map(MessageId::new)
+                    checkpoint_msg_id = value.parse::<i64>().ok().map(MessageId::new);
                 }
                 "device" => device_id = value.parse().ok(),
                 "created" => created_unix = value.parse().ok(),

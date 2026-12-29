@@ -1,6 +1,6 @@
 //! GOAL: Headless TDD tests for Phase 3 6-tab System Settings and Phase 4 Quick Look / Spotlight.
 //! FLOW: Render Settings tabs, Quick Look capped text/cloud, Spotlight queries -> Assert clean behavior.
-//! INVARIANT: Numeric channel_id appears ONLY inside `Technical Info` tab.
+//! INVARIANT: Numeric `channel_id` appears ONLY inside `Technical Info` tab.
 
 use std::path::PathBuf;
 
@@ -95,7 +95,7 @@ fn mac_settings_tabs_isolate_numeric_ids_to_technical_info_and_persist_login() {
             .buffer()
             .content()
             .iter()
-            .map(|c| c.symbol())
+            .map(ratatui::buffer::Cell::symbol)
             .collect();
         assert!(!txt.contains("-100999888"), "numeric id leaked in {tab:?}");
     }
@@ -110,7 +110,7 @@ fn mac_settings_tabs_isolate_numeric_ids_to_technical_info_and_persist_login() {
             &tech,
             &mut hits,
             &t,
-        )
+        );
     })
     .expect("draw");
     let tech_txt: String = term
@@ -118,7 +118,7 @@ fn mac_settings_tabs_isolate_numeric_ids_to_technical_info_and_persist_login() {
         .buffer()
         .content()
         .iter()
-        .map(|c| c.symbol())
+        .map(ratatui::buffer::Cell::symbol)
         .collect();
     assert!(tech_txt.contains("-100999888") && tech_txt.contains("local.db"));
 
@@ -154,7 +154,7 @@ fn quick_look_cloud_and_spotlight_search_return_clean_results() {
             1,
             &mut ql_hits,
             &t,
-        )
+        );
     })
     .expect("draw");
     let ql: String = term
@@ -162,7 +162,7 @@ fn quick_look_cloud_and_spotlight_search_return_clean_results() {
         .buffer()
         .content()
         .iter()
-        .map(|c| c.symbol())
+        .map(ratatui::buffer::Cell::symbol)
         .collect();
     assert!(ql.contains("notes.md") && ql.contains("Telegram only"));
 
@@ -181,7 +181,7 @@ fn quick_look_cloud_and_spotlight_search_return_clean_results() {
         .buffer()
         .content()
         .iter()
-        .map(|c| c.symbol())
+        .map(ratatui::buffer::Cell::symbol)
         .collect();
     assert!(sp.contains("Spotlight") && sp.contains("Work Vault") && !sp.contains("-100999888"));
 }

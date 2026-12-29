@@ -409,7 +409,7 @@ mod tests {
             .buffer()
             .content()
             .iter()
-            .map(|cell| cell.symbol())
+            .map(ratatui::buffer::Cell::symbol)
             .collect();
         assert!(rendered.contains("TgTrunk"));
         assert!(rendered.contains("Files"));

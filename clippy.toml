@@ -1,3 +1,6 @@
 # Allow unwrap/expect inside tests while keeping production code fallible and explicit.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+too-many-arguments-threshold = 7
+too-many-lines-threshold = 120
+cognitive-complexity-threshold = 25

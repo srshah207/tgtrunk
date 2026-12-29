@@ -106,10 +106,10 @@ fn inspect_zip_archive(path: &Path) -> Option<QuickLookContent> {
         if let Ok(entry) = archive.by_index_raw(i) {
             total_uncompressed = total_uncompressed.saturating_add(entry.size());
             if entries.len() < MAX_ZIP_ENTRIES {
-                let name = entry
-                    .name()
-                    .map(|n| n.into_owned())
-                    .unwrap_or_else(|_| "(unreadable name)".to_owned());
+                let name = entry.name().map_or_else(
+                    |_| "(unreadable name)".to_owned(),
+                    std::borrow::Cow::into_owned,
+                );
                 entries.push((name, entry.size()));
             }
         }

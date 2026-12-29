@@ -1,6 +1,6 @@
 //! GOAL: Headless TDD tests for Phase 1 macOS primitives, full-height Setup sidebar, and live QR/resend.
 //! FLOW: Render at 80x24 / 110x32 -> Assert zero corner bleed, flush inputs, sidebar collapse, auth states.
-//! INVARIANT: Zero Instant::now() calls and zero secrets/IDs in rendered output.
+//! INVARIANT: Zero `Instant::now()` calls and zero secrets/IDs in rendered output.
 
 use rat_widget::text_input::TextInputState;
 use ratatui::Terminal;

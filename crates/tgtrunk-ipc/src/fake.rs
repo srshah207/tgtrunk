@@ -61,7 +61,7 @@ impl Default for FakeState {
     }
 }
 
-/// Thread-safe in-memory fake implementing `SyncDaemonClient` without TDLib or OS sockets.
+/// Thread-safe in-memory fake implementing `SyncDaemonClient` without `TDLib` or OS sockets.
 #[derive(Clone)]
 pub struct FakeDaemonClient {
     inner: Arc<RwLock<FakeState>>,

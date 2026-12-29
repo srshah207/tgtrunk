@@ -178,10 +178,9 @@ pub fn transition_hydration(
 
     match (current, event) {
         (S::Cloud | S::Error, E::StartHydrate) => Ok(S::Hydrating),
-        (S::Hydrating, E::FinishHydrate) => Ok(S::Synced),
+        (S::Hydrating, E::FinishHydrate) | (S::PinnedOffline, E::Unpin) => Ok(S::Synced),
         (S::Hydrating, E::FailHydrate) => Ok(S::Error),
         (S::Synced | S::Cloud | S::Error, E::Pin) => Ok(S::PinnedOffline),
-        (S::PinnedOffline, E::Unpin) => Ok(S::Synced),
         (S::Synced | S::Error, E::Dehydrate) => Ok(S::Cloud),
         (S::PinnedOffline, E::Dehydrate) => Err(TgTrunkError::InvalidState(
             "cannot dehydrate a file pinned for offline access".to_owned(),

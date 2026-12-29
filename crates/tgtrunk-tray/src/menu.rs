@@ -72,15 +72,11 @@ pub fn build_tray_menu_model(status: &DaemonStatus) -> TrayMenuModel {
         DaemonHealth::NeedsAuth => "Sign in required".to_owned(),
         DaemonHealth::VersionMismatch => "Restart required after update".to_owned(),
         DaemonHealth::Paused => "All syncing paused".to_owned(),
-        DaemonHealth::Syncing => {
-            if status.active_transfers == 1 {
-                "Syncing 1 file".to_owned()
-            } else if status.active_transfers > 1 {
-                format!("Syncing {} files", status.active_transfers)
-            } else {
-                "Syncing...".to_owned()
-            }
-        }
+        DaemonHealth::Syncing => match status.active_transfers.cmp(&1) {
+            std::cmp::Ordering::Equal => "Syncing 1 file".to_owned(),
+            std::cmp::Ordering::Greater => format!("Syncing {} files", status.active_transfers),
+            std::cmp::Ordering::Less => "Syncing...".to_owned(),
+        },
         DaemonHealth::Running => {
             if status.active_transfers == 1 {
                 "Syncing 1 file".to_owned()

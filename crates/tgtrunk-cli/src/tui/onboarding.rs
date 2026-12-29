@@ -52,7 +52,7 @@ pub struct OnboardingChannel {
     pub title: String,
 }
 
-/// Owns all `rat-widget` component states for Screen 1 without touching TDLib or SQLite.
+/// Owns all `rat-widget` component states for Screen 1 without touching `TDLib` or SQLite.
 #[derive(Debug)]
 pub struct OnboardingState {
     pub step: u8,
@@ -1333,7 +1333,7 @@ impl OnboardingState {
                     self.remove_mapping_at(self.selected_mapping);
                     return None;
                 }
-                KeyCode::Char('a') | KeyCode::Char('A')
+                KeyCode::Char('a' | 'A')
                     if k.modifiers == KeyModifiers::NONE || k.modifiers == KeyModifiers::SHIFT =>
                 {
                     self.open_add_folder_sheet();

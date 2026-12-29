@@ -118,11 +118,11 @@ pub fn handle_mouse(mouse: MouseEvent, sheet: &mut AddSyncSheetState) -> Option<
 fn handle_click(target: AddSyncHitTarget, sheet: &mut AddSyncSheetState) -> Option<AddSyncIntent> {
     match target {
         AddSyncHitTarget::Close | AddSyncHitTarget::Cancel | AddSyncHitTarget::Backdrop => {
-            if sheet.sub_overlay != AddSyncSubOverlay::None {
+            if sheet.sub_overlay == AddSyncSubOverlay::None {
+                Some(AddSyncIntent::Close)
+            } else {
                 sheet.sub_overlay = AddSyncSubOverlay::None;
                 None
-            } else {
-                Some(AddSyncIntent::Close)
             }
         }
         AddSyncHitTarget::FolderInput => {

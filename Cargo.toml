@@ -29,9 +29,35 @@ unused_must_use = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+assert_is_empty = "warn"
+assigning_clones = "warn"
+cast_lossless = "warn"
+clone_on_ref_ptr = "warn"
+comparison_chain = "warn"
 dbg_macro = "warn"
+default_trait_access = "warn"
+doc_markdown = "warn"
+duration_suboptimal_units = "warn"
+format_push_string = "warn"
+if_not_else = "warn"
+items_after_statements = "warn"
+large_stack_arrays = "warn"
+manual_assert_eq = "warn"
+manual_is_variant_and = "warn"
+map_unwrap_or = "warn"
+match_same_arms = "warn"
+missing_fields_in_debug = "warn"
+needless_pass_by_value = "warn"
+redundant_clone = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+single_char_pattern = "warn"
 todo = "warn"
+unchecked_time_subtraction = "warn"
 unimplemented = "warn"
+unnested_or_patterns = "warn"
+unreadable_literal = "warn"
+unwrap_used = "warn"
 
 # Optimize dependencies once in dev builds so tests run fast while workspace edits stay incremental.
 [profile.dev.package."*"]
@@ -73,7 +99,13 @@ relative-path = { version = "1.9", features = ["serde"] }
 rfd = { version = "0.18.0", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }
 rusqlite_migration = "2.9"
-self_update = { version = "1.4.0", default-features = false, features = ["archive-zip", "compression-zip-deflate", "github", "reqwest", "rustls"] }
+self_update = { version = "1.4.0", default-features = false, features = [
+  "archive-zip",
+  "compression-zip-deflate",
+  "github",
+  "reqwest",
+  "rustls",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

@@ -1,5 +1,5 @@
 //! GOAL: Cross-platform native OS folder selection behind a mockable DIP port (`rfd` + fallback).
-//! FLOW: UI emits OpenFolderPicker -> `FolderPickerPort` -> OS Explorer/Finder/Portal -> `FolderPickResult`.
+//! FLOW: UI emits `OpenFolderPicker` -> `FolderPickerPort` -> OS Explorer/Finder/Portal -> `FolderPickResult`.
 //! INVARIANT: Never freezes Windows/Linux TUI loop; gracefully falls back to `ratatui-explorer` when headless.
 
 use std::path::{Path, PathBuf};

@@ -520,8 +520,7 @@ fn render_step2_qr(
         .fg(Color::Rgb(0, 0, 0))
         .bg(Color::Rgb(255, 255, 255));
     let qr_drawn = QrCode::with_error_correction_level(ui.qr_link.as_bytes(), EcLevel::L)
-        .ok()
-        .is_some_and(|code| {
+        .is_ok_and(|code| {
             // `Colors::Normal` with `.fg(Black).bg(White)` renders true black-on-white scannable modules.
             let qr = QrCodeWidget::new(code)
                 .quiet_zone(QuietZone::Disabled)

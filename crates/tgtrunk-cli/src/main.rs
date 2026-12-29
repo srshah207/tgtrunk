@@ -72,7 +72,7 @@ type CliCoordinator = MultiBindingCoordinator<
     about = "Two-way folder sync over a private Telegram channel"
 )]
 struct Cli {
-    /// Restore the previous executable and TDLib bundle from the update backup
+    /// Restore the previous executable and `TDLib` bundle from the update backup
     #[arg(long)]
     rollback: bool,
 
@@ -1343,8 +1343,9 @@ fn bind_folder_in_store(
     }
     let default_delete_policy = store
         .load_ui_preferences()
-        .map(|prefs| prefs.default_delete_policy)
-        .unwrap_or(DeletePolicy::KeepRemote);
+        .map_or(DeletePolicy::KeepRemote, |prefs| {
+            prefs.default_delete_policy
+        });
     let binding = SyncBinding {
         binding_id: BindingId::new(),
         channel_id: channel.channel_id,
@@ -1403,9 +1404,12 @@ fn run_init_command(
         scan.skipped_symlinks.len()
     );
     if over_2gb_count > 0 {
-        preview.push_str(&format!(
-            "\nWarning:  {over_2gb_count} file(s) exceed 2 GiB free limit (skipped unless Premium)"
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut preview,
+            format_args!(
+                "\nWarning:  {over_2gb_count} file(s) exceed 2 GiB free limit (skipped unless Premium)"
+            ),
+        );
     }
     if in_wizard {
         cliclack::note("Sync folder preview", preview)?;
@@ -1560,16 +1564,16 @@ async fn run_watch_command(data_dir: &Path) -> Result<()> {
                 Some(DaemonEvent::Binding(b)) => match b.event {
                     SyncEvent::Started => println!("Sync started"),
                     SyncEvent::Uploaded { rel_path, .. } => {
-                        println!("Uploaded {}", rel_path.as_str())
+                        println!("Uploaded {}", rel_path.as_str());
                     }
                     SyncEvent::Downloaded { rel_path, .. } => {
-                        println!("Downloaded {}", rel_path.as_str())
+                        println!("Downloaded {}", rel_path.as_str());
                     }
                     SyncEvent::Skipped { rel_path, reason } => {
-                        println!("Skipped {} ({reason})", rel_path.as_str())
+                        println!("Skipped {} ({reason})", rel_path.as_str());
                     }
                     SyncEvent::Deleted { rel_path, side } => {
-                        println!("Deleted {} ({side:?})", rel_path.as_str())
+                        println!("Deleted {} ({side:?})", rel_path.as_str());
                     }
                     SyncEvent::Conflict {
                         rel_path,
@@ -1579,16 +1583,16 @@ async fn run_watch_command(data_dir: &Path) -> Result<()> {
                             "Conflict kept both: {} / {}",
                             rel_path.as_str(),
                             conflict_path.as_str()
-                        )
+                        );
                     }
                     SyncEvent::DeleteGuardPaused {
                         count,
                         total_synced,
                     } => {
-                        println!("Deletes paused ({count} of {total_synced} files); review in TUI")
+                        println!("Deletes paused ({count} of {total_synced} files); review in TUI");
                     }
                     SyncEvent::IndexUnavailable { reason } => {
-                        eprintln!("Remote index unavailable: {reason}")
+                        eprintln!("Remote index unavailable: {reason}");
                     }
                     SyncEvent::Error { message } => eprintln!("Sync error: {message}"),
                     SyncEvent::Finished => println!("Sync finished"),
@@ -1675,9 +1679,8 @@ async fn run_status_command(data_dir: &Path) -> Result<()> {
     let mut statuses = Vec::with_capacity(bindings.len());
     for binding in bindings {
         let channel = channels.get(&binding.channel_id);
-        let channel_title = channel
-            .map(|c| c.title.clone())
-            .unwrap_or_else(|| UNTITLED_CHANNEL_TITLE.to_owned());
+        let channel_title =
+            channel.map_or_else(|| UNTITLED_CHANNEL_TITLE.to_owned(), |c| c.title.clone());
         let checkpoint_msg_id = channel.and_then(|c| c.checkpoint_msg_id);
         let binding_store = ws.binding_store(binding.binding_id);
         let pending_jobs = binding_store
@@ -1740,23 +1743,26 @@ fn format_status_lines(statuses: &[BindingStatus]) -> String {
         let checkpoint = status
             .checkpoint_msg_id
             .map_or_else(|| "none".to_owned(), |id| format!("#{id}"));
-        out.push_str(&format!(
-            "channel:      {}{prefix}\n\
-             folder:       {folder}\n\
-             binding_id:   {}\n\
-             mode:         {} ({})\n\
-             paused:       {}\n\
-             checkpoint:   {checkpoint}\n\
-             synced_files: {}\n\
-             pending_jobs: {}\n",
-            status.channel_title,
-            status.binding.binding_id,
-            sync_mode_label(status.binding.sync_mode),
-            delete_policy_label(status.binding.delete_policy),
-            status.binding.paused,
-            status.synced_count,
-            status.pending_jobs
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "channel:      {}{prefix}\n\
+                 folder:       {folder}\n\
+                 binding_id:   {}\n\
+                 mode:         {} ({})\n\
+                 paused:       {}\n\
+                 checkpoint:   {checkpoint}\n\
+                 synced_files: {}\n\
+                 pending_jobs: {}\n",
+                status.channel_title,
+                status.binding.binding_id,
+                sync_mode_label(status.binding.sync_mode),
+                delete_policy_label(status.binding.delete_policy),
+                status.binding.paused,
+                status.synced_count,
+                status.pending_jobs
+            ),
+        );
     }
     out
 }
@@ -1800,8 +1806,10 @@ fn spawn_progress_reporter(
         let bar_style = ProgressStyle::with_template(
             "{msg:.bold} [{bar:24.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec})",
         )
-        .map(|style| style.progress_chars("█░"))
-        .unwrap_or_else(|_| ProgressStyle::default_bar());
+        .map_or_else(
+            |_| ProgressStyle::default_bar(),
+            |style| style.progress_chars("█░"),
+        );
 
         let mut bars: HashMap<(BindingId, String), ProgressBar> = HashMap::new();
 
@@ -2023,7 +2031,10 @@ mod tests {
 
     #[test]
     fn parse_api_credentials_and_phone_validate_user_input() {
-        assert_eq!(parse_api_id(" 12345678 ").expect("valid api id"), 12345678);
+        assert_eq!(
+            parse_api_id(" 12345678 ").expect("valid api id"),
+            12_345_678
+        );
         assert!(parse_api_id("0").is_err());
         assert!(parse_api_id("-5").is_err());
         assert!(parse_api_id("abc").is_err());
@@ -2044,7 +2055,7 @@ mod tests {
         assert!(parse_phone_number("+123").is_err());
         assert!(parse_phone_number("+1555abc4567").is_err());
 
-        assert!(!os_keychain_name().is_empty());
+        assert_ne!(os_keychain_name(), "");
     }
 
     #[test]

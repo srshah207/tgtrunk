@@ -138,6 +138,10 @@ impl IpcDaemonClient {
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "formats unexpected response variants concisely at match arms"
+)]
 fn unexpected(expected: &str, got: DaemonResponse) -> TgTrunkError {
     TgTrunkError::InvalidState(format!("expected {expected}, got {got:?}"))
 }

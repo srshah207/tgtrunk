@@ -888,10 +888,18 @@ fn select_node_id_set_for_binding(
     Ok(set)
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "used directly in Result::map_err callbacks"
+)]
 pub(crate) fn storage_err(err: rusqlite::Error) -> TgTrunkError {
     TgTrunkError::Storage(err.to_string())
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "used directly in Result::map_err callbacks"
+)]
 fn migration_err(err: rusqlite_migration::Error) -> TgTrunkError {
     TgTrunkError::Storage(err.to_string())
 }
@@ -1059,7 +1067,7 @@ mod tests {
             .expect("regular entry exists");
         assert_eq!(by_node, regular);
 
-        let mut updated = regular.clone();
+        let mut updated = regular;
         updated.rel_path = RelPath::parse("docs/README.md").expect("valid path");
         updated.name = "README.md".to_owned();
         updated.msg_id = Some(MessageId::new(99));
@@ -1113,11 +1121,9 @@ mod tests {
         assert_eq!(after_fail[0].last_error.as_deref(), Some("network timeout"));
 
         store.complete_job(job_id).expect("complete job");
-        assert!(
-            store
-                .list_pending_jobs()
-                .expect("list after complete")
-                .is_empty()
+        assert_eq!(
+            store.list_pending_jobs().expect("list after complete"),
+            [] as [tgtrunk_model::QueueJob; 0]
         );
     }
 
@@ -1128,7 +1134,7 @@ mod tests {
 
         let state = AppState {
             device_id: DeviceId::new(),
-            channel_id: Some(ChannelId::new(-1001234567890)),
+            channel_id: Some(ChannelId::new(-1_001_234_567_890)),
             sync_root: Some(PathBuf::from("D:/SyncFolder")),
             checkpoint_msg_id: Some(MessageId::new(500)),
             last_loro_vv: Some(vec![1, 2, 3, 4]),
@@ -1236,7 +1242,7 @@ mod tests {
         store
             .save_app_state(&AppState {
                 device_id: DeviceId::new(),
-                channel_id: Some(ChannelId::new(-100999)),
+                channel_id: Some(ChannelId::new(-100_999)),
                 sync_root: Some(PathBuf::from("D:/Real")),
                 checkpoint_msg_id: None,
                 last_loro_vv: None,

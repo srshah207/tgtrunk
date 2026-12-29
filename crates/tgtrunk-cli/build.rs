@@ -82,17 +82,17 @@ fn find_newest_tdlib_bin_dir(build_dir: &Path) -> Option<PathBuf> {
         if name == "tdlib-rs" {
             if let Ok(hashes) = fs::read_dir(&path) {
                 for hash_entry in hashes.flatten() {
-                    record_if_tdlib_bin(&mut best, hash_entry.path());
+                    record_if_tdlib_bin(&mut best, &hash_entry.path());
                 }
             }
         } else if name.starts_with("tdlib-rs-") {
-            record_if_tdlib_bin(&mut best, path);
+            record_if_tdlib_bin(&mut best, &path);
         }
     }
     best.map(|(_, path)| path)
 }
 
-fn record_if_tdlib_bin(best: &mut Option<(SystemTime, PathBuf)>, hash_dir: PathBuf) {
+fn record_if_tdlib_bin(best: &mut Option<(SystemTime, PathBuf)>, hash_dir: &Path) {
     let bin_dir = hash_dir.join("out").join("tdlib").join("bin");
     let tdjson = bin_dir.join("tdjson.dll");
     let Ok(meta) = fs::metadata(&tdjson) else {

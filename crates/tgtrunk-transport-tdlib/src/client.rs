@@ -83,7 +83,7 @@ const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 const TDLIB_RECV_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
-/// Configuration needed to start a TDLib client session without embedding secrets in code.
+/// Configuration needed to start a `TDLib` client session without embedding secrets in code.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TdlibConfig {
     pub api_id: i32,
@@ -100,7 +100,7 @@ impl fmt::Debug for TdlibConfig {
             .field("api_id", &self.api_id)
             .field("db_dir", &self.db_dir)
             .field("files_dir", &self.files_dir)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -121,7 +121,7 @@ struct PendingSendsState {
     early_deletes: VecDeque<SendKey>,
 }
 
-/// Correlates TDLib temporary local message IDs with their async send outcome without lagging.
+/// Correlates `TDLib` temporary local message IDs with their async send outcome without lagging.
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[derive(Default)]
 struct PendingSends {
@@ -669,7 +669,7 @@ impl Drop for TdlibTransport {
 }
 
 impl TdlibTransport {
-    /// Starts TDLib, spawns its dedicated receive thread, and applies `WaitTdlibParameters`.
+    /// Starts `TDLib`, spawns its dedicated receive thread, and applies `WaitTdlibParameters`.
     pub async fn start(cfg: TdlibConfig) -> Result<Self, TgTrunkError> {
         #[cfg(target_os = "windows")]
         {
@@ -878,7 +878,7 @@ pub fn tdlib_log_path(db_dir: &Path) -> PathBuf {
     parent.join("tdlib.log")
 }
 
-/// Companion log capturing TDLib C++ startup stderr before `setLogStream` runs.
+/// Companion log capturing `TDLib` C++ startup stderr before `setLogStream` runs.
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub fn tdlib_stderr_log_path(db_dir: &Path) -> PathBuf {
     let parent = db_dir
@@ -888,7 +888,7 @@ pub fn tdlib_stderr_log_path(db_dir: &Path) -> PathBuf {
     parent.join("tdlib-stderr.log")
 }
 
-/// Ensures TDLib's log directory exists and returns the `tdlib.log` file path.
+/// Ensures `TDLib`'s log directory exists and returns the `tdlib.log` file path.
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub fn ensure_tdlib_log_dir(db_dir: &Path) -> Result<PathBuf, TgTrunkError> {
     let log_path = tdlib_log_path(db_dir);
@@ -1075,8 +1075,7 @@ async fn wait_for_auth_closed(
     let is_cached_closed = || {
         current_auth
             .lock()
-            .ok()
-            .is_some_and(|g| matches!(&*g, Some(AuthorizationState::Closed)))
+            .is_ok_and(|g| matches!(&*g, Some(AuthorizationState::Closed)))
     };
     if is_cached_closed() {
         return Ok(());
@@ -1084,14 +1083,15 @@ async fn wait_for_auth_closed(
     let wait = async {
         loop {
             match auth_rx.recv().await {
-                Ok(AuthorizationState::Closed) => return Ok(()),
+                Ok(AuthorizationState::Closed) | Err(broadcast::error::RecvError::Closed) => {
+                    return Ok(());
+                }
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     if is_cached_closed() {
                         return Ok(());
                     }
                 }
-                Err(broadcast::error::RecvError::Closed) => return Ok(()),
             }
         }
     };
@@ -1482,7 +1482,7 @@ fn primary_active_username(usernames: Option<&tdlib_rs::types::Usernames>) -> Op
         .find(|name| !name.trim().is_empty())
 }
 
-/// Decodes a 32-byte hex database key into standard base64 for TDLib without echoing secrets.
+/// Decodes a 32-byte hex database key into standard base64 for `TDLib` without echoing secrets.
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub(crate) fn db_encryption_key_to_base64(key_hex: &str) -> Result<String, TgTrunkError> {
     let key_bytes = hex::decode(key_hex).map_err(|_| {
@@ -1528,7 +1528,7 @@ pub(crate) fn remove_validated_staged_file(
     Ok(canon_staged)
 }
 
-/// Maps a TDLib [`Message`] into a domain [`RemoteMessage`], preserving pinned/edit metadata.
+/// Maps a `TDLib` [`Message`] into a domain [`RemoteMessage`], preserving pinned/edit metadata.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub(crate) fn map_message(msg: &Message) -> RemoteMessage {
     let (caption, file_name, file_size, remote_file_id) = map_document_fields(&msg.content);
@@ -1543,7 +1543,7 @@ pub(crate) fn map_message(msg: &Message) -> RemoteMessage {
     }
 }
 
-/// Maps relevant TDLib live updates into [`RemoteUpdate`], ignoring local cache evictions.
+/// Maps relevant `TDLib` live updates into [`RemoteUpdate`], ignoring local cache evictions.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub(crate) fn map_update(update: &Update) -> Option<RemoteUpdate> {
     match update {
@@ -1686,11 +1686,11 @@ fn validate_channel_title(raw: &str) -> Result<String, TgTrunkError> {
 fn parse_flood_wait_secs(message: &str) -> Option<u32> {
     let upper = message.to_ascii_uppercase();
     if let Some(rest) = upper.split("FLOOD_WAIT_").nth(1) {
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
         return digits.parse::<u32>().ok();
     }
     if let Some(rest) = upper.split("RETRY AFTER ").nth(1) {
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
         return digits.parse::<u32>().ok();
     }
     None
@@ -1718,6 +1718,10 @@ fn map_create_channel_error(err: TdError) -> TgTrunkError {
     map_tdlib_error("create_new_supergroup_chat", err)
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "used directly in Result::map_err callbacks"
+)]
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn map_tdlib_error(context: &str, err: TdError) -> TgTrunkError {
     // Per TDLib docs, error code 406 messages must not be processed or displayed.
@@ -2376,7 +2380,7 @@ mod tests {
             Message {
                 id,
                 sender_id: tdlib_rs::enums::MessageSender::User(MessageSenderUser { user_id: 1 }),
-                chat_id: -100123456,
+                chat_id: -100_123_456,
                 sending_state: None,
                 scheduling_state: None,
                 is_outgoing: true,
@@ -2517,7 +2521,7 @@ mod tests {
 
         #[test]
         fn update_mapper_handles_new_content_and_non_cache_deletes() {
-            let expected_channel = ChannelId::new(-100123456);
+            let expected_channel = ChannelId::new(-100_123_456);
             let new_msg = Update::NewMessage(UpdateNewMessage {
                 message: sample_message(
                     100,
@@ -2537,7 +2541,7 @@ mod tests {
             ));
 
             let edited = Update::MessageContent(UpdateMessageContent {
-                chat_id: -100123456,
+                chat_id: -100_123_456,
                 message_id: 101,
                 new_content: sample_document_content("b.txt", 34, "remote-b", "cap-b"),
             });
@@ -2553,7 +2557,7 @@ mod tests {
             ));
 
             let cache_evict = Update::DeleteMessages(UpdateDeleteMessages {
-                chat_id: -100123456,
+                chat_id: -100_123_456,
                 message_ids: vec![1, 2],
                 is_permanent: false,
                 from_cache: true,
@@ -2561,7 +2565,7 @@ mod tests {
             assert_eq!(map_update(&cache_evict), None);
 
             let remote_delete = Update::DeleteMessages(UpdateDeleteMessages {
-                chat_id: -100123456,
+                chat_id: -100_123_456,
                 message_ids: vec![3, 4],
                 is_permanent: true,
                 from_cache: false,

@@ -1,4 +1,4 @@
-//! Windowless background owner binary (`tgtrunkd`) serving local IPC for TgTrunk clients.
+//! Windowless background owner binary (`tgtrunkd`) serving local IPC for `TgTrunk` clients.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use std::fs::{self, OpenOptions};

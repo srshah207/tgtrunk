@@ -338,7 +338,7 @@ impl ThemeTokens {
         let pal = build_palette(
             raw.name,
             raw.is_light,
-            PaletteColors {
+            &PaletteColors {
                 chrome,
                 base,
                 surface,
@@ -506,7 +506,7 @@ const PALETTE_ALIASES: &[(Cow<'static, str>, rat_theme4::palette::ColorIdx)] = &
     define_alias("week-header.fg", Colors::Gray, 0),
 ];
 
-fn build_palette(name: &'static str, is_light: bool, c: PaletteColors) -> Palette {
+fn build_palette(name: &'static str, is_light: bool, c: &PaletteColors) -> Palette {
     let ramp = |v: Color| [v, v, v, v, v, v, v, v];
     Palette {
         theme_name: Cow::Borrowed(name),
@@ -727,7 +727,6 @@ fn relative_luminance(color: Color) -> f64 {
         Color::Black => (0, 0, 0),
         Color::White => (255, 255, 255),
         Color::Gray => (192, 192, 192),
-        Color::DarkGray => (128, 128, 128),
         _ => (128, 128, 128),
     };
     let lin = |ch: u8| {

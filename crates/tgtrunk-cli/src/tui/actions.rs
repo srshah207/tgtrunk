@@ -174,7 +174,7 @@ impl AppState {
                 );
             }
             SyncEvent::Skipped { rel_path, reason } => {
-                self.record_warning(format!("skipped {rel_path}: {reason}"), now_unix)
+                self.record_warning(format!("skipped {rel_path}: {reason}"), now_unix);
             }
             SyncEvent::Conflict {
                 rel_path,
@@ -339,7 +339,7 @@ mod tests {
                     event,
                 },
                 42,
-            )
+            );
         };
         emit(&mut state, SyncEvent::Started);
         assert!(state.any_sync_in_flight() && state.timeline.is_empty());

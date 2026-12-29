@@ -213,7 +213,7 @@ pub trait WorkspaceStore: Send + Sync {
     fn save_ui_preferences(&self, prefs: &UiPreferences) -> Result<(), TgTrunkError>;
 }
 
-/// OS keychain port for API credentials and TDLib session DB key (implemented by `tgtrunk-secrets`).
+/// OS keychain port for API credentials and `TDLib` session DB key (implemented by `tgtrunk-secrets`).
 pub trait SecretStore: Send + Sync {
     fn get(&self, key: &str) -> Result<Option<String>, TgTrunkError>;
     fn set(&self, key: &str, value: &str) -> Result<(), TgTrunkError>;

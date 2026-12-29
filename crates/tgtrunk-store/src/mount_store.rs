@@ -275,7 +275,10 @@ mod tests {
         };
         ws.create_mount_only_binding(&rec)
             .expect("create mount binding");
-        assert!(ws.list_bindings().expect("mirror bindings").is_empty());
+        assert_eq!(
+            ws.list_bindings().expect("mirror bindings"),
+            [] as [tgtrunk_model::SyncBinding; 0]
+        );
         assert_eq!(
             ws.list_mount_only_bindings().expect("mount bindings"),
             vec![rec]

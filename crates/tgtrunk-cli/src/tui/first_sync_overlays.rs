@@ -38,7 +38,8 @@ pub fn render_sync_settings_sheet(
         sheet_w,
         sheet_h.min(bounds.height.saturating_sub(2)),
     );
-    let inner = draw_sheet_frame(f, sheet, bounds, t, row_idx_title(ui, row_idx));
+    let title = row_idx_title(ui, row_idx);
+    let inner = draw_sheet_frame(f, sheet, bounds, t, &title);
 
     let rows = if row_idx.is_some() {
         Layout::vertical([
@@ -132,14 +133,14 @@ pub fn render_sync_settings_sheet(
         }
     }
 
-    let preview = row_idx
-        .and_then(|i| ui.mappings.get(i))
-        .map(|m| match &m.preview {
+    let preview = row_idx.and_then(|i| ui.mappings.get(i)).map_or_else(
+        || "Applies to every new folder you add".to_owned(),
+        |m| match &m.preview {
             MappingPreviewState::Ready(p) => format!("Preview: {}", format_preview_line(p)),
             MappingPreviewState::Error(e) => format!("⚠ {e}"),
             MappingPreviewState::Computing => "Preview: checking files…".to_owned(),
-        })
-        .unwrap_or_else(|| "Applies to every new folder you add".to_owned());
+        },
+    );
     let bar =
         Layout::horizontal([C::Min(12), C::Length(8), C::Length(1), C::Length(8)]).split(rows[8]);
     f.render_widget(
@@ -243,7 +244,7 @@ pub fn render_add_folder_sheet(
     let stacked = sheet_w < 72;
     let sheet_h = if stacked { 17 } else { 13 };
     let sheet = centered(bounds, sheet_w, sheet_h.min(bounds.height));
-    let inner = draw_sheet_frame(f, sheet, bounds, t, "Add sync folder".to_owned());
+    let inner = draw_sheet_frame(f, sheet, bounds, t, "Add sync folder");
     let rows = Layout::vertical([
         C::Length(if stacked { 8 } else { 4 }),
         C::Length(1),
@@ -272,13 +273,13 @@ pub fn render_add_folder_sheet(
             rows[1],
         );
     }
-    let hint = if !ui.subfolder_input.text().trim().is_empty() {
+    let hint = if ui.subfolder_input.text().trim().is_empty() {
+        "Inherits your Sync settings defaults — edit per row anytime.".to_owned()
+    } else {
         format!(
             "Placed in /{} so it stays separate inside the shared channel",
             ui.subfolder_input.text().trim()
         )
-    } else {
-        "Inherits your Sync settings defaults — edit per row anytime.".to_owned()
     };
     f.render_widget(
         Paragraph::new(Line::styled(
@@ -316,7 +317,7 @@ pub fn render_create_channel_sheet(
         bounds.width.saturating_sub(4).clamp(44, 66),
         13_u16.min(bounds.height),
     );
-    let inner = draw_sheet_frame(f, sheet, bounds, t, "New private channel".to_owned());
+    let inner = draw_sheet_frame(f, sheet, bounds, t, "New private channel");
     let rows = Layout::vertical([
         C::Length(2),
         C::Length(1),
@@ -428,9 +429,9 @@ fn draw_sheet_frame(
     sheet: Rect,
     bounds: Rect,
     t: &ThemeTokens,
-    title: String,
+    title: &str,
 ) -> Rect {
-    render_mac_sheet_frame(f, sheet, bounds, t, &title)
+    render_mac_sheet_frame(f, sheet, bounds, t, title)
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {

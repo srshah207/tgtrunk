@@ -208,18 +208,16 @@ fn build_compact_topbar(step: u8, narrow: bool, t: &ThemeTokens) -> (Line<'stati
     ];
     left_spans.extend(brand::lockup_spans(t));
 
-    let pill = |n: u8, name: &str| {
-        if n == step {
-            Span::styled(
-                format!(" {n}. {name} "),
-                Style::default()
-                    .bg(t.btn_bg)
-                    .fg(t.btn_fg)
-                    .add_modifier(Modifier::BOLD),
-            )
-        } else if n < step {
-            Span::styled(format!("✓ {name}"), Style::default().fg(t.ok))
-        } else {
+    let pill = |n: u8, name: &str| match n.cmp(&step) {
+        std::cmp::Ordering::Equal => Span::styled(
+            format!(" {n}. {name} "),
+            Style::default()
+                .bg(t.btn_bg)
+                .fg(t.btn_fg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        std::cmp::Ordering::Less => Span::styled(format!("✓ {name}"), Style::default().fg(t.ok)),
+        std::cmp::Ordering::Greater => {
             Span::styled(format!("{n}. {name}"), Style::default().fg(t.disabled_fg))
         }
     };

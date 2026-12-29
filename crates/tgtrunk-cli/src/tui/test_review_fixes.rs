@@ -304,7 +304,7 @@ fn paused_delete_files_clears_stale_entries_on_snapshot_apply() {
     let snap = CachedSnapshot {
         bindings: Vec::new(),
         file_rows: Vec::new(),
-        dismissed_counts: Default::default(),
+        dismissed_counts: std::collections::HashMap::default(),
         paused_delete_files: [(kept_bid, vec!["keep.txt".to_owned()])]
             .into_iter()
             .collect(),

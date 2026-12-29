@@ -102,7 +102,7 @@ fn add_folder_sheet_shows_five_rows_dry_run_cloud_and_explorer_toggle() {
     let mut ui = add_folder::AddFolderState::from_preferences(&state.preferences);
     ui.folder_input = Input::new(r"D:\Photos".to_owned());
     ui.channels.push(add_folder::ChannelOption {
-        channel_id: ChannelId::new(-1006062023612),
+        channel_id: ChannelId::new(-1_006_062_023_612),
         title: "Personal".to_owned(),
     });
     ui.preview = add_folder::DryRunCounts {
@@ -129,7 +129,7 @@ fn add_folder_sheet_shows_five_rows_dry_run_cloud_and_explorer_toggle() {
     ];
     for (w, h, theme) in [(80, 24, &compact), (80, 24, &airy), (120, 36, &compact)] {
         let out = render_text(w, h, |f, hits| {
-            add_folder::render(f, f.area(), &state, &ui, theme, hits)
+            add_folder::render(f, f.area(), &state, &ui, theme, hits);
         });
         has_all(&out, &expected, &format!("4B {w}x{h}"));
         assert!(!out.contains("-1006062023612") && !out.contains('!') && !out.contains("Cloud"));
@@ -137,7 +137,7 @@ fn add_folder_sheet_shows_five_rows_dry_run_cloud_and_explorer_toggle() {
 
     ui.sync_mode = SyncMode::OnDemand;
     let on_demand = render_text(80, 24, |f, hits| {
-        add_folder::render(f, f.area(), &state, &ui, &compact, hits)
+        add_folder::render(f, f.area(), &state, &ui, &compact, hits);
     });
     has_all(&on_demand, &["Browse only", "Cloud"], "4B OnDemand");
 
@@ -147,7 +147,7 @@ fn add_folder_sheet_shows_five_rows_dry_run_cloud_and_explorer_toggle() {
     assert!(add_folder::handle_key(key(KeyCode::Enter), &mut ui, &compact).is_none());
     assert!(ui.explorer_open && ui.explorer.is_some());
     let exp_out = render_text(80, 24, |f, hits| {
-        add_folder::render(f, f.area(), &state, &ui, &compact, hits)
+        add_folder::render(f, f.area(), &state, &ui, &compact, hits);
     });
     assert!(exp_out.contains("Choose folder") && !exp_out.contains('!'));
     assert!(
@@ -155,7 +155,7 @@ fn add_folder_sheet_shows_five_rows_dry_run_cloud_and_explorer_toggle() {
     );
 
     let (buf, hits) = render_buf(80, 24, |f, h| {
-        add_folder::render(f, f.area(), &state, &ui, &compact, h)
+        add_folder::render(f, f.area(), &state, &ui, &compact, h);
     });
     let cta_y = (0..24)
         .find(|&y| {
@@ -175,7 +175,7 @@ fn add_folder_sheet_shows_five_rows_dry_run_cloud_and_explorer_toggle() {
     let long_dir = format!("/very/deep/nested/{}/end_marker", "segment/".repeat(8));
     ui.folder_input = Input::new(long_dir);
     let long_out = render_text(80, 24, |f, hits| {
-        add_folder::render(f, f.area(), &state, &ui, &compact, hits)
+        add_folder::render(f, f.area(), &state, &ui, &compact, hits);
     });
     assert!(long_out.contains("end_marker") && long_out.contains('▏'));
 
@@ -244,12 +244,12 @@ fn activity_screen_shows_pause_banner_both_sides_confirm_modal_and_quiet_idle() 
     let mut view = activity::ActivityViewState::new();
 
     let idle = render_text(80, 24, |f, hits| {
-        activity::render(f, f.area(), &state, &mut view, &compact, hits, 1_000)
+        activity::render(f, f.area(), &state, &mut view, &compact, hits, 1_000);
     });
     has_all(&idle, &["Idle", "[p] Pause folder"], "5A idle");
     assert!(!idle.contains("x Cancel") && !idle.contains('!'));
 
-    let b = mk_binding("Courses / Math", r"D:\Math", -1006062023612, 3);
+    let b = mk_binding("Courses / Math", r"D:\Math", -1_006_062_023_612, 3);
     let bid = b.binding.binding_id;
     state.bindings.push(b);
     state.active_transfers.insert(
@@ -287,7 +287,7 @@ fn activity_screen_shows_pause_banner_both_sides_confirm_modal_and_quiet_idle() 
     ];
     for (w, h, theme) in [(80, 24, &compact), (80, 24, &airy), (120, 36, &compact)] {
         let out = render_text(w, h, |f, hits| {
-            activity::render(f, f.area(), &state, &mut view, theme, hits, 1_000)
+            activity::render(f, f.area(), &state, &mut view, theme, hits, 1_000);
         });
         has_all(&out, &expected, &format!("5A {w}x{h}"));
         assert_eq!(out.matches("r] Review").count(), 1, "duplicate r Review");
@@ -300,7 +300,7 @@ fn activity_screen_shows_pause_banner_both_sides_confirm_modal_and_quiet_idle() 
     ));
     assert!(activity::handle_key(key(KeyCode::Char('r')), &state, &mut view).is_none());
     let modal = render_text(80, 24, |f, hits| {
-        activity::render(f, f.area(), &state, &mut view, &compact, hits, 1_000)
+        activity::render(f, f.area(), &state, &mut view, &compact, hits, 1_000);
     });
     has_all(
         &modal,
@@ -314,7 +314,7 @@ fn activity_screen_shows_pause_banner_both_sides_confirm_modal_and_quiet_idle() 
     ));
     // Cancelling confirm dialog clears pending_confirm_binding.
     assert!(activity::handle_key(key(KeyCode::Char('r')), &state, &mut view).is_none());
-    assert!(view.pending_confirm_binding == Some(bid));
+    assert_eq!(view.pending_confirm_binding, Some(bid));
     assert!(activity::handle_key(key(KeyCode::Char('n')), &state, &mut view).is_none());
     assert!(view.pending_confirm_binding.is_none() && !view.confirm_deletes.is_opened());
 
@@ -332,7 +332,7 @@ fn activity_screen_shows_pause_banner_both_sides_confirm_modal_and_quiet_idle() 
     }
     assert_eq!(view.selected_timeline, 25);
     let scrolled = render_text(80, 24, |f, hits| {
-        activity::render(f, f.area(), &state, &mut view, &compact, hits, 1_000)
+        activity::render(f, f.area(), &state, &mut view, &compact, hits, 1_000);
     });
     assert!(scrolled.contains("event-04"));
     activity::handle_key(key(KeyCode::Char('k')), &state, &mut view);
@@ -340,7 +340,7 @@ fn activity_screen_shows_pause_banner_both_sides_confirm_modal_and_quiet_idle() 
 
     state.bindings[0].blocked_deletes = 1;
     let one = render_text(80, 24, |f, hits| {
-        activity::render(f, f.area(), &state, &mut view, &compact, hits, 1_000)
+        activity::render(f, f.area(), &state, &mut view, &compact, hits, 1_000);
     });
     assert!(one.contains("1 delete paused") && !one.contains("1 deletes paused"));
 }

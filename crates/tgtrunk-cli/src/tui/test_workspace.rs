@@ -1,6 +1,6 @@
 //! GOAL: Headless TDD tests for Phase 2 macOS Home Workspace, Inspector, Transfers, Context Menu, and Toasts.
 //! FLOW: Build sample bindings/files -> Render at 80x24 & 102x28 & 120x32 -> Verify chrome, scopes, overlays.
-//! INVARIANT: Zero numeric IDs or color emoji in default views; zero Instant::now() inside render.
+//! INVARIANT: Zero numeric IDs or color emoji in default views; zero `Instant::now()` inside render.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};

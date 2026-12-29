@@ -1,4 +1,4 @@
-//! Single source of truth for TgTrunk's name and logo glyph across every TUI screen.
+//! Single source of truth for `TgTrunk`'s name and logo glyph across every TUI screen.
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;

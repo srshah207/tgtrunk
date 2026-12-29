@@ -247,7 +247,7 @@ pub fn plan_sync(
                     });
                 }
             }
-            (None, None, Some(_)) | (None, None, None) => {}
+            (None, None, Some(_) | None) => {}
         }
     }
 
@@ -601,8 +601,8 @@ mod tests {
                 sha256: test_sha('a'),
             }]
         );
-        assert!(plan.warnings.is_empty());
-        assert!(plan.blocked_deletes.is_empty());
+        assert_eq!(plan.warnings, Vec::<String>::new());
+        assert_eq!(plan.blocked_deletes, Vec::<SyncAction>::new());
     }
 
     #[test]
@@ -631,7 +631,7 @@ mod tests {
                 sha256: test_sha('b'),
             }]
         );
-        assert!(plan.warnings.is_empty());
+        assert_eq!(plan.warnings, Vec::<String>::new());
     }
 
     #[test]
@@ -704,7 +704,7 @@ mod tests {
                 sha256: test_sha('c'),
             }]
         );
-        assert!(premium_plan.warnings.is_empty());
+        assert_eq!(premium_plan.warnings, Vec::<String>::new());
 
         let over_premium = LocalState {
             files: vec![local_file(
@@ -783,8 +783,8 @@ mod tests {
         };
 
         let plan = plan_sync(&LocalState::default(), &remote, &[entry], &opts);
-        assert!(plan.actions.is_empty());
-        assert!(plan.blocked_deletes.is_empty());
+        assert_eq!(plan.actions, Vec::<SyncAction>::new());
+        assert_eq!(plan.blocked_deletes, Vec::<SyncAction>::new());
     }
 
     #[test]
@@ -876,7 +876,7 @@ mod tests {
                 },
             ]
         );
-        assert!(on_demand.blocked_deletes.is_empty());
+        assert_eq!(on_demand.blocked_deletes, Vec::<SyncAction>::new());
 
         let mirror = plan_sync(&local, &remote, &synced, &default_opts());
         assert!(
@@ -993,7 +993,7 @@ mod tests {
             &[synced_entry],
             &default_opts(),
         );
-        assert!(edit_plan.actions.is_empty());
+        assert_eq!(edit_plan.actions, Vec::<SyncAction>::new());
 
         let create_plan = plan_sync(
             &local,
@@ -1004,7 +1004,7 @@ mod tests {
             &[],
             &default_opts(),
         );
-        assert!(create_plan.actions.is_empty());
+        assert_eq!(create_plan.actions, Vec::<SyncAction>::new());
     }
 
     #[test]
@@ -1033,15 +1033,15 @@ mod tests {
             std::slice::from_ref(&entry),
             &opts,
         );
-        assert!(undismissed_plan.actions.is_empty());
-        assert!(undismissed_plan.blocked_deletes.is_empty());
+        assert_eq!(undismissed_plan.actions, Vec::<SyncAction>::new());
+        assert_eq!(undismissed_plan.blocked_deletes, Vec::<SyncAction>::new());
 
         let mut local = LocalState::default();
         local.local_dismissed_nodes.insert(node);
 
         let dismissed_plan = plan_sync(&local, &remote, std::slice::from_ref(&entry), &opts);
-        assert!(dismissed_plan.actions.is_empty());
-        assert!(dismissed_plan.blocked_deletes.is_empty());
+        assert_eq!(dismissed_plan.actions, Vec::<SyncAction>::new());
+        assert_eq!(dismissed_plan.blocked_deletes, Vec::<SyncAction>::new());
 
         // Dismissed node stays suppressed even if remote updates or policy is Mirror.
         let edited_remote = TreeSnapshot {
@@ -1056,12 +1056,15 @@ mod tests {
             )],
         };
         let dismissed_mirror_plan = plan_sync(&local, &edited_remote, &[entry], &default_opts());
-        assert!(dismissed_mirror_plan.actions.is_empty());
-        assert!(dismissed_mirror_plan.blocked_deletes.is_empty());
+        assert_eq!(dismissed_mirror_plan.actions, Vec::<SyncAction>::new());
+        assert_eq!(
+            dismissed_mirror_plan.blocked_deletes,
+            Vec::<SyncAction>::new()
+        );
 
         // Remote-new dismissed node is also not re-downloaded.
         let remote_new_dismissed = plan_sync(&local, &remote, &[], &opts);
-        assert!(remote_new_dismissed.actions.is_empty());
+        assert_eq!(remote_new_dismissed.actions, Vec::<SyncAction>::new());
     }
 
     #[test]
@@ -1166,8 +1169,8 @@ mod tests {
         };
         let plan = plan_sync(&local, &remote, &entries, &default_opts());
         assert_eq!(plan.actions.len(), 2);
-        assert!(plan.blocked_deletes.is_empty());
-        assert!(plan.warnings.is_empty());
+        assert_eq!(plan.blocked_deletes, Vec::<SyncAction>::new());
+        assert_eq!(plan.warnings, Vec::<String>::new());
     }
 
     #[test]
@@ -1271,8 +1274,8 @@ mod tests {
         };
 
         let plan = plan_sync(&local, &remote, &[synced_entry], &default_opts());
-        assert!(plan.actions.is_empty());
-        assert!(plan.blocked_deletes.is_empty());
+        assert_eq!(plan.actions, Vec::<SyncAction>::new());
+        assert_eq!(plan.blocked_deletes, Vec::<SyncAction>::new());
     }
 
     #[test]
@@ -1435,7 +1438,7 @@ mod tests {
             std::slice::from_ref(&syn),
             &default_opts(),
         );
-        assert!(plan.actions.is_empty());
+        assert_eq!(plan.actions, Vec::<SyncAction>::new());
         assert_eq!(plan.warnings.len(), 1);
     }
 
@@ -1640,7 +1643,7 @@ mod tests {
                 },
             ]
         );
-        assert!(plan.blocked_deletes.is_empty());
+        assert_eq!(plan.blocked_deletes, Vec::<SyncAction>::new());
     }
 
     #[test]

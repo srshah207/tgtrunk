@@ -22,7 +22,7 @@ use tgtrunk_model::{ChannelId, DryRunPreview};
 
 const TRANSITION_MS: u32 = 180;
 
-/// Runs Onboarding steps 1-3 with sample channels without touching TDLib, keyring, or `local.db`.
+/// Runs Onboarding steps 1-3 with sample channels without touching `TDLib`, keyring, or `local.db`.
 pub async fn run_tui_preview_onboarding(cancel: CancellationToken) -> anyhow::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("onboarding preview requires an interactive terminal");
@@ -121,7 +121,7 @@ fn apply_preview_intent(
     resend_done_at: &mut Option<Instant>,
 ) -> bool {
     match intent {
-        OnboardingIntent::Quit => return true,
+        OnboardingIntent::Quit | OnboardingIntent::Finish { .. } => return true,
         OnboardingIntent::OpenExternal(url) => {
             let _ = open::that_detached(&url);
         }
@@ -177,7 +177,6 @@ fn apply_preview_intent(
                 skipped_os: Vec::new(),
             });
         }
-        OnboardingIntent::Finish { .. } => return true,
         OnboardingIntent::CancelBusy => ui.clear_busy(),
     }
     false

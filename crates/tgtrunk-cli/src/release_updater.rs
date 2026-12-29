@@ -47,7 +47,7 @@ pub fn executable_name() -> &'static str {
     }
 }
 
-/// Returns TDLib shared libraries that must sit beside the executable in a valid bundle.
+/// Returns `TDLib` shared libraries that must sit beside the executable in a valid bundle.
 pub fn required_tdlib_libs() -> &'static [&'static str] {
     #[cfg(target_os = "windows")]
     {
@@ -196,7 +196,7 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<()> {
         )
     })?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; HASH_CHUNK_BYTES];
+    let mut buf = vec![0u8; HASH_CHUNK_BYTES];
     loop {
         let read = file.read(&mut buf).with_context(|| {
             format!(
@@ -339,7 +339,7 @@ pub fn cleanup_backup_if_healthy(backup_dir: &Path) -> Result<()> {
         .with_context(|| format!("failed to remove update backup '{}'", backup_dir.display()))
 }
 
-/// Restores the previous executable and TDLib libraries from `backup_dir` into `install_dir`.
+/// Restores the previous executable and `TDLib` libraries from `backup_dir` into `install_dir`.
 pub fn rollback_from_backup(install_dir: &Path, backup_dir: &Path) -> Result<()> {
     if !backup_dir.is_dir() {
         bail!("no update backup found at '{}'", backup_dir.display());

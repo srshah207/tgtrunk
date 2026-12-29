@@ -1,6 +1,6 @@
 //! GOAL: Shared macOS-style input and modal primitives eliminating corner bleed and duplicated chrome.
 //! FLOW: Widgets call `render_mac_input` / `render_mac_sheet_frame` -> Theme tokens applied uniformly.
-//! INVARIANT: Border corner cells ALWAYS keep `parent_bg` (surface or sheet_bg); only inner uses `t.input_bg`.
+//! INVARIANT: Border corner cells ALWAYS keep `parent_bg` (surface or `sheet_bg`); only inner uses `t.input_bg`.
 
 use rat_widget::shadow::{Shadow, ShadowDirection};
 use rat_widget::text_input::{TextInput, TextInputState};

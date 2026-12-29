@@ -243,7 +243,7 @@ fn backup_exists() -> bool {
         .is_some_and(|dir| dir.join(".tgtrunk-backup").is_file())
 }
 
-/// Runs the live N:M dashboard, booting immediately from cached `local.db` before connecting TDLib.
+/// Runs the live N:M dashboard, booting immediately from cached `local.db` before connecting `TDLib`.
 pub async fn run_tui_live(
     data_dir: &Path,
     has_credentials: bool,
@@ -344,7 +344,7 @@ pub async fn run_tui_live(
             &mut hits,
             now_unix(),
             clock(),
-        )
+        );
     })?;
     if has_credentials {
         if step == 3 {
@@ -418,7 +418,6 @@ pub async fn run_tui_live(
                                 }
                             }
                             Event::Paste(text) => state.search_query.push_str(text.trim()),
-                            Event::Resize(_, _) => {}
                             _ => {}
                         }
                     }
@@ -439,7 +438,7 @@ pub async fn run_tui_live(
                 &mut hits,
                 now_unix(),
                 clock(),
-            )
+            );
         })?;
     }
     if let Some(wc) = ctx.watch_cancel.take() {

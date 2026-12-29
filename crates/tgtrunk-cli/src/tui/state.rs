@@ -401,7 +401,7 @@ mod tests {
         sk.status = FileStatusKind::Skipped;
         let mut p = row("D", root);
         p.status = FileStatusKind::Pending(2);
-        let d1 = deduplicate_file_rows(vec![c.clone(), s.clone()]);
+        let d1 = deduplicate_file_rows(vec![c, s.clone()]);
         assert_eq!(d1[0].status, FileStatusKind::Synced);
         let d2 = deduplicate_file_rows(vec![s, sk.clone()]);
         assert_eq!(d2[0].status, FileStatusKind::Skipped);

@@ -436,7 +436,10 @@ async fn mass_delete_guard_never_deletes_without_confirm() {
     assert_eq!(guarded.deleted_remote, 0);
     assert_eq!(guarded.blocked_deletes, 3);
     assert_eq!(dev_a.engine.status().expect("status").blocked_deletes, 3);
-    assert!(transport.deleted_msg_ids().is_empty());
+    assert_eq!(
+        transport.deleted_msg_ids(),
+        [] as [(tgtrunk_model::ChannelId, tgtrunk_model::MessageId); 0]
+    );
     assert!(events.iter().any(|e| matches!(
         e,
         SyncEvent::DeleteGuardPaused {
@@ -500,7 +503,10 @@ async fn skips_file_over_2gb_limit_without_uploading() {
 
     assert_eq!(summary.uploaded, 0);
     assert_eq!(summary.skipped, 1);
-    assert!(transport.upload_document_calls().is_empty());
+    assert_eq!(
+        transport.upload_document_calls(),
+        [] as [(tgtrunk_model::ChannelId, std::string::String); 0]
+    );
     assert!(
         events.iter().any(
             |e| matches!(e, SyncEvent::Skipped { rel_path, .. } if rel_path.as_str() == "huge.iso")
@@ -546,7 +552,10 @@ async fn keep_remote_marks_dismissed_and_never_re_downloads_or_deletes_remote() 
     assert_eq!(after_delete.deleted_remote, 0);
     assert_eq!(after_delete.downloaded, 0);
     assert!(!dev_a.path("photo.jpg").exists());
-    assert!(transport.deleted_msg_ids().is_empty());
+    assert_eq!(
+        transport.deleted_msg_ids(),
+        [] as [(tgtrunk_model::ChannelId, tgtrunk_model::MessageId); 0]
+    );
 
     // Subsequent syncs still keep the dismissed node absent locally and alive remotely.
     let second_sync = dev_a.engine.sync_once().await.expect("second sync on A");
@@ -2085,7 +2094,10 @@ async fn download_skips_os_invalid_path_without_transfer() {
     let second = engine_b.sync_once().await.expect("second sync");
     assert_eq!(second.deleted_remote, 0);
     assert_eq!(second.downloaded, 0);
-    assert!(transport.deleted_msg_ids().is_empty());
+    assert_eq!(
+        transport.deleted_msg_ids(),
+        [] as [(tgtrunk_model::ChannelId, tgtrunk_model::MessageId); 0]
+    );
     assert_eq!(
         transport
             .download_calls()

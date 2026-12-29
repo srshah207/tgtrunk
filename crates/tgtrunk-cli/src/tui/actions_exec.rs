@@ -20,7 +20,6 @@ pub async fn dispatch_action(
     match action {
         Action::Quit => ctx.app_cancel.cancel(),
         Action::Tick => ctx.schedule_reload(),
-        Action::Resize(_, _) | Action::Mouse(_) | Action::Paste(_) => {}
         Action::Navigate(screen) if state.screen != screen => {
             if state.screen == ActiveScreen::AddFolder {
                 ctx.cancel_add_folder_pending();
@@ -31,7 +30,7 @@ pub async fn dispatch_action(
                 ctx.sync_channel_lists(views);
             }
         }
-        Action::Navigate(_) => {}
+        Action::Resize(_, _) | Action::Mouse(_) | Action::Paste(_) | Action::Navigate(_) => {}
         Action::OpenSettings(cat) => {
             if state.screen == ActiveScreen::AddFolder {
                 ctx.cancel_add_folder_pending();
@@ -115,7 +114,8 @@ pub async fn dispatch_action(
             if let Some(coord) = &ctx.coordinator {
                 match coord.clear_dismissed_nodes(id) {
                     Ok(n) => {
-                        state.record_notice(format!("Re-enabled {n} dismissed file(s)"), now_unix())
+                        state
+                            .record_notice(format!("Re-enabled {n} dismissed file(s)"), now_unix());
                     }
                     Err(e) => state.record_warning(e.to_string(), now_unix()),
                 }

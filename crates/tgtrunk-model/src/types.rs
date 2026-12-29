@@ -84,7 +84,7 @@ impl From<Uuid> for NodeId {
     }
 }
 
-/// Stable identifier of one local TgTrunk device installation.
+/// Stable identifier of one local `TgTrunk` device installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct DeviceId(pub Uuid);
@@ -1137,7 +1137,7 @@ mod tests {
         assert_eq!(preview.download_bytes, 0);
         assert_eq!(preview.cloud_only, 0);
         assert_eq!(preview.cloud_bytes, 0);
-        assert!(preview.skipped_too_large.is_empty());
-        assert!(preview.skipped_os.is_empty());
+        assert_eq!(preview.skipped_too_large, Vec::<(RelPath, u64)>::new());
+        assert_eq!(preview.skipped_os, Vec::<(RelPath, String)>::new());
     }
 }

@@ -1,0 +1,10 @@
+# Domain crates, Windows CLI flags, and valid English terms flagged by typos.
+[files]
+extend-exclude = [".agents/skills/", ".metrics/", "**/snapshots/*.snap"]
+
+[default.extend-words]
+ratatui = "ratatui"
+grammers = "grammers"
+alls = "alls"         # catch-alls in docs/os-matrix.md
+fo = "fo"             # Windows `whoami /fo csv` flag
+BA = "BA"             # Windows SDDL Builtin Administrators SID

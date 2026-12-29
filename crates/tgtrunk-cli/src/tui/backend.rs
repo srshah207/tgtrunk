@@ -1,4 +1,4 @@
-//! Async TDLib connection, channel loading, and `MultiBindingCoordinator` bootstrap workers.
+//! Async `TDLib` connection, channel loading, and `MultiBindingCoordinator` bootstrap workers.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

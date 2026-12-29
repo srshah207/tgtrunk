@@ -62,11 +62,7 @@ fn normalize_path(path: &Path) -> NormalizedPath {
     } else if unified.starts_with('/') {
         (PathRoot::PosixRoot, unified.trim_start_matches('/'))
     } else if has_drive_prefix(&unified) {
-        let drive = unified
-            .chars()
-            .next()
-            .map(normalize_drive_case)
-            .unwrap_or(' ');
+        let drive = unified.chars().next().map_or(' ', normalize_drive_case);
         (PathRoot::Drive(drive), unified[2..].trim_start_matches('/'))
     } else {
         (PathRoot::Relative, unified.as_str())
@@ -86,9 +82,8 @@ fn normalize_path(path: &Path) -> NormalizedPath {
                 Some(_) if segments.len() > min_depth => {
                     segments.pop();
                 }
-                Some(_) => {}
                 None if root == PathRoot::Relative => segments.push("..".to_owned()),
-                None => {}
+                Some(_) | None => {}
             },
             _ => segments.push(normalize_segment_case(segment)),
         }
@@ -1009,7 +1004,10 @@ mod tests {
         );
 
         s1.delete_synced_file(&shared_node).expect("delete in b1");
-        assert!(s1.list_synced_files().expect("list b1").is_empty());
+        assert_eq!(
+            s1.list_synced_files().expect("list b1"),
+            [] as [tgtrunk_model::FileEntry; 0]
+        );
         assert_eq!(s2.list_synced_files().expect("list b2").len(), 1);
 
         let j1 = s1
@@ -1029,7 +1027,10 @@ mod tests {
             0
         );
         s1.complete_job(j1).expect("complete b1");
-        assert!(s1.list_pending_jobs().expect("jobs b1 empty").is_empty());
+        assert_eq!(
+            s1.list_pending_jobs().expect("jobs b1 empty"),
+            [] as [tgtrunk_model::QueueJob; 0]
+        );
 
         s1.mark_os_skipped(&shared_node, &rel, "invalid")
             .expect("skip b1");
@@ -1132,10 +1133,7 @@ mod tests {
         b1.paused = true;
         b1.remote_prefix = Some(RelPath::parse("2026").expect("valid prefix"));
         ws.update_binding(&b1).expect("self-edit must succeed");
-        assert_eq!(
-            ws.get_binding(b1.binding_id).expect("get b1"),
-            Some(b1.clone())
-        );
+        assert_eq!(ws.get_binding(b1.binding_id).expect("get b1"), Some(b1));
 
         let mut bad = b2.clone();
         bad.local_root = Some(PathBuf::from(r"D:\Photos\Clips"));

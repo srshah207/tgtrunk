@@ -88,12 +88,12 @@ pub fn render(
     }
 
     let filtered = ws.filtered_files(state);
-    if !filtered.is_empty() {
-        ws.selected_row = ws.selected_row.min(filtered.len() - 1);
-        ws.table_state.select(Some(ws.selected_row));
-    } else {
+    if filtered.is_empty() {
         ws.selected_row = 0;
         ws.table_state.select(None);
+    } else {
+        ws.selected_row = ws.selected_row.min(filtered.len() - 1);
+        ws.table_state.select(Some(ws.selected_row));
     }
     let selected = filtered.get(ws.selected_row);
 
@@ -130,7 +130,7 @@ pub fn render(
     match ws.overlay {
         WorkspaceOverlay::None => {}
         WorkspaceOverlay::Transfers => {
-            workspace_overlays::render_transfers_popover(f, area, state, &mut ws.hitmap, t)
+            workspace_overlays::render_transfers_popover(f, area, state, &mut ws.hitmap, t);
         }
         WorkspaceOverlay::ContextMenu => workspace_overlays::render_context_menu(
             f,
@@ -141,7 +141,7 @@ pub fn render(
             t,
         ),
         WorkspaceOverlay::Shortcuts => {
-            workspace_overlays::render_shortcuts_hud(f, area, &mut ws.hitmap, t)
+            workspace_overlays::render_shortcuts_hud(f, area, &mut ws.hitmap, t);
         }
         WorkspaceOverlay::InspectorSheet => workspace_overlays::render_inspector_sheet(
             f,
@@ -152,10 +152,10 @@ pub fn render(
             t,
         ),
         WorkspaceOverlay::ConfirmRemove(bid) => {
-            workspace_overlays::render_confirm_remove(f, area, bid, state, &mut ws.hitmap, t)
+            workspace_overlays::render_confirm_remove(f, area, bid, state, &mut ws.hitmap, t);
         }
         WorkspaceOverlay::AddSync => {
-            super::add_sync_render::render(f, area, state, &mut ws.add_sync, t)
+            super::add_sync_render::render(f, area, state, &mut ws.add_sync, t);
         }
     }
     if ws.effects.is_running() {

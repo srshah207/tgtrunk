@@ -66,7 +66,7 @@ impl Default for EngineConfig {
             bulk_flush_interval: Duration::from_secs(60),
             bulk_flush_count: 25,
             remote_poll_interval: Duration::from_secs(60),
-            full_hash_audit_interval: Duration::from_secs(6 * 60 * 60),
+            full_hash_audit_interval: Duration::from_hours(6),
             max_concurrent_uploads: 4,
             max_concurrent_downloads: 4,
             max_concurrent_hashes: 4,
@@ -441,15 +441,15 @@ impl ExecutionBuckets {
                     .upload_zero_byte
                     .push((node_id, rel_path, old_msg_id, mtime)),
                 SyncAction::WriteZeroByteLocal { node_id, rel_path } => {
-                    out.write_zero_byte.push((node_id, rel_path))
+                    out.write_zero_byte.push((node_id, rel_path));
                 }
                 action @ (SyncAction::UploadNew { .. } | SyncAction::UploadEdit { .. }) => {
-                    out.uploads.push(action)
+                    out.uploads.push(action);
                 }
                 action @ SyncAction::Download { .. } => out.downloads.push(action),
                 action @ SyncAction::ConflictKeepBoth { .. } => out.conflicts.push(action),
                 action @ (SyncAction::DeleteLocal { .. } | SyncAction::DeleteRemote { .. }) => {
-                    out.deletes.push(action)
+                    out.deletes.push(action);
                 }
             }
         }
@@ -597,13 +597,11 @@ where
         let blocked_deletes = self
             .binding_state
             .lock()
-            .map(|state| state.blocked_deletes.len())
-            .unwrap_or(0);
+            .map_or(0, |state| state.blocked_deletes.len());
         let index_unavailable = self
             .channel_runtime
             .lock_state()
-            .map(|state| state.index_unavailable)
-            .unwrap_or(false);
+            .is_ok_and(|state| state.index_unavailable);
         (
             blocked_deletes,
             index_unavailable,
@@ -615,8 +613,7 @@ where
     pub(crate) fn is_self_update(&self, update: &RemoteUpdate) -> bool {
         self.binding_state
             .lock()
-            .map(|state| state.is_self_update(update))
-            .unwrap_or(false)
+            .is_ok_and(|state| state.is_self_update(update))
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SyncEvent> {
@@ -1570,8 +1567,7 @@ where
             let mtime = file_size_and_mtime(&self.fs.absolute_path(rel_path))?.1;
             let device = remote_by_path
                 .get(rel_path)
-                .map(|entry| entry.device_id)
-                .unwrap_or(device_id);
+                .map_or(device_id, |entry| entry.device_id);
             let entry = FileEntry {
                 node_id: *node_id,
                 rel_path: rel_path.clone(),
@@ -1954,8 +1950,7 @@ where
                 remote_file_id,
                 device_id: remote_by_path
                     .get(&rel_path)
-                    .map(|entry| entry.device_id)
-                    .unwrap_or(device_id),
+                    .map_or(device_id, |entry| entry.device_id),
             };
             self.upsert_synced_file_replacing_path(&remote_entry)?;
 
@@ -2267,7 +2262,11 @@ where
             .iter()
             .filter_map(|job| job.target_msg_id)
             .collect();
-        if !ids.is_empty() {
+        if ids.is_empty() {
+            for job in &pending_superseded {
+                self.local_store.complete_job(job.id)?;
+            }
+        } else {
             match self.transport.delete_messages(channel_id, &ids).await {
                 Ok(()) => {
                     for &id in &ids {
@@ -2286,10 +2285,6 @@ where
                     summary.warnings.push(message.clone());
                     self.emit(SyncEvent::Error { message });
                 }
-            }
-        } else {
-            for job in &pending_superseded {
-                self.local_store.complete_job(job.id)?;
             }
         }
         Ok(())
@@ -2628,7 +2623,6 @@ fn file_size_and_mtime(path: &Path) -> Result<(u64, i64), TgTrunkError> {
         .modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|dur| i64::try_from(dur.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0);
+        .map_or(0, |dur| i64::try_from(dur.as_secs()).unwrap_or(i64::MAX));
     Ok((meta.len(), mtime))
 }

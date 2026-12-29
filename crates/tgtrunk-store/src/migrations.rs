@@ -79,7 +79,7 @@ mod tests {
 
         m.to_version(&mut conn, 0).expect("migrate down to 0");
         assert_eq!(user_version(&conn), 0);
-        assert!(table_names(&conn).is_empty());
+        assert_eq!(table_names(&conn), Vec::<String>::new());
 
         m.to_latest(&mut conn)
             .expect("re-migrate to latest idempotently");
@@ -88,6 +88,14 @@ mod tests {
 
     #[test]
     fn migrations_upgrade_populated_v2_to_v3_and_round_trip() {
+        struct MigratedChannel {
+            channel_id: i64,
+            title: String,
+            checkpoint_msg_id: Option<i64>,
+            last_loro_vv: Option<Vec<u8>>,
+            last_snapshot_edit_date: i64,
+            pending_meta: Option<Vec<u8>>,
+        }
         let m = migrations();
         let mut conn = Connection::open_in_memory().expect("open in-memory db");
         conn.execute_batch("PRAGMA foreign_keys = ON;")
@@ -98,7 +106,7 @@ mod tests {
         let node_id = "22222222-2222-4222-8222-222222222222";
         let skipped_id = "33333333-3333-4333-8333-333333333333";
         let dismissed_id = "44444444-4444-4444-8444-444444444444";
-        let channel_id: i64 = -1006062023612;
+        let channel_id: i64 = -1_006_062_023_612;
         let sync_root = r"D:\Courses\GFG";
         let vv = vec![1_u8, 2, 3, 4];
         let pending = vec![9_u8, 8, 7];
@@ -151,14 +159,6 @@ mod tests {
         assert_eq!(user_version(&conn), 3);
 
         // Verify channel row preserved checkpoint and pending_meta bytes.
-        struct MigratedChannel {
-            channel_id: i64,
-            title: String,
-            checkpoint_msg_id: Option<i64>,
-            last_loro_vv: Option<Vec<u8>>,
-            last_snapshot_edit_date: i64,
-            pending_meta: Option<Vec<u8>>,
-        }
         let ch = conn
             .query_row(
                 "SELECT channel_id, title, checkpoint_msg_id, last_loro_vv,
@@ -180,8 +180,8 @@ mod tests {
         assert_eq!(ch.channel_id, channel_id);
         assert_eq!(ch.title, format!("Channel {channel_id}"));
         assert_eq!(ch.checkpoint_msg_id, Some(55));
-        assert_eq!(ch.last_loro_vv, Some(vv.clone()));
-        assert_eq!(ch.last_snapshot_edit_date, 1700000123);
+        assert_eq!(ch.last_loro_vv, Some(vv));
+        assert_eq!(ch.last_snapshot_edit_date, 1_700_000_123);
         assert_eq!(ch.pending_meta, Some(pending.clone()));
 
         // Verify migrated binding parses as BindingId and keeps M1 mirror delete policy.
@@ -336,7 +336,7 @@ mod tests {
             .expect("enable foreign keys");
         m.to_version(&mut conn, 2).expect("migrate to v2");
 
-        let channel_id: i64 = -1006062023612;
+        let channel_id: i64 = -1_006_062_023_612;
         let pending = vec![4_u8, 5, 6];
         conn.execute(
             "INSERT INTO app_state (

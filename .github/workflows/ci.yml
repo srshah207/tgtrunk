@@ -33,3 +33,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  hygiene:
+    name: TOML, Typos, Workflows & Unused Deps
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: taplo,typos,actionlint,cargo-shear
+      - run: taplo fmt --check
+      - run: taplo lint
+      - run: typos
+      - run: actionlint
+      - run: cargo shear

@@ -282,13 +282,13 @@ fn global_defaults_and_remove_row_and_scroll_clamp_work() {
     ui.remove_mapping_at(0);
     ui.remove_mapping_at(0);
     ui.remove_mapping_at(0);
-    assert!(ui.mappings.is_empty());
+    assert_eq!(ui.mappings.len(), 0);
 
     // 15 mappings clamp scroll cleanly for 80x24 (4 visible) and 110x32 (7 visible).
     for i in 0..15 {
         ui.mappings.push(mk_mapping(
             &format!(r"D:\Folder{i}"),
-            (-100_111 - i as i64, &format!("Channel {i}")),
+            (-100_111 - i64::from(i), &format!("Channel {i}")),
             None,
             SyncMode::Mirror,
             DeletePolicy::KeepRemote,
@@ -329,7 +329,7 @@ fn interaction_parity_settings_remove_alt_s_and_esc() {
     for i in 0..13 {
         ui.mappings.push(mk_mapping(
             &format!(r"D:\Extra{i}"),
-            (-100_500 - i as i64, &format!("Extra {i}")),
+            (-100_500 - i64::from(i), &format!("Extra {i}")),
             None,
             SyncMode::Mirror,
             DeletePolicy::KeepRemote,
@@ -364,7 +364,7 @@ fn step3_snapshots_cover_single_three_fifteen_settings_and_overlap() {
     for i in 3..15 {
         fifteen.mappings.push(mk_mapping(
             &format!(r"D:\Folder{i}"),
-            (-100_300 - i as i64, &format!("Channel {i}")),
+            (-100_300 - i64::from(i), &format!("Channel {i}")),
             None,
             SyncMode::Mirror,
             DeletePolicy::KeepRemote,
@@ -422,7 +422,7 @@ fn step3_list_viewport_grows_dynamically_on_resize() {
     for i in 3..18 {
         ui.mappings.push(mk_mapping(
             &format!(r"D:\Folder{i}"),
-            (-100_300 - i as i64, &format!("Channel {i}")),
+            (-100_300 - i64::from(i), &format!("Channel {i}")),
             None,
             SyncMode::Mirror,
             DeletePolicy::KeepRemote,

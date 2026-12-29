@@ -78,8 +78,7 @@ fn current_windows_user_sid() -> Result<String, TgTrunkError> {
         .get_or_init(|| {
             // Invoke System32 explicitly so Git Bash `whoami.exe` on PATH cannot shadow it.
             let sys_root = std::env::var_os("SystemRoot")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+                .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
             let whoami = sys_root.join("System32").join("whoami.exe");
             let out = std::process::Command::new(whoami)
                 .args(["/user", "/fo", "csv", "/nh"])
@@ -94,8 +93,7 @@ fn current_windows_user_sid() -> Result<String, TgTrunkError> {
                 .trim()
                 .rsplit(',')
                 .next()
-                .map(|part| part.trim().trim_matches('"'))
-                .unwrap_or_default();
+                .map_or_default(|part| part.trim().trim_matches('"'));
             if !sid.starts_with("S-1-")
                 || !sid
                     .bytes()
