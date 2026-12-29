@@ -32,6 +32,7 @@ tempfile.workspace = true
 termprofile.workspace = true
 tgtrunk-engine = { path = "../tgtrunk-engine" }
 tgtrunk-fs = { path = "../tgtrunk-fs" }
+tgtrunk-ipc = { path = "../tgtrunk-ipc" }
 tgtrunk-meta = { path = "../tgtrunk-meta" }
 tgtrunk-model = { path = "../tgtrunk-model" }
 tgtrunk-secrets = { path = "../tgtrunk-secrets" }
@@ -47,4 +48,5 @@ tui-tree-widget.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+tgtrunk-ipc = { path = "../tgtrunk-ipc", features = ["test-support"] }
 zip.workspace = true

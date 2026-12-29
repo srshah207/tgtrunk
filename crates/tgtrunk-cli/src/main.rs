@@ -1,5 +1,6 @@
 //! Thin M1 CLI consumer over `tgtrunk-engine`.
 
+mod daemon_client;
 mod release_updater;
 mod tui;
 
@@ -112,6 +113,34 @@ enum Command {
     Watch,
     /// Show configured bindings, channels, checkpoints, and pending jobs
     Status,
+    /// Manage the background tgtrunkd sync daemon
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum AutostartMode {
+    On,
+    Off,
+}
+
+#[derive(Debug, Subcommand, PartialEq, Eq)]
+enum DaemonAction {
+    /// Start the background tgtrunkd daemon
+    Start,
+    /// Stop the running background tgtrunkd daemon
+    Stop,
+    /// Show background tgtrunkd status
+    Status,
+    /// Restart the background tgtrunkd daemon
+    Restart,
+    /// Enable or disable starting tgtrunkd at login
+    Autostart {
+        #[arg(value_enum)]
+        mode: AutostartMode,
+    },
 }
 
 fn now_unix() -> i64 {
@@ -144,7 +173,7 @@ fn main() -> Result<()> {
 async fn async_main() -> Result<()> {
     let cli = Cli::parse();
     if cli.rollback {
-        return run_rollback_command();
+        return run_rollback_command().await;
     }
     let command = match cli.command {
         Some(cmd) => cmd,
@@ -178,17 +207,123 @@ async fn async_main() -> Result<()> {
         }
         Command::Sync { binding } => run_sync_command(&data_dir, binding).await,
         Command::Watch => run_watch_command(&data_dir).await,
-        Command::Status => run_status_command(&data_dir),
+        Command::Status => run_status_command(&data_dir).await,
+        Command::Daemon { action } => run_daemon_command(&data_dir, action).await,
     }
 }
 
-fn run_rollback_command() -> Result<()> {
+async fn run_daemon_command(data_dir: &Path, action: DaemonAction) -> Result<()> {
+    use tgtrunk_model::SyncDaemonClient;
+
+    match action {
+        DaemonAction::Start => {
+            let client =
+                daemon_client::connect_or_spawn_daemon(data_dir, |msg| println!("{msg}")).await?;
+            let status = client.status().await?;
+            println!(
+                "tgtrunkd v{} running (pid {}, {:?}).",
+                status.daemon_version, status.pid, status.health
+            );
+            Ok(())
+        }
+        DaemonAction::Stop => {
+            if daemon_client::stop_running_daemon_any_version(
+                data_dir,
+                daemon_client::DAEMON_STOP_TIMEOUT,
+            )
+            .await?
+            {
+                println!("tgtrunkd stopped.");
+            } else {
+                println!("tgtrunkd is not running.");
+            }
+            Ok(())
+        }
+        DaemonAction::Status => {
+            match daemon_client::try_connect_running_daemon(data_dir).await {
+                Ok(Some(client)) => {
+                    let st = client.status().await?;
+                    println!(
+                        "tgtrunkd v{} running (pid {}, {:?}, autostart: {}).",
+                        st.daemon_version,
+                        st.pid,
+                        st.health,
+                        if st.autostart_enabled { "on" } else { "off" }
+                    );
+                }
+                Ok(None) if daemon_client::is_daemon_lock_held(data_dir)? => {
+                    println!("tgtrunkd is starting up (lock held).");
+                }
+                Ok(None) => println!("tgtrunkd is stopped."),
+                Err(TgTrunkError::DaemonVersionMismatch { running, expected }) => {
+                    println!(
+                        "tgtrunkd v{running} running (CLI expects v{expected}); run `tgtrunk daemon restart`."
+                    );
+                }
+                Err(err) => return Err(err.into()),
+            }
+            Ok(())
+        }
+        DaemonAction::Restart => {
+            let _ = daemon_client::stop_running_daemon_any_version(
+                data_dir,
+                daemon_client::DAEMON_STOP_TIMEOUT,
+            )
+            .await?;
+            let client =
+                daemon_client::connect_or_spawn_daemon(data_dir, |msg| println!("{msg}")).await?;
+            let st = client.status().await?;
+            println!(
+                "tgtrunkd v{} restarted (pid {}).",
+                st.daemon_version, st.pid
+            );
+            Ok(())
+        }
+        DaemonAction::Autostart { mode } => {
+            let enabled = matches!(mode, AutostartMode::On);
+            match daemon_client::try_connect_running_daemon(data_dir).await {
+                Ok(Some(client)) => {
+                    let saved = client.set_autostart(enabled).await?;
+                    println!(
+                        "Start at login is now {}.",
+                        if saved { "on" } else { "off" }
+                    );
+                }
+                Ok(None) => {
+                    let db_path = local_db_path(data_dir);
+                    let ws = SqliteWorkspaceStore::open(&db_path)
+                        .with_context(|| format!("failed to open '{}'", db_path.display()))?;
+                    let mut prefs = ws.load_ui_preferences()?;
+                    prefs.start_at_login = enabled;
+                    ws.save_ui_preferences(&prefs)?;
+                    println!(
+                        "Saved start_at_login = {}; run `tgtrunk daemon start` to apply OS startup registration.",
+                        if enabled { "on" } else { "off" }
+                    );
+                }
+                Err(err) => return Err(err.into()),
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn run_rollback_command() -> Result<()> {
     let exe_path = std::env::current_exe().context("failed to locate current executable")?;
     let install_dir = exe_path
         .parent()
         .context("current executable has no parent directory")?;
     let backup_dir = release_updater::backup_dir_for(install_dir);
+    let data_dir = app_data_dir()?;
+    let was_running = daemon_client::stop_running_daemon_any_version(
+        &data_dir,
+        daemon_client::DAEMON_STOP_TIMEOUT,
+    )
+    .await?;
     release_updater::rollback_from_backup(install_dir, &backup_dir)?;
+    if was_running {
+        let _ = daemon_client::spawn_detached_daemon(install_dir);
+    }
     println!(
         "Restored previous version into '{}' from '{}'.",
         display_path(install_dir),
@@ -1230,6 +1365,18 @@ fn run_init_command(
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 async fn run_sync_command(data_dir: &Path, target_binding: Option<BindingId>) -> Result<()> {
+    if let Some(client) = daemon_client::try_connect_running_daemon(data_dir).await? {
+        use tgtrunk_model::SyncDaemonClient;
+        match target_binding {
+            Some(id) => client.sync_binding(id).await?,
+            None => client.sync_all().await?,
+        }
+        println!("Sync completed on running tgtrunkd.");
+        return Ok(());
+    }
+    if daemon_client::is_daemon_lock_held(data_dir)? {
+        bail!("tgtrunkd is starting up and holds local.db; retry in a moment");
+    }
     if !ensure_nm_setup_ready(data_dir).await? {
         return Ok(());
     }
@@ -1307,31 +1454,77 @@ async fn run_sync_command(_data_dir: &Path, _target_binding: Option<BindingId>) 
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 async fn run_watch_command(data_dir: &Path) -> Result<()> {
+    use tgtrunk_model::{DaemonEvent, SyncDaemonClient};
+
     if !ensure_nm_setup_ready(data_dir).await? {
         return Ok(());
     }
-    let coordinator = build_configured_coordinator(data_dir).await?;
-    if let Err(err) = coordinator.refresh_channel_titles().await {
-        tracing::warn!(error = %err, "failed to refresh channel titles before watch");
-    }
-    let rx = coordinator.subscribe();
-    let cancel = CancellationToken::new();
-    let progress_task = spawn_progress_reporter(rx, cancel.clone(), "Watching (Ctrl+C to stop)...");
-
-    let ctrl_c_cancel = cancel.clone();
-    let signal_task = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            ctrl_c_cancel.cancel();
+    let client = daemon_client::connect_or_spawn_daemon(data_dir, |msg| println!("{msg}")).await?;
+    let mut events = client.subscribe_events().await?;
+    let status = client.status().await?;
+    println!(
+        "Attached to tgtrunkd v{} (pid {}, Ctrl+C detaches; background sync continues).",
+        status.daemon_version, status.pid
+    );
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            ev = events.recv() => match ev {
+                Some(DaemonEvent::Binding(b)) => match b.event {
+                    SyncEvent::Started => println!("Sync started"),
+                    SyncEvent::Uploaded { rel_path, .. } => {
+                        println!("Uploaded {}", rel_path.as_str())
+                    }
+                    SyncEvent::Downloaded { rel_path, .. } => {
+                        println!("Downloaded {}", rel_path.as_str())
+                    }
+                    SyncEvent::Skipped { rel_path, reason } => {
+                        println!("Skipped {} ({reason})", rel_path.as_str())
+                    }
+                    SyncEvent::Deleted { rel_path, side } => {
+                        println!("Deleted {} ({side:?})", rel_path.as_str())
+                    }
+                    SyncEvent::Conflict {
+                        rel_path,
+                        conflict_path,
+                    } => {
+                        println!(
+                            "Conflict kept both: {} / {}",
+                            rel_path.as_str(),
+                            conflict_path.as_str()
+                        )
+                    }
+                    SyncEvent::DeleteGuardPaused {
+                        count,
+                        total_synced,
+                    } => {
+                        println!("Deletes paused ({count} of {total_synced} files); review in TUI")
+                    }
+                    SyncEvent::IndexUnavailable { reason } => {
+                        eprintln!("Remote index unavailable: {reason}")
+                    }
+                    SyncEvent::Error { message } => eprintln!("Sync error: {message}"),
+                    SyncEvent::Finished => println!("Sync finished"),
+                    SyncEvent::Progress { .. } | SyncEvent::CheckpointWritten { .. } => {}
+                },
+                Some(DaemonEvent::ResyncRequired) => println!("(events lagged; state still syncing)"),
+                Some(DaemonEvent::ShuttingDown) => {
+                    println!("tgtrunkd is shutting down.");
+                    break;
+                }
+                Some(DaemonEvent::AuthStateChanged { step, error }) => {
+                    if let Some(err) = error {
+                        eprintln!("Auth ({step:?}): {err}");
+                    } else {
+                        println!("Auth state: {step:?}");
+                    }
+                }
+                Some(DaemonEvent::StatusChanged(st)) => println!("Status: {:?}", st.health),
+                None => break,
+            }
         }
-    });
-
-    let watch_result = coordinator.watch(cancel.clone()).await;
-    cancel.cancel();
-    signal_task.abort();
-    let _ = progress_task.await;
-
-    watch_result.context("watch loop failed")?;
-    println!("Stopped watching.");
+    }
+    println!("Detached. Background sync keeps running (`tgtrunk daemon stop` to stop).");
     Ok(())
 }
 
@@ -1356,7 +1549,25 @@ async fn run_tui_command(_data_dir: &Path) -> Result<()> {
     Err(unsupported_tdlib_error("interactive TDLib dashboard"))
 }
 
-fn run_status_command(data_dir: &Path) -> Result<()> {
+async fn run_status_command(data_dir: &Path) -> Result<()> {
+    match daemon_client::try_connect_running_daemon(data_dir).await {
+        Ok(Some(client)) => {
+            use tgtrunk_model::SyncDaemonClient;
+            let statuses = client.list_bindings().await?;
+            print!("{}", format_status_lines(&statuses));
+            return Ok(());
+        }
+        Ok(None) if daemon_client::is_daemon_lock_held(data_dir)? => {
+            bail!("tgtrunkd is starting up and holds local.db; run `tgtrunk daemon status`");
+        }
+        Ok(None) => {}
+        Err(TgTrunkError::DaemonVersionMismatch { running, expected }) => {
+            bail!(
+                "tgtrunkd v{running} running (CLI expects v{expected}); run `tgtrunk daemon restart`"
+            );
+        }
+        Err(err) => return Err(err.into()),
+    }
     let db_path = local_db_path(data_dir);
     if !db_path.exists() {
         // Avoid creating an empty local.db just by inspecting status before onboarding.
@@ -1666,10 +1877,12 @@ mod tests {
         assert_eq!(default_folder_placeholder(), expected);
     }
 
-    #[test]
-    fn status_command_does_not_create_local_db_when_missing() {
+    #[tokio::test]
+    async fn status_command_does_not_create_local_db_when_missing() {
         let temp = tempfile::tempdir().expect("tempdir");
-        run_status_command(temp.path()).expect("status on fresh dir must succeed");
+        run_status_command(temp.path())
+            .await
+            .expect("status on fresh dir must succeed");
         assert!(
             !local_db_path(temp.path()).exists(),
             "status must not create an empty local.db on first run"
@@ -1931,6 +2144,60 @@ mod tests {
                 .command,
             Some(Command::Status)
         );
+
+        assert_eq!(
+            Cli::try_parse_from(["tgtrunk", "daemon", "start"])
+                .expect("daemon start")
+                .command,
+            Some(Command::Daemon {
+                action: DaemonAction::Start,
+            })
+        );
+        assert_eq!(
+            Cli::try_parse_from(["tgtrunk", "daemon", "stop"])
+                .expect("daemon stop")
+                .command,
+            Some(Command::Daemon {
+                action: DaemonAction::Stop,
+            })
+        );
+        assert_eq!(
+            Cli::try_parse_from(["tgtrunk", "daemon", "status"])
+                .expect("daemon status")
+                .command,
+            Some(Command::Daemon {
+                action: DaemonAction::Status,
+            })
+        );
+        assert_eq!(
+            Cli::try_parse_from(["tgtrunk", "daemon", "restart"])
+                .expect("daemon restart")
+                .command,
+            Some(Command::Daemon {
+                action: DaemonAction::Restart,
+            })
+        );
+        assert_eq!(
+            Cli::try_parse_from(["tgtrunk", "daemon", "autostart", "on"])
+                .expect("daemon autostart on")
+                .command,
+            Some(Command::Daemon {
+                action: DaemonAction::Autostart {
+                    mode: AutostartMode::On,
+                },
+            })
+        );
+        assert_eq!(
+            Cli::try_parse_from(["tgtrunk", "daemon", "autostart", "off"])
+                .expect("daemon autostart off")
+                .command,
+            Some(Command::Daemon {
+                action: DaemonAction::Autostart {
+                    mode: AutostartMode::Off,
+                },
+            })
+        );
+        assert!(Cli::try_parse_from(["tgtrunk", "daemon", "autostart", "invalid"]).is_err());
     }
 
     #[test]

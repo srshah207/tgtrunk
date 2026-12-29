@@ -11,6 +11,9 @@ members = [
   "crates/tgtrunk-engine",
   "crates/tgtrunk-ipc",
   "crates/tgtrunk-daemon",
+  "crates/tgtrunk-tray",
+  "crates/tgtrunk-mount-windows",
+  "crates/tgtrunk-mount-linux",
   "crates/tgtrunk-cli",
 ]
 
@@ -41,9 +44,11 @@ auto-launch = "0.6.1"
 base64 = "0.23"
 clap = { version = "4.6", features = ["derive"] }
 cliclack = "0.5"
+cloud-filter = "0.0.6"
 crossterm = "0.29"
 directories = "6.0"
 futures-core = "0.3"
+fuser = "0.19.0"
 getrandom = "0.4"
 hex = "0.4"
 indicatif = "0.18"
@@ -51,6 +56,7 @@ interprocess = { version = "2.4.3", features = ["tokio"] }
 jiff = { version = "1.1", default-features = false, features = ["std"] }
 keyring = "4.2"
 loro = "1.21"
+muda = "0.22.3"
 notify-debouncer-full = "0.8"
 opaline = "0.5.1"
 open = "5.4.5"
@@ -71,6 +77,7 @@ tokio = { version = "1", default-features = false, features = ["sync"] }
 tokio-util = { version = "0.7", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = "0.29.0"
 tui_confirm_dialog = "0.4.1"
 tui-input = "0.15.6"
 tui-tree-widget = "0.24.1"
