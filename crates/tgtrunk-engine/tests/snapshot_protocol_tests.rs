@@ -373,3 +373,69 @@ async fn legacy_pinned_snapshot_upgrades_to_immutable_snapshot_without_edit_medi
         n.starts_with(&format_immutable_snapshot_name(clock.now_unix(), dev.device_id)[..18])
     }));
 }
+
+#[test]
+fn throttled_gc_deletions_caps_at_five_messages_per_tick() {
+    use tgtrunk_engine::snapshot_protocol::{MAX_GC_DELETES_PER_TICK, select_gc_deletions_capped};
+
+    let base_meta = LoroMetadataStore::new(1).expect("base");
+    let s1 = seed_doc_with_file(1, "s1.txt");
+    base_meta.import_bytes(&s1).expect("imp s1");
+    let vv1 = base_meta.version_vector();
+
+    let s2_meta = LoroMetadataStore::new(2).expect("s2");
+    s2_meta.import_bytes(&s1).expect("imp s1");
+    s2_meta
+        .import_bytes(&seed_doc_with_file(2, "s2.txt"))
+        .expect("imp s2");
+    let vv2 = s2_meta.version_vector();
+
+    let s3_meta = LoroMetadataStore::new(3).expect("s3");
+    s3_meta
+        .import_bytes(&s2_meta.export_snapshot().expect("snap"))
+        .expect("imp");
+    s3_meta
+        .import_bytes(&seed_doc_with_file(3, "s3.txt"))
+        .expect("imp s3");
+    let vv3 = s3_meta.version_vector();
+
+    let snapshots = vec![
+        GcSnapshot {
+            msg_id: MessageId::new(100),
+            base_max_msg_id: MessageId::new(0),
+            created_unix: 1000,
+            vv: vv1.clone(),
+        },
+        GcSnapshot {
+            msg_id: MessageId::new(200),
+            base_max_msg_id: MessageId::new(100),
+            created_unix: 2000,
+            vv: vv2,
+        },
+        GcSnapshot {
+            msg_id: MessageId::new(300),
+            base_max_msg_id: MessageId::new(200),
+            created_unix: 3000,
+            vv: vv3,
+        },
+    ];
+    let candidates: Vec<GcCandidate> = (1..=8)
+        .map(|i| GcCandidate {
+            msg_id: MessageId::new(i),
+            created_unix: 1000,
+            vv: vv1.clone(),
+        })
+        .collect();
+    let batch = select_gc_deletions_capped(
+        &snapshots,
+        &candidates,
+        1000 + SNAPSHOT_GC_GRACE_SECS + 10,
+        |newer, older| {
+            base_meta
+                .vv_strictly_dominates(newer, older)
+                .unwrap_or(false)
+        },
+    );
+    assert_eq!(MAX_GC_DELETES_PER_TICK, 5);
+    assert_eq!(batch.len(), 5);
+}

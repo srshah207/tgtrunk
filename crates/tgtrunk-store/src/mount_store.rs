@@ -289,6 +289,74 @@ impl SqliteWorkspaceStore {
         }
         Ok(())
     }
+
+    /// Passively caches one snapshot's VersionVector metadata for zero-download auto-GC.
+    pub fn upsert_snapshot_index_entry(
+        &self,
+        entry: &SnapshotIndexEntry,
+    ) -> Result<(), TgTrunkError> {
+        let conn = lock_connection(&self.conn)?;
+        conn.execute(
+            "INSERT INTO snapshot_index (
+                channel_id, msg_id, base_max_msg_id, created_at, vv_blob, is_legacy
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(channel_id, msg_id) DO UPDATE SET
+                base_max_msg_id = excluded.base_max_msg_id,
+                created_at = excluded.created_at,
+                vv_blob = excluded.vv_blob,
+                is_legacy = excluded.is_legacy",
+            params![
+                entry.channel_id.get(),
+                entry.msg_id.get(),
+                entry.base_max_msg_id.get(),
+                entry.created_at,
+                entry.vv_blob,
+                i64::from(entry.is_legacy),
+            ],
+        )
+        .map_err(storage_err)?;
+        Ok(())
+    }
+
+    /// Lists indexed snapshots for one channel ordered oldest first.
+    pub fn list_snapshot_index_entries(
+        &self,
+        channel_id: tgtrunk_model::ChannelId,
+    ) -> Result<Vec<SnapshotIndexEntry>, TgTrunkError> {
+        let conn = lock_connection(&self.conn)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT channel_id, msg_id, base_max_msg_id, created_at, vv_blob, is_legacy
+                 FROM snapshot_index
+                 WHERE channel_id = ?1
+                 ORDER BY created_at ASC, msg_id ASC",
+            )
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map(params![channel_id.get()], |row| {
+                Ok(SnapshotIndexEntry {
+                    channel_id: tgtrunk_model::ChannelId::new(row.get(0)?),
+                    msg_id: tgtrunk_model::MessageId::new(row.get(1)?),
+                    base_max_msg_id: tgtrunk_model::MessageId::new(row.get(2)?),
+                    created_at: row.get(3)?,
+                    vv_blob: row.get(4)?,
+                    is_legacy: row.get::<_, i64>(5)? != 0,
+                })
+            })
+            .map_err(storage_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
+    }
+}
+
+/// Passive local record of one channel snapshot's encoded Loro `VersionVector` (`0007`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotIndexEntry {
+    pub channel_id: tgtrunk_model::ChannelId,
+    pub msg_id: tgtrunk_model::MessageId,
+    pub base_max_msg_id: tgtrunk_model::MessageId,
+    pub created_at: i64,
+    pub vv_blob: Vec<u8>,
+    pub is_legacy: bool,
 }
 
 fn row_to_mount_node_state(row: &Row<'_>) -> rusqlite::Result<MountNodeState> {

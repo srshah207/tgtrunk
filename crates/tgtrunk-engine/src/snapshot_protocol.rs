@@ -14,6 +14,10 @@ pub const SNAPSHOT_GC_GRACE_SECS: i64 = 7 * 24 * 60 * 60;
 pub const RETAINED_SNAPSHOT_COUNT: usize = 3;
 /// Minimum number of strictly dominating newer snapshots required before GC deletes a candidate.
 pub const MIN_DOMINATING_SNAPSHOTS: usize = 2;
+/// Maximum messages deleted per GC tick so cleanup never trips Telegram FloodWait limits.
+pub const MAX_GC_DELETES_PER_TICK: usize = 5;
+/// Background interval between automatic immutable-snapshot GC passes.
+pub const SNAPSHOT_GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
 /// Parsed snapshot descriptor unifying immutable JSON snapshots and legacy pinned `snapshot.loro`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +116,32 @@ where
         }
     }
     out
+}
+
+/// Same as [`select_gc_deletions`], skipping entries without VV bytes and capping at [`MAX_GC_DELETES_PER_TICK`].
+pub fn select_gc_deletions_capped<F>(
+    snapshots: &[GcSnapshot],
+    candidates: &[GcCandidate],
+    now_unix: i64,
+    strictly_dominates: F,
+) -> Vec<MessageId>
+where
+    F: Fn(&[u8], &[u8]) -> bool,
+{
+    let known_snaps: Vec<GcSnapshot> = snapshots
+        .iter()
+        .filter(|s| !s.vv.is_empty())
+        .cloned()
+        .collect();
+    let known_cands: Vec<GcCandidate> = candidates
+        .iter()
+        .filter(|c| !c.vv.is_empty())
+        .cloned()
+        .collect();
+    let mut selected =
+        select_gc_deletions(&known_snaps, &known_cands, now_unix, strictly_dominates);
+    selected.truncate(MAX_GC_DELETES_PER_TICK);
+    selected
 }
 
 /// Selects messages to import during recovery: up to 3 latest immutable snapshots (plus legacy if no immutable exists).

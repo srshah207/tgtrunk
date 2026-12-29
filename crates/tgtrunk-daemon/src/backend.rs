@@ -405,6 +405,88 @@ impl CoordinatorDaemonBackend {
         if let Err(err) = self.replay_dirty_mount_nodes(is_premium) {
             warn!("dirty mount replay skipped: {err}");
         }
+        // Schedule low-frequency throttled immutable snapshot auto-GC (<= 5 deletes / 6h tick).
+        let gc_backend = Arc::clone(self);
+        let gc_cancel = self.shutdown.child_token();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(tgtrunk_engine::snapshot_protocol::SNAPSHOT_GC_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    () = gc_cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        if let Err(err) = gc_backend.run_snapshot_gc_tick().await {
+                            warn!("snapshot auto-GC tick skipped: {err}");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Evaluates indexed snapshot VVs per active channel and deletes up to 5 dominated stale snapshots.
+    pub async fn run_snapshot_gc_tick(&self) -> Result<usize, TgTrunkError> {
+        let Some(transport) = self.runtime.read().await.transport.clone() else {
+            return Ok(0);
+        };
+        let now = SystemClock.now_unix();
+        let meta = LoroMetadataStore::new(1)?;
+        let channels = self.ws.list_channels()?;
+        let bindings = self.ws.list_bindings()?;
+        let mount_bindings = self.ws.list_mount_only_bindings()?;
+        let mut deleted_total = 0_usize;
+
+        for ch in channels {
+            let active = bindings
+                .iter()
+                .chain(mount_bindings.iter())
+                .any(|b| b.channel_id == ch.channel_id && !b.paused);
+            if !active {
+                continue;
+            }
+            let can_write = self
+                .flood_scheduler
+                .lock()
+                .ok()
+                .is_none_or(|mut s| s.can_write(ch.channel_id, now));
+            if !can_write {
+                continue;
+            }
+            let indexed = self.ws.list_snapshot_index_entries(ch.channel_id)?;
+            if indexed.len() < 3 {
+                continue;
+            }
+            let snaps: Vec<tgtrunk_engine::snapshot_protocol::GcSnapshot> = indexed
+                .iter()
+                .map(|r| tgtrunk_engine::snapshot_protocol::GcSnapshot {
+                    msg_id: r.msg_id,
+                    base_max_msg_id: r.base_max_msg_id,
+                    created_unix: r.created_at,
+                    vv: r.vv_blob.clone(),
+                })
+                .collect();
+            let cands: Vec<tgtrunk_engine::snapshot_protocol::GcCandidate> = indexed
+                .iter()
+                .map(|r| tgtrunk_engine::snapshot_protocol::GcCandidate {
+                    msg_id: r.msg_id,
+                    created_unix: r.created_at,
+                    vv: r.vv_blob.clone(),
+                })
+                .collect();
+            let to_delete = tgtrunk_engine::snapshot_protocol::select_gc_deletions_capped(
+                &snaps,
+                &cands,
+                now,
+                |newer, older| meta.vv_strictly_dominates(newer, older).unwrap_or(false),
+            );
+            if !to_delete.is_empty() {
+                transport.delete_messages(ch.channel_id, &to_delete).await?;
+                deleted_total += to_delete.len();
+            }
+        }
+        Ok(deleted_total)
     }
 
     /// Scans `dirty_local` nodes after reboot, verifies SHA-256 + size cap, and queues uploads.
