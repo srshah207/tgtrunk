@@ -1,4 +1,5 @@
 //! End-to-end multi-device tests for `tgtrunk-engine` over offline `FakeTransport`.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;
 

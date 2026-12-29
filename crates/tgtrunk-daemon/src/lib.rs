@@ -3,6 +3,7 @@
 mod autostart;
 mod backend;
 mod lockfile;
+pub mod log_rotation;
 pub mod macos_mount;
 
 pub use autostart::{AutoStartRegistrar, OsAutoStartRegistrar, apply_autostart_preference};

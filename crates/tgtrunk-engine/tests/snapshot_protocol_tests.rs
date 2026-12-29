@@ -1,4 +1,5 @@
 //! Tests for immutable epoch snapshots, recovery retention, GC grace rules, and legacy upgrade.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[allow(dead_code)]
 mod support;

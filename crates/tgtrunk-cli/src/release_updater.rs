@@ -6,11 +6,15 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use minisign_verify::{PublicKey, Signature};
 use self_update::http::header::ACCEPT;
 use sha2::{Digest, Sha256};
 
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+const CHECKSUMS_SIG_ASSET_NAME: &str = "SHA256SUMS.txt.minisig";
+/// Release Minisign public key (empty until the repo owner sets GitHub Secrets and embeds it).
+pub const RELEASE_MINISIGN_PUBLIC_KEY: &str = "";
 const BACKUP_DIR_NAME: &str = ".tgtrunk-update-backup";
 const BACKUP_MARKER_FILE: &str = ".tgtrunk-backup";
 const STAGED_DIR_NAME: &str = ".tgtrunk-update-staged";
@@ -24,6 +28,7 @@ pub struct AvailableRelease {
     pub asset_name: String,
     pub download_url: String,
     pub checksums_url: String,
+    pub checksums_sig_url: String,
     pub release_notes: String,
 }
 
@@ -134,6 +139,11 @@ pub fn check_latest_release(
         .iter()
         .find(|a| a.name().eq_ignore_ascii_case(CHECKSUMS_ASSET_NAME))
         .context("latest release is missing SHA256SUMS.txt; refusing unverified update")?;
+    let checksums_sig_asset = release
+        .assets()
+        .iter()
+        .find(|a| a.name().eq_ignore_ascii_case(CHECKSUMS_SIG_ASSET_NAME))
+        .context("latest release is missing SHA256SUMS.txt.minisig; refusing unverified update")?;
 
     let version = release.version().to_owned();
     let tag = if version.starts_with('v') {
@@ -147,6 +157,7 @@ pub fn check_latest_release(
         asset_name: asset.name().to_owned(),
         download_url: asset.download_url().to_owned(),
         checksums_url: checksums_asset.download_url().to_owned(),
+        checksums_sig_url: checksums_sig_asset.download_url().to_owned(),
         release_notes: release.body().unwrap_or_default().to_owned(),
     }))
 }
@@ -180,6 +191,36 @@ fn select_latest_newer_release(
         }
     }
     best
+}
+
+/// Verifies a `SHA256SUMS.txt` manifest against a prehashed Minisign signature (`allow_legacy = false`).
+pub fn verify_manifest_signature(
+    manifest_bytes: &[u8],
+    signature_text: &str,
+    public_key: &str,
+) -> Result<()> {
+    let trimmed_key = public_key.trim();
+    if trimmed_key.is_empty() {
+        bail!("release Minisign public key is not configured; refusing unverified update");
+    }
+    let pk = if trimmed_key.contains('\n') {
+        PublicKey::decode(trimmed_key)
+    } else {
+        PublicKey::from_base64(trimmed_key)
+    }
+    .context("invalid release Minisign public key")?;
+
+    let trimmed_sig = signature_text.trim();
+    if trimmed_sig.is_empty() {
+        bail!("release manifest signature ({CHECKSUMS_SIG_ASSET_NAME}) is missing");
+    }
+    let sig = Signature::decode(trimmed_sig)
+        .context("failed to decode Minisign signature for SHA256SUMS.txt")?;
+
+    // Reject legacy unhashed `"Ed"` signatures so large manifests remain streaming-safe and strict.
+    pk.verify(manifest_bytes, &sig, false)
+        .context("Minisign signature verification failed for SHA256SUMS.txt")?;
+    Ok(())
 }
 
 /// Streams `path` in bounded chunks and verifies its SHA-256 digest matches `expected_hex`.
@@ -242,6 +283,14 @@ pub fn download_and_verify_bundle(
         .request_header(ACCEPT, "application/octet-stream")
         .download_to(&mut checksums_buf)
         .context("failed to download SHA256SUMS.txt")?;
+    let mut sig_buf = Vec::new();
+    self_update::Download::from_url(&release.checksums_sig_url)
+        .request_header(ACCEPT, "application/octet-stream")
+        .download_to(&mut sig_buf)
+        .context("failed to download SHA256SUMS.txt.minisig")?;
+    let sig_text =
+        String::from_utf8(sig_buf).context("SHA256SUMS.txt.minisig is not valid UTF-8")?;
+    verify_manifest_signature(&checksums_buf, &sig_text, RELEASE_MINISIGN_PUBLIC_KEY)?;
     let manifest = String::from_utf8(checksums_buf).context("SHA256SUMS.txt is not valid UTF-8")?;
     let expected_hex =
         parse_sha256_manifest(&manifest, &release.asset_name).with_context(|| {
@@ -894,5 +943,64 @@ mod tests {
             "rollback must not copy .tgtrunk-backup marker into install_dir"
         );
         assert!(!backup_dir.exists());
+    }
+
+    // Official test vectors published in `minisign-verify` 0.3.2 (`src/lib.rs`).
+    const TEST_ED25519_PK: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+    const TEST_ED25519_PREHASHED_SIG: &str = "untrusted comment: signature from minisign secret key\n\
+        RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n\
+        trusted comment: timestamp:1556193335\tfile:test\n\
+        y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+bHwhEBg==";
+    const TEST_ED25519_LEGACY_SIG: &str = "untrusted comment: signature from minisign secret key\n\
+        RWQf6LRCGA9i59SLOFxz6NxvASXDJeRtuZykwQepbDEGt87ig1BNpWaVWuNrm73YiIiJbq71Wi+dP9eKL8OC351vwIasSSbXxwA=\n\
+        trusted comment: timestamp:1555779966\tfile:test\n\
+        QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfNQUaOAA==";
+
+    #[test]
+    fn verify_manifest_signature_accepts_valid_prehashed_ed25519_signature() {
+        verify_manifest_signature(b"test", TEST_ED25519_PREHASHED_SIG, TEST_ED25519_PK)
+            .expect("valid prehashed signature must pass");
+    }
+
+    #[test]
+    fn verify_manifest_signature_rejects_tampered_manifest_and_empty_key_and_missing_sig() {
+        let tampered =
+            verify_manifest_signature(b"tampered", TEST_ED25519_PREHASHED_SIG, TEST_ED25519_PK)
+                .expect_err("tampered manifest must fail");
+        assert!(
+            tampered
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("signature")
+        );
+
+        let missing_sig = verify_manifest_signature(b"test", "", TEST_ED25519_PK)
+            .expect_err("missing signature must fail");
+        assert!(
+            missing_sig
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("signature")
+        );
+
+        let unconfigured_key = verify_manifest_signature(b"test", TEST_ED25519_PREHASHED_SIG, "")
+            .expect_err("empty public key must fail closed");
+        assert!(
+            unconfigured_key
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("public key")
+        );
+    }
+
+    #[test]
+    fn verify_manifest_signature_rejects_legacy_unhashed_ed_signature() {
+        let err = verify_manifest_signature(b"test", TEST_ED25519_LEGACY_SIG, TEST_ED25519_PK)
+            .expect_err("legacy unhashed Ed signature must be rejected");
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("legacy") || msg.contains("algorithm") || msg.contains("signature"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -30,8 +30,10 @@ unused_must_use = "deny"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 dbg_macro = "warn"
+expect_used = "warn"
 todo = "warn"
 unimplemented = "warn"
+unwrap_used = "warn"
 
 # Optimize dependencies once in dev builds so tests run fast while workspace edits stay incremental.
 [profile.dev.package."*"]
@@ -57,7 +59,8 @@ interprocess = { version = "2.4.3", features = ["tokio"] }
 jiff = { version = "1.1", default-features = false, features = ["std"] }
 keyring = "4.2"
 loro = "1.21"
-muda = "0.22.3"
+minisign-verify = "0.3.0"
+muda = { version = "0.22.3", default-features = false }
 notify-debouncer-full = "0.8"
 opaline = "0.5.1"
 open = "5.4.5"
@@ -78,10 +81,11 @@ tokio = { version = "1", default-features = false, features = ["sync"] }
 tokio-util = { version = "0.7", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tray-icon = "0.29.0"
+tray-icon = { version = "0.29.0", default-features = false }
 tui_confirm_dialog = "0.4.1"
 tui-input = "0.15.6"
 tui-tree-widget = "0.24.1"
 uuid = { version = "1", features = ["v4", "serde"] }
-walkdir = "3.1"
+walkdir = "2.5"
+xattr = "1.7.0"
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }

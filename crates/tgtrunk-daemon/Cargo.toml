@@ -39,5 +39,8 @@ tgtrunk-mount-windows = { path = "../tgtrunk-mount-windows" }
 [target.'cfg(target_os = "linux")'.dependencies]
 tgtrunk-mount-linux = { path = "../tgtrunk-mount-linux" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+xattr.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

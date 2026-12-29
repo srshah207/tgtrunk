@@ -1,4 +1,5 @@
 //! Integration tests for `CoordinatorDaemonBackend` virtual-mount IPC commands (`M3.5a`).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
 

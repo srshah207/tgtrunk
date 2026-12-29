@@ -1,4 +1,5 @@
 //! Inode-table and rename boundary tests for Linux FUSE 3 mount adapter (runs on every OS).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use tgtrunk_model::{BindingId, ChannelId, HydrationState, NodeId, RelPath, VirtualMountEntry};
 use tgtrunk_mount_linux::VirtualInodeTable;

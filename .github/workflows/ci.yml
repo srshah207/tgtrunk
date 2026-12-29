@@ -33,3 +33,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  linters:
+    name: Clean-Code Linters (shellcheck, shfmt, actionlint, agnix)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint and check formatting of shell hooks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck shfmt
+          shellcheck .githooks/commit-msg
+          shfmt -d -i 2 -ci .githooks/commit-msg
+      - name: Install and run actionlint on GitHub Actions workflows
+        uses: taiki-e/install-action@v2
+        with:
+          tool: actionlint
+      - run: actionlint -color
+      - name: Validate agent instruction configs (agnix)
+        uses: agent-sh/agnix@v0.68.0
+        continue-on-error: true
+        with:
+          target: generic
+          version: v0.68.0

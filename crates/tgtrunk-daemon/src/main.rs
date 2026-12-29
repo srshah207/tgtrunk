@@ -1,11 +1,14 @@
 //! Windowless background owner binary (`tgtrunkd`) serving local IPC for TgTrunk clients.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
+use tgtrunk_daemon::log_rotation::{
+    LOG_FILE_NAME, MAX_LOG_BYTES, MAX_ROTATED_FILES, RotatingLogFile,
+};
 use tgtrunk_daemon::{AcquireOutcome, CoordinatorDaemonBackend, DaemonLock, OsAutoStartRegistrar};
 use tgtrunk_ipc::{DaemonRequestHandler, IpcDaemonClient, IpcDaemonServer, resolve_ipc_endpoint};
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -44,9 +47,10 @@ fn app_data_dir() -> Result<PathBuf> {
 }
 
 fn init_logging(data_dir: &std::path::Path) {
-    let log_path = data_dir.join("tgtrunkd.log");
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    if let Ok(file) = OpenOptions::new().create(true).append(true).open(log_path) {
+    if let Ok(file) =
+        RotatingLogFile::open(data_dir, LOG_FILE_NAME, MAX_LOG_BYTES, MAX_ROTATED_FILES)
+    {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(Mutex::new(file))

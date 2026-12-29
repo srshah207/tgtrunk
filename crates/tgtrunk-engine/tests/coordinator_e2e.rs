@@ -1,4 +1,5 @@
 //! End-to-end tests for `MultiBindingCoordinator`, `ChannelSession`, and `SubtreeFilter`.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[allow(dead_code)]
 mod support;

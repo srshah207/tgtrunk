@@ -1,4 +1,5 @@
 //! Unit tests for `TdlibHydrationBroker` range-prefetch, single-flight, retry, cancel, and LRU eviction.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
 use std::fs;
