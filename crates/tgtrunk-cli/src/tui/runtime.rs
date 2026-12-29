@@ -225,7 +225,11 @@ pub fn build_file_rows(ws: &SqliteWorkspaceStore, statuses: &[BindingStatus]) ->
         for f in files {
             let local_missing = st.binding.sync_mode == SyncMode::OnDemand
                 && f.msg_id.is_some()
-                && !st.binding.local_root.join(f.rel_path.as_str()).exists();
+                && !st
+                    .binding
+                    .local_root
+                    .as_ref()
+                    .is_some_and(|root| root.join(f.rel_path.as_str()).exists());
             let status = if skipped.contains(&f.node_id) {
                 FileStatusKind::Skipped
             } else if st.sync_in_flight && pending_len > 0 {
@@ -238,7 +242,7 @@ pub fn build_file_rows(ws: &SqliteWorkspaceStore, statuses: &[BindingStatus]) ->
             let local_root = if status == FileStatusKind::Cloud {
                 PathBuf::new()
             } else {
-                st.binding.local_root.clone()
+                st.binding.local_root.clone().unwrap_or_default()
             };
             rows.push(FileRow {
                 node_id: f.node_id,

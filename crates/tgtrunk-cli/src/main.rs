@@ -399,7 +399,11 @@ fn local_db_path(data_dir: &Path) -> PathBuf {
     data_dir.join("local.db")
 }
 
-pub(crate) fn display_path(path: &Path) -> String {
+pub(crate) fn display_binding_root(root: Option<&Path>) -> String {
+    root.map_or_else(|| "TgTrunk mount".to_owned(), display_path)
+}
+
+fn display_path(path: &Path) -> String {
     strip_verbatim_prefix(path.to_path_buf())
         .display()
         .to_string()
@@ -1264,7 +1268,7 @@ fn bind_folder_in_store(
     let binding = SyncBinding {
         binding_id: BindingId::new(),
         channel_id: channel.channel_id,
-        local_root: strip_verbatim_prefix(canonical_root.to_path_buf()),
+        local_root: Some(strip_verbatim_prefix(canonical_root.to_path_buf())),
         remote_prefix: None,
         sync_mode: SyncMode::Mirror,
         delete_policy: default_delete_policy,
@@ -1350,13 +1354,13 @@ fn run_init_command(
     if in_wizard {
         cliclack::log::success(format!(
             "Saved binding: {} -> {channel_title}",
-            display_path(&binding.local_root)
+            display_binding_root(binding.local_root.as_deref())
         ))?;
     } else {
         println!(
             "Saved binding {}: {} -> {channel_title}",
             binding.binding_id,
-            display_path(&binding.local_root)
+            display_binding_root(binding.local_root.as_deref())
         );
         println!("Next: run `tgtrunk` or `tgtrunk sync`");
     }
@@ -1391,7 +1395,10 @@ async fn run_sync_command(data_dir: &Path, target_binding: Option<BindingId>) ->
         .map(|s| {
             (
                 s.binding.binding_id,
-                (s.channel_title, display_path(&s.binding.local_root)),
+                (
+                    s.channel_title,
+                    display_binding_root(s.binding.local_root.as_deref()),
+                ),
             )
         })
         .collect();
@@ -1644,7 +1651,7 @@ fn format_status_lines(statuses: &[BindingStatus]) -> String {
         if idx > 0 {
             out.push('\n');
         }
-        let folder = display_path(&status.binding.local_root);
+        let folder = display_binding_root(status.binding.local_root.as_deref());
         let prefix = status
             .binding
             .remote_prefix
@@ -1985,11 +1992,10 @@ mod tests {
         assert_eq!(first.channel_id, ch_old.channel_id);
         assert_eq!(title_first, "Archive");
 
-        // Adding a second folder on the same channel succeeds instead of rejecting.
-        let (second, _) =
-            bind_folder_in_store(&ws, dir_b.path(), Some(ch_old.channel_id.get()), 101)
-                .expect("bind second folder on same channel");
-        assert_ne!(first.binding_id, second.binding_id);
+        // Canonical subtree rule (0006) rejects a second binding on the same channel root.
+        let dup_err = bind_folder_in_store(&ws, dir_b.path(), Some(ch_old.channel_id.get()), 101)
+            .expect_err("duplicate channel root binding must be rejected");
+        assert!(format!("{dup_err:#}").contains("overlaps"));
 
         // When multiple channels exist, omitting --channel picks the most recently seen.
         let ch_new = ChannelRecord {
@@ -2005,7 +2011,7 @@ mod tests {
             bind_folder_in_store(&ws, dir_c.path(), None, 102).expect("bind third folder");
         assert_eq!(third.channel_id, ch_new.channel_id);
         assert_eq!(title_third, "Work Docs");
-        assert_eq!(ws.list_bindings().expect("list bindings").len(), 3);
+        assert_eq!(ws.list_bindings().expect("list bindings").len(), 2);
     }
 
     #[test]
@@ -2013,7 +2019,7 @@ mod tests {
         let binding = SyncBinding {
             binding_id: BindingId::new(),
             channel_id: ChannelId::new(-100_987_654_321),
-            local_root: PathBuf::from(r"D:\Photos"),
+            local_root: Some(PathBuf::from(r"D:\Photos")),
             remote_prefix: None,
             sync_mode: SyncMode::Mirror,
             delete_policy: DeletePolicy::KeepRemote,

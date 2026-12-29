@@ -95,7 +95,7 @@ fn build_tree(state: &AppState, by: FolderGroupBy, width: usize) -> Vec<TreeItem
     let mut groups: BTreeMap<String, Vec<&BindingStatus>> = BTreeMap::new();
     for s in &state.bindings {
         let key = match by {
-            FolderGroupBy::ByFolder => crate::display_path(&s.binding.local_root),
+            FolderGroupBy::ByFolder => crate::display_binding_root(s.binding.local_root.as_deref()),
             FolderGroupBy::ByChannel => s.channel_title.clone(),
         };
         groups.entry(key).or_default().push(s);
@@ -108,7 +108,9 @@ fn build_tree(state: &AppState, by: FolderGroupBy, width: usize) -> Vec<TreeItem
                 .map(|m| {
                     let child = match by {
                         FolderGroupBy::ByFolder => m.channel_title.clone(),
-                        FolderGroupBy::ByChannel => crate::display_path(&m.binding.local_root),
+                        FolderGroupBy::ByChannel => {
+                            crate::display_binding_root(m.binding.local_root.as_deref())
+                        }
                     };
                     let name = truncate_text(&child, name_w);
                     let row = format!(
@@ -325,8 +327,8 @@ pub fn handle_key(
                 .bindings
                 .iter()
                 .find(|b| Some(b.binding.binding_id) == active_id)?;
-            Some(Action::OpenExternal(crate::display_path(
-                &b.binding.local_root,
+            Some(Action::OpenExternal(crate::display_binding_root(
+                b.binding.local_root.as_deref(),
             )))
         }
         KeyCode::Char('a') => Some(Action::Navigate(ActiveScreen::AddFolder)),

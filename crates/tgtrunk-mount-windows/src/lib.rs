@@ -174,6 +174,12 @@ mod imp {
         if marker.is_file() {
             return Ok(());
         }
+        if marker.exists() {
+            return Err(TgTrunkError::InvalidState(format!(
+                "ownership marker '{}' is not a regular file",
+                marker.display()
+            )));
+        }
         let is_empty = fs::read_dir(root)
             .map_err(|e| TgTrunkError::Filesystem(e.to_string()))?
             .next()

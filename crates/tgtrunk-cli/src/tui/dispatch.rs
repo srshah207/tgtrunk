@@ -333,7 +333,7 @@ pub(super) fn submit_add_folder(state: &mut AppState, views: &mut UiViews, ctx: 
         let binding = tgtrunk_model::SyncBinding {
             binding_id: BindingId::new(),
             channel_id: ch.channel_id,
-            local_root: root,
+            local_root: Some(root),
             remote_prefix: prefix,
             sync_mode: mode,
             delete_policy: policy,

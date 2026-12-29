@@ -369,6 +369,9 @@ impl LocalStore for SqliteLocalStore {
 }
 
 pub(crate) fn run_migrations_with_fk_guard(conn: &mut Connection) -> Result<(), TgTrunkError> {
+    let prev_version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(storage_err)?;
     // SQLite ignores `PRAGMA foreign_keys = OFF` inside transactions, so toggle outside.
     conn.execute_batch("PRAGMA foreign_keys = OFF;")
         .map_err(storage_err)?;
@@ -386,19 +389,61 @@ pub(crate) fn run_migrations_with_fk_guard(conn: &mut Connection) -> Result<(), 
             "migration left {violations} foreign-key violation(s)"
         )));
     }
+    if prev_version < 6 {
+        backfill_rel_path_fold(conn)?;
+    }
+    Ok(())
+}
+
+/// Folds `rel_path` using Unicode NFC + lowercase so macOS NFD and Windows/Linux paths match.
+pub(crate) fn fold_rel_path(rel_path: &RelPath) -> String {
+    let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+    nfc.normalize(rel_path.as_str()).to_lowercase()
+}
+
+fn backfill_rel_path_fold(conn: &Connection) -> Result<(), TgTrunkError> {
+    let rows: Vec<(String, String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT binding_id, node_id, rel_path FROM synced_files")
+            .map_err(storage_err)?;
+        let iter = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(storage_err)?;
+        iter.collect::<Result<Vec<_>, _>>().map_err(storage_err)?
+    };
+    let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+    for (binding_id, node_id, raw_path) in rows {
+        let folded = nfc.normalize(&raw_path).to_lowercase();
+        conn.execute(
+            "UPDATE synced_files SET rel_path_fold = ?3 WHERE binding_id = ?1 AND node_id = ?2",
+            params![binding_id, node_id, folded],
+        )
+        .map_err(storage_err)?;
+    }
     Ok(())
 }
 
 pub(crate) fn open_disk_connection(path: &Path) -> Result<Connection, TgTrunkError> {
     let mut conn = Connection::open(path).map_err(storage_err)?;
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")
-        .map_err(storage_err)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA foreign_keys = ON;",
+    )
+    .map_err(storage_err)?;
     run_migrations_with_fk_guard(&mut conn)?;
     Ok(conn)
 }
 
 pub(crate) fn open_memory_connection() -> Result<Connection, TgTrunkError> {
     let mut conn = Connection::open_in_memory().map_err(storage_err)?;
+    conn.execute_batch(
+        "PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA foreign_keys = ON;",
+    )
+    .map_err(storage_err)?;
     run_migrations_with_fk_guard(&mut conn)?;
     Ok(conn)
 }
@@ -501,12 +546,14 @@ pub(crate) fn upsert_synced_file_for_binding(
     let size_i64 = i64::try_from(entry.size).map_err(|_| {
         TgTrunkError::Storage(format!("file size exceeds SQLite INTEGER: {}", entry.size))
     })?;
+    let rel_path_fold = fold_rel_path(&entry.rel_path);
     conn.execute(
         "INSERT INTO synced_files (
-            binding_id, node_id, rel_path, name, size, mtime, sha256, msg_id, remote_file_id, device_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            binding_id, node_id, rel_path, rel_path_fold, name, size, mtime, sha256, msg_id, remote_file_id, device_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(binding_id, node_id) DO UPDATE SET
             rel_path = excluded.rel_path,
+            rel_path_fold = excluded.rel_path_fold,
             name = excluded.name,
             size = excluded.size,
             mtime = excluded.mtime,
@@ -518,6 +565,7 @@ pub(crate) fn upsert_synced_file_for_binding(
             binding_id.to_string(),
             entry.node_id.to_string(),
             entry.rel_path.as_str(),
+            rel_path_fold,
             entry.name,
             size_i64,
             entry.mtime,
@@ -602,19 +650,25 @@ pub(crate) fn enqueue_job_for_binding(
     rel_path: &RelPath,
     target_msg_id: Option<MessageId>,
 ) -> Result<QueueJobId, TgTrunkError> {
-    conn.execute(
-        "INSERT INTO transfer_queue (binding_id, kind, node_id, rel_path, target_msg_id)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            binding_id.to_string(),
-            job_kind_to_str(kind),
-            node_id.map(|id| id.to_string()),
-            rel_path.as_str(),
-            target_msg_id.map(MessageId::get),
-        ],
-    )
-    .map_err(storage_err)?;
-    Ok(QueueJobId::new(conn.last_insert_rowid()))
+    let id: i64 = conn
+        .query_row(
+            "INSERT INTO transfer_queue (binding_id, kind, node_id, rel_path, target_msg_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(binding_id, rel_path, kind) DO UPDATE SET
+                node_id = excluded.node_id,
+                target_msg_id = excluded.target_msg_id
+             RETURNING id",
+            params![
+                binding_id.to_string(),
+                job_kind_to_str(kind),
+                node_id.map(|id| id.to_string()),
+                rel_path.as_str(),
+                target_msg_id.map(MessageId::get),
+            ],
+            |r| r.get(0),
+        )
+        .map_err(storage_err)?;
+    Ok(QueueJobId::new(id))
 }
 
 pub(crate) fn list_pending_jobs_for_binding(
@@ -1251,7 +1305,7 @@ mod tests {
 
         let mut binding = ws.list_bindings().expect("list bindings").remove(0);
         binding.paused = true;
-        binding.local_root = PathBuf::from("D:/AlphaMoved");
+        binding.local_root = Some(PathBuf::from("D:/AlphaMoved"));
         ws.update_binding(&binding).expect("update binding");
 
         let loaded = store

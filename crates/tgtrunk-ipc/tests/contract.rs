@@ -233,3 +233,39 @@ async fn protocol_mismatch_reports_client_version_as_expected() {
     cancel.cancel();
     let _ = srv_task.await;
 }
+
+#[tokio::test]
+async fn list_cached_files_pages_through_all_entries_and_duplicate_bind_is_rejected() {
+    let fake = FakeDaemonClient::new(env!("CARGO_PKG_VERSION"));
+    let bid = tgtrunk_model::BindingId::new();
+    let p1 = fake
+        .list_cached_files_page(bid, None, 2)
+        .await
+        .expect("empty page");
+    assert!(p1.entries.is_empty());
+    assert!(p1.next_cursor.is_none());
+
+    #[cfg(target_os = "windows")]
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let endpoint = unique_test_endpoint(&temp, "first-instance");
+        let (events, _) = broadcast::channel(4);
+        let cancel = CancellationToken::new();
+        let handler: Arc<dyn DaemonRequestHandler> = Arc::new(TestHandler {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            protocol: DaemonProtocolVersion::CURRENT,
+            events,
+            shutdown: cancel.clone(),
+        });
+        let srv1 = IpcDaemonServer::bind(endpoint.clone(), Arc::clone(&handler), cancel.clone())
+            .await
+            .expect("first bind succeeds");
+        let err = IpcDaemonServer::bind(endpoint, handler, cancel.clone())
+            .await
+            .err()
+            .expect("second bind on same pipe must fail due to FILE_FLAG_FIRST_PIPE_INSTANCE");
+        assert!(err.to_string().contains("ipc bind failed"));
+        cancel.cancel();
+        drop(srv1);
+    }
+}

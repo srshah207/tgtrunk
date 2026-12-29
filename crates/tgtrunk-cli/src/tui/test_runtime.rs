@@ -205,7 +205,7 @@ async fn sign_out_action_preserves_bindings_and_api_keys_and_opens_step_2() {
     let binding = SyncBinding {
         binding_id: BindingId::new(),
         channel_id: ch.channel_id,
-        local_root: PathBuf::from("sync-dir"),
+        local_root: Some(PathBuf::from("sync-dir")),
         remote_prefix: Some(RelPath::parse("sub").expect("rel")),
         sync_mode: SyncMode::Mirror,
         delete_policy: DeletePolicy::KeepRemote,
@@ -312,7 +312,7 @@ async fn snapshot_loaded_none_clears_reload_in_flight_and_drains_pending() {
     let existing = tgtrunk_model::BindingStatus {
         binding: SyncBinding {
             binding_id: BindingId::new(),
-            local_root: temp.path().to_path_buf(),
+            local_root: Some(temp.path().to_path_buf()),
             channel_id: ChannelId(42),
             remote_prefix: None,
             sync_mode: SyncMode::Mirror,

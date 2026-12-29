@@ -123,8 +123,9 @@ fn lru_eviction_skips_pinned_and_dirty_and_evicts_oldest_clean_first() {
         node_id: NodeId::new(),
         hydration_state: HydrationState::Synced,
         pinned_offline: false,
-        dirty_local: false,
         staged_path: Some(PathBuf::from("a")),
+        staged_sha256: None,
+        staged_mtime: None,
         size_bytes: 600,
         last_error: None,
         updated_at: 10,
@@ -140,7 +141,6 @@ fn lru_eviction_skips_pinned_and_dirty_and_evicts_oldest_clean_first() {
     let dirty = MountNodeState {
         node_id: NodeId::new(),
         hydration_state: HydrationState::DirtyLocal,
-        dirty_local: true,
         updated_at: 2,
         size_bytes: 800,
         ..old_clean.clone()

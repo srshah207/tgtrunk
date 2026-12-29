@@ -5,8 +5,8 @@ use std::sync::Arc;
 use tgtrunk_daemon::{AutoStartRegistrar, CoordinatorDaemonBackend};
 use tgtrunk_ipc::DaemonRequestHandler;
 use tgtrunk_model::{
-    BindingId, ChannelId, ChannelRecord, DaemonCommand, DaemonResponse, DeletePolicy, DeviceId,
-    FileEntry, HydrationState, MountBindingRecord, MountNodeState, NodeId, RelPath, Sha256Hex,
+    BindingDraft, BindingId, ChannelId, ChannelRecord, DaemonCommand, DaemonResponse, DeletePolicy,
+    DeviceId, FileEntry, HydrationState, MountNodeState, NodeId, RelPath, Sha256Hex, SyncBinding,
     SyncMode, TgTrunkError, WorkspaceStore,
 };
 use tgtrunk_store::SqliteWorkspaceStore;
@@ -50,9 +50,10 @@ fn setup_backend() -> (
     let b1 = BindingId::new();
     let b2 = BindingId::new();
     for (bid, ch) in [(b1, ch1), (b2, ch2)] {
-        ws.create_mount_only_binding(&MountBindingRecord {
+        ws.create_mount_only_binding(&SyncBinding {
             binding_id: bid,
             channel_id: ch,
+            local_root: None,
             remote_prefix: None,
             sync_mode: SyncMode::OnDemand,
             delete_policy: DeletePolicy::KeepRemote,
@@ -180,4 +181,85 @@ async fn pin_blocks_dehydrate_cross_channel_rename_rejected_and_keep_remote_dele
             .expect("dismissed")
             .contains(&node_id)
     );
+}
+
+#[tokio::test]
+async fn create_binding_rejects_local_root_overlapping_mount_root() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mount_root = temp.path().join("TgTrunk");
+    let ws = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("ws"));
+    let backend = CoordinatorDaemonBackend::new(
+        temp.path().to_path_buf(),
+        "0.1.0",
+        ws,
+        Arc::new(NoopAutostart),
+        CancellationToken::new(),
+    )
+    .with_mount_provider(None)
+    .with_mount_root(mount_root.clone());
+
+    let reply = backend
+        .handle_command(DaemonCommand::CreateBinding(BindingDraft {
+            local_root: Some(mount_root.join("Courses")),
+            channel_id: ChannelId::new(-1_009),
+            channel_title: "Courses".to_owned(),
+            remote_prefix: None,
+            mode: SyncMode::Mirror,
+            delete_policy: DeletePolicy::KeepRemote,
+        }))
+        .await;
+    match reply {
+        DaemonResponse::Error { message, .. } => {
+            assert!(
+                message.contains("virtual mount root"),
+                "unexpected error: {message}"
+            );
+        }
+        other => panic!("expected overlap error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn list_cached_files_paginates_deterministically() {
+    let (_temp, ws, backend, b1, _b2, _node_id) = setup_backend();
+    for idx in 0..3 {
+        ws.binding_store(b1)
+            .upsert_synced_file(&FileEntry {
+                node_id: NodeId::new(),
+                rel_path: RelPath::parse(&format!("extra-{idx}.txt")).expect("rel"),
+                name: format!("extra-{idx}.txt"),
+                size: 10,
+                mtime: 1,
+                sha256: Sha256Hex::parse(&"c".repeat(64)).expect("sha"),
+                msg_id: None,
+                remote_file_id: None,
+                device_id: DeviceId::new(),
+            })
+            .expect("seed extra");
+    }
+    let DaemonResponse::CachedFiles(page1) = backend
+        .handle_command(DaemonCommand::ListCachedFiles {
+            binding_id: b1,
+            cursor: None,
+            limit: 2,
+        })
+        .await
+    else {
+        panic!("expected CachedFiles page 1");
+    };
+    assert_eq!(page1.entries.len(), 2);
+    assert!(page1.next_cursor.is_some());
+
+    let DaemonResponse::CachedFiles(page2) = backend
+        .handle_command(DaemonCommand::ListCachedFiles {
+            binding_id: b1,
+            cursor: page1.next_cursor,
+            limit: 2,
+        })
+        .await
+    else {
+        panic!("expected CachedFiles page 2");
+    };
+    assert_eq!(page2.entries.len(), 2);
+    assert!(page2.next_cursor.is_none());
 }

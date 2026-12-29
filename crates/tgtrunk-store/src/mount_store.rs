@@ -1,29 +1,34 @@
-//! SQLite persistence for mount-only bindings (`local_root IS NULL`) and `mount_node_state` (`0005`).
+//! SQLite persistence for mount-only bindings (`local_root IS NULL`) and `mount_node_state` (`0006`).
 
 use std::path::PathBuf;
 
-use rusqlite::{OptionalExtension, Row, params, types::Type};
+use rusqlite::{OptionalExtension, Row, TransactionBehavior, params, types::Type};
 use tgtrunk_model::{
-    BindingId, ChannelId, HydrationState, MountBindingRecord, MountNodeState, NodeId, RelPath,
+    BindingId, HydrationState, MountNodeState, NodeId, RelPath, Sha256Hex, SyncBinding,
     TgTrunkError,
 };
 
 use crate::sqlite_store::{lock_connection, storage_err};
 use crate::workspace_store::{
-    SqliteWorkspaceStore, delete_policy_to_str, str_to_delete_policy, str_to_sync_mode,
-    sync_mode_to_str,
+    SqliteWorkspaceStore, delete_policy_to_str, ensure_no_overlap, row_to_binding, sync_mode_to_str,
 };
 
 impl SqliteWorkspaceStore {
-    /// Persists a mount-only binding with `local_root = NULL` (no duplicate PC folder copy).
-    pub fn create_mount_only_binding(
-        &self,
-        binding: &MountBindingRecord,
-    ) -> Result<(), TgTrunkError> {
-        let conn = lock_connection(&self.conn)?;
+    /// Persists a mount-only `SyncBinding` (`local_root == None`) with canonical subtree checks.
+    pub fn create_mount_only_binding(&self, binding: &SyncBinding) -> Result<(), TgTrunkError> {
+        if binding.local_root.is_some() {
+            return Err(TgTrunkError::InvalidState(
+                "create_mount_only_binding requires local_root = None".to_owned(),
+            ));
+        }
+        let mut conn = lock_connection(&self.conn)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
         let prefix = binding.remote_prefix.as_ref().map(RelPath::as_str);
         let prefix_norm = prefix.unwrap_or("");
-        conn.execute(
+        ensure_no_overlap(&tx, binding.channel_id, None, prefix_norm, None)?;
+        tx.execute(
             "INSERT INTO sync_bindings (
                 binding_id, channel_id, local_root, remote_prefix, remote_prefix_norm,
                 sync_mode, delete_policy, paused, created_at
@@ -40,6 +45,7 @@ impl SqliteWorkspaceStore {
             ],
         )
         .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
         Ok(())
     }
 
@@ -47,14 +53,15 @@ impl SqliteWorkspaceStore {
     pub fn get_mount_only_binding(
         &self,
         binding_id: BindingId,
-    ) -> Result<Option<MountBindingRecord>, TgTrunkError> {
+    ) -> Result<Option<SyncBinding>, TgTrunkError> {
         let conn = lock_connection(&self.conn)?;
         conn.query_row(
-            "SELECT binding_id, channel_id, remote_prefix, sync_mode, delete_policy, paused, created_at
+            "SELECT binding_id, channel_id, local_root, remote_prefix,
+                    sync_mode, delete_policy, paused, created_at
              FROM sync_bindings
              WHERE binding_id = ?1 AND local_root IS NULL",
             params![binding_id.to_string()],
-            row_to_mount_binding,
+            row_to_binding,
         )
         .optional()
         .map_err(storage_err)
@@ -80,39 +87,40 @@ impl SqliteWorkspaceStore {
     }
 
     /// Lists all mount-only bindings (`local_root IS NULL`).
-    pub fn list_mount_only_bindings(&self) -> Result<Vec<MountBindingRecord>, TgTrunkError> {
+    pub fn list_mount_only_bindings(&self) -> Result<Vec<SyncBinding>, TgTrunkError> {
         let conn = lock_connection(&self.conn)?;
         let mut stmt = conn
             .prepare(
-                "SELECT binding_id, channel_id, remote_prefix, sync_mode, delete_policy, paused, created_at
+                "SELECT binding_id, channel_id, local_root, remote_prefix,
+                        sync_mode, delete_policy, paused, created_at
                  FROM sync_bindings
                  WHERE local_root IS NULL
                  ORDER BY created_at ASC, binding_id ASC",
             )
             .map_err(storage_err)?;
-        let rows = stmt
-            .query_map([], row_to_mount_binding)
-            .map_err(storage_err)?;
+        let rows = stmt.query_map([], row_to_binding).map_err(storage_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
     }
 
-    /// Upserts one node's hydration, pin, and dirty state so it survives daemon restarts.
+    /// Upserts one node's hydration, pin, and staged write-back state so it survives restarts.
     pub fn upsert_mount_node_state(&self, state: &MountNodeState) -> Result<(), TgTrunkError> {
         let conn = lock_connection(&self.conn)?;
         let staged = state
             .staged_path
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned());
+        let staged_sha = state.staged_sha256.as_ref().map(Sha256Hex::as_str);
         conn.execute(
             "INSERT INTO mount_node_state (
-                binding_id, node_id, hydration_state, pinned_offline, dirty_local,
-                staged_path, size_bytes, last_error, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                binding_id, node_id, hydration_state, pinned_offline,
+                staged_path, staged_sha256, staged_mtime, size_bytes, last_error, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(binding_id, node_id) DO UPDATE SET
                 hydration_state = excluded.hydration_state,
                 pinned_offline = excluded.pinned_offline,
-                dirty_local = excluded.dirty_local,
                 staged_path = excluded.staged_path,
+                staged_sha256 = excluded.staged_sha256,
+                staged_mtime = excluded.staged_mtime,
                 size_bytes = excluded.size_bytes,
                 last_error = excluded.last_error,
                 updated_at = excluded.updated_at",
@@ -121,8 +129,9 @@ impl SqliteWorkspaceStore {
                 state.node_id.to_string(),
                 state.hydration_state.as_str(),
                 i64::from(state.pinned_offline),
-                i64::from(state.dirty_local),
                 staged,
+                staged_sha,
+                state.staged_mtime,
                 i64::try_from(state.size_bytes).map_err(|_| {
                     TgTrunkError::InvalidState("mount node size exceeds i64".to_owned())
                 })?,
@@ -141,8 +150,8 @@ impl SqliteWorkspaceStore {
     ) -> Result<Option<MountNodeState>, TgTrunkError> {
         let conn = lock_connection(&self.conn)?;
         conn.query_row(
-            "SELECT binding_id, node_id, hydration_state, pinned_offline, dirty_local,
-                    staged_path, size_bytes, last_error, updated_at
+            "SELECT binding_id, node_id, hydration_state, pinned_offline,
+                    staged_path, staged_sha256, staged_mtime, size_bytes, last_error, updated_at
              FROM mount_node_state
              WHERE binding_id = ?1 AND node_id = ?2",
             params![binding_id.to_string(), node_id.to_string()],
@@ -159,8 +168,8 @@ impl SqliteWorkspaceStore {
         let conn = lock_connection(&self.conn)?;
         let mut stmt = conn
             .prepare(
-                "SELECT binding_id, node_id, hydration_state, pinned_offline, dirty_local,
-                        staged_path, size_bytes, last_error, updated_at
+                "SELECT binding_id, node_id, hydration_state, pinned_offline,
+                        staged_path, staged_sha256, staged_mtime, size_bytes, last_error, updated_at
                  FROM mount_node_state
                  WHERE binding_id = ?1
                  ORDER BY updated_at ASC, node_id ASC",
@@ -187,50 +196,17 @@ impl SqliteWorkspaceStore {
     }
 }
 
-fn row_to_mount_binding(row: &Row<'_>) -> rusqlite::Result<MountBindingRecord> {
-    let raw_id: String = row.get(0)?;
-    let channel_id: i64 = row.get(1)?;
-    let raw_prefix: Option<String> = row.get(2)?;
-    let raw_mode: String = row.get(3)?;
-    let raw_policy: String = row.get(4)?;
-    let paused: i64 = row.get(5)?;
-    let created_at: i64 = row.get(6)?;
-
-    let binding_id = raw_id
-        .parse::<BindingId>()
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, e.into()))?;
-    let remote_prefix = raw_prefix
-        .map(|s| RelPath::parse(&s))
-        .transpose()
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, Type::Text, e.into()))?;
-    let sync_mode = str_to_sync_mode(&raw_mode).ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(3, Type::Text, "unknown sync mode".into())
-    })?;
-    let delete_policy = str_to_delete_policy(&raw_policy).ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(4, Type::Text, "unknown delete policy".into())
-    })?;
-
-    Ok(MountBindingRecord {
-        binding_id,
-        channel_id: ChannelId::new(channel_id),
-        remote_prefix,
-        sync_mode,
-        delete_policy,
-        paused: paused != 0,
-        created_at,
-    })
-}
-
 fn row_to_mount_node_state(row: &Row<'_>) -> rusqlite::Result<MountNodeState> {
     let raw_bid: String = row.get(0)?;
     let raw_nid: String = row.get(1)?;
     let raw_state: String = row.get(2)?;
     let pinned: i64 = row.get(3)?;
-    let dirty: i64 = row.get(4)?;
-    let staged: Option<String> = row.get(5)?;
-    let size: i64 = row.get(6)?;
-    let last_error: Option<String> = row.get(7)?;
-    let updated_at: i64 = row.get(8)?;
+    let staged: Option<String> = row.get(4)?;
+    let raw_sha: Option<String> = row.get(5)?;
+    let staged_mtime: Option<i64> = row.get(6)?;
+    let size: i64 = row.get(7)?;
+    let last_error: Option<String> = row.get(8)?;
+    let updated_at: i64 = row.get(9)?;
 
     let binding_id = raw_bid
         .parse::<BindingId>()
@@ -241,10 +217,15 @@ fn row_to_mount_node_state(row: &Row<'_>) -> rusqlite::Result<MountNodeState> {
     let hydration_state = raw_state
         .parse::<HydrationState>()
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, Type::Text, e.into()))?;
+    let staged_sha256 = raw_sha
+        .as_deref()
+        .map(Sha256Hex::parse)
+        .transpose()
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(5, Type::Text, e.into()))?;
 
     let size_bytes = u64::try_from(size).map_err(|_| {
         rusqlite::Error::FromSqlConversionFailure(
-            6,
+            7,
             Type::Integer,
             "mount node size_bytes must be non-negative".into(),
         )
@@ -254,8 +235,9 @@ fn row_to_mount_node_state(row: &Row<'_>) -> rusqlite::Result<MountNodeState> {
         node_id,
         hydration_state,
         pinned_offline: pinned != 0,
-        dirty_local: dirty != 0,
         staged_path: staged.map(PathBuf::from),
+        staged_sha256,
+        staged_mtime,
         size_bytes,
         last_error,
         updated_at,
@@ -264,7 +246,7 @@ fn row_to_mount_node_state(row: &Row<'_>) -> rusqlite::Result<MountNodeState> {
 
 #[cfg(test)]
 mod tests {
-    use tgtrunk_model::{ChannelRecord, DeletePolicy, SyncMode, WorkspaceStore};
+    use tgtrunk_model::{ChannelId, ChannelRecord, DeletePolicy, SyncMode, WorkspaceStore};
 
     use super::*;
 
@@ -281,9 +263,10 @@ mod tests {
         })
         .expect("channel");
         let bid = BindingId::new();
-        let rec = MountBindingRecord {
+        let rec = SyncBinding {
             binding_id: bid,
             channel_id: ChannelId::new(-100_777),
+            local_root: None,
             remote_prefix: Some(RelPath::parse("Math").expect("rel")),
             sync_mode: SyncMode::OnDemand,
             delete_policy: DeletePolicy::KeepRemote,
@@ -299,13 +282,15 @@ mod tests {
         );
 
         let node_id = NodeId::new();
+        let sha = Sha256Hex::parse(&"b".repeat(64)).expect("sha");
         let state = MountNodeState {
             binding_id: bid,
             node_id,
             hydration_state: HydrationState::PinnedOffline,
             pinned_offline: true,
-            dirty_local: false,
             staged_path: Some(PathBuf::from("cache/file.pdf")),
+            staged_sha256: Some(sha),
+            staged_mtime: Some(1_700_000_123),
             size_bytes: 4096,
             last_error: None,
             updated_at: 99,
@@ -321,6 +306,16 @@ mod tests {
             ws.get_mount_node_state(bid, &node_id)
                 .expect("get")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn fold_rel_path_normalizes_nfd_and_nfc_identically() {
+        let nfd = RelPath::parse("Docs/Cafe\u{0301}.PDF").expect("nfd");
+        let nfc = RelPath::parse("docs/caf\u{00e9}.pdf").expect("nfc");
+        assert_eq!(
+            crate::sqlite_store::fold_rel_path(&nfd),
+            crate::sqlite_store::fold_rel_path(&nfc)
         );
     }
 }

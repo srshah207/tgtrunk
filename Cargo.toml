@@ -51,6 +51,7 @@ futures-core = "0.3"
 fuser = "0.19.0"
 getrandom = "0.4"
 hex = "0.4"
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 indicatif = "0.18"
 interprocess = { version = "2.4.3", features = ["tokio"] }
 jiff = { version = "1.1", default-features = false, features = ["std"] }

@@ -291,7 +291,11 @@ impl WorkspaceStore for SqliteWorkspaceStore {
     }
 
     fn create_binding(&self, binding: &SyncBinding) -> Result<(), TgTrunkError> {
-        let local_root = path_to_utf8(&binding.local_root)?;
+        let local_root = binding
+            .local_root
+            .as_deref()
+            .map(path_to_utf8)
+            .transpose()?;
         let remote_prefix = binding.remote_prefix.as_ref().map(RelPath::as_str);
         let remote_prefix_norm = remote_prefix.unwrap_or("");
         let mut conn = lock_connection(&self.conn)?;
@@ -300,7 +304,13 @@ impl WorkspaceStore for SqliteWorkspaceStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_err)?;
 
-        ensure_no_overlap(&tx, binding.channel_id, &binding.local_root, None)?;
+        ensure_no_overlap(
+            &tx,
+            binding.channel_id,
+            binding.local_root.as_deref(),
+            remote_prefix_norm,
+            None,
+        )?;
         tx.execute(
             "INSERT INTO sync_bindings (
                 binding_id, channel_id, local_root, remote_prefix, remote_prefix_norm,
@@ -324,7 +334,11 @@ impl WorkspaceStore for SqliteWorkspaceStore {
     }
 
     fn update_binding(&self, binding: &SyncBinding) -> Result<(), TgTrunkError> {
-        let local_root = path_to_utf8(&binding.local_root)?;
+        let local_root = binding
+            .local_root
+            .as_deref()
+            .map(path_to_utf8)
+            .transpose()?;
         let remote_prefix = binding.remote_prefix.as_ref().map(RelPath::as_str);
         let remote_prefix_norm = remote_prefix.unwrap_or("");
         let mut conn = lock_connection(&self.conn)?;
@@ -332,10 +346,24 @@ impl WorkspaceStore for SqliteWorkspaceStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_err)?;
 
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sync_bindings WHERE binding_id = ?1)",
+                params![binding.binding_id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(storage_err)?;
+        if !exists {
+            return Err(TgTrunkError::NotFound(format!(
+                "binding '{}' not found",
+                binding.binding_id
+            )));
+        }
         ensure_no_overlap(
             &tx,
             binding.channel_id,
-            &binding.local_root,
+            binding.local_root.as_deref(),
+            remote_prefix_norm,
             Some(binding.binding_id),
         )?;
         let updated = tx
@@ -378,7 +406,7 @@ impl WorkspaceStore for SqliteWorkspaceStore {
         conn.query_row(
             "SELECT binding_id, channel_id, local_root, remote_prefix,
                     sync_mode, delete_policy, paused, created_at
-             FROM sync_bindings WHERE binding_id = ?1 AND local_root IS NOT NULL",
+             FROM sync_bindings WHERE binding_id = ?1",
             params![binding_id.to_string()],
             row_to_binding,
         )
@@ -707,36 +735,66 @@ fn load_device_id_conn(conn: &Connection) -> Result<Option<DeviceId>, TgTrunkErr
     .map_err(storage_err)
 }
 
-fn ensure_no_overlap(
+pub(crate) fn ensure_no_overlap(
     conn: &Connection,
     channel_id: ChannelId,
-    candidate: &Path,
+    candidate_root: Option<&Path>,
+    candidate_prefix_norm: &str,
     exclude_binding_id: Option<BindingId>,
 ) -> Result<(), TgTrunkError> {
     let mut stmt = conn
-        .prepare("SELECT binding_id, local_root FROM sync_bindings WHERE channel_id = ?1 AND local_root IS NOT NULL")
+        .prepare(
+            "SELECT binding_id, local_root, remote_prefix_norm
+             FROM sync_bindings
+             WHERE channel_id = ?1",
+        )
         .map_err(storage_err)?;
     let rows = stmt
         .query_map(params![channel_id.get()], |row| {
             let raw_id: String = row.get(0)?;
-            let raw_root: String = row.get(1)?;
-            Ok((parse_from_sql::<BindingId>(&raw_id, 0)?, raw_root))
+            let raw_root: Option<String> = row.get(1)?;
+            let raw_prefix: String = row.get(2)?;
+            Ok((
+                parse_from_sql::<BindingId>(&raw_id, 0)?,
+                raw_root,
+                raw_prefix,
+            ))
         })
         .map_err(storage_err)?;
 
     for row in rows {
-        let (existing_id, existing_root) = row.map_err(storage_err)?;
+        let (existing_id, existing_root, existing_prefix) = row.map_err(storage_err)?;
         if exclude_binding_id == Some(existing_id) {
             continue;
         }
-        if paths_overlap(candidate, Path::new(&existing_root)) {
+        if remote_prefixes_overlap(candidate_prefix_norm, &existing_prefix) {
             return Err(TgTrunkError::InvalidState(format!(
-                "folder '{}' overlaps with existing folder '{existing_root}' on the same channel",
+                "channel subtree '/{candidate_prefix_norm}' overlaps existing binding subtree '/{existing_prefix}'"
+            )));
+        }
+        if let (Some(candidate), Some(existing)) = (candidate_root, existing_root.as_deref())
+            && paths_overlap(candidate, Path::new(existing))
+        {
+            return Err(TgTrunkError::InvalidState(format!(
+                "folder '{}' overlaps with existing folder '{existing}' on the same channel",
                 candidate.display()
             )));
         }
     }
     Ok(())
+}
+
+/// Returns `true` when two normalized POSIX prefixes are equal or ancestor/descendant.
+fn remote_prefixes_overlap(a: &str, b: &str) -> bool {
+    let a = a.trim_matches('/');
+    let b = b.trim_matches('/');
+    if a.is_empty() || b.is_empty() || a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    long.len() > short.len()
+        && long.as_bytes()[short.len()] == b'/'
+        && long[..short.len()].eq_ignore_ascii_case(short)
 }
 
 fn row_to_channel(row: &Row<'_>) -> rusqlite::Result<ChannelRecord> {
@@ -756,10 +814,10 @@ fn row_to_channel(row: &Row<'_>) -> rusqlite::Result<ChannelRecord> {
     })
 }
 
-fn row_to_binding(row: &Row<'_>) -> rusqlite::Result<SyncBinding> {
+pub(crate) fn row_to_binding(row: &Row<'_>) -> rusqlite::Result<SyncBinding> {
     let raw_binding_id: String = row.get(0)?;
     let raw_channel_id: i64 = row.get(1)?;
-    let raw_local_root: String = row.get(2)?;
+    let raw_local_root: Option<String> = row.get(2)?;
     let raw_remote_prefix: Option<String> = row.get(3)?;
     let raw_sync_mode: String = row.get(4)?;
     let raw_delete_policy: String = row.get(5)?;
@@ -788,7 +846,7 @@ fn row_to_binding(row: &Row<'_>) -> rusqlite::Result<SyncBinding> {
     Ok(SyncBinding {
         binding_id: parse_from_sql(&raw_binding_id, 0)?,
         channel_id: ChannelId::new(raw_channel_id),
-        local_root: PathBuf::from(raw_local_root),
+        local_root: raw_local_root.map(PathBuf::from),
         remote_prefix,
         sync_mode,
         delete_policy,
@@ -889,7 +947,7 @@ mod tests {
         SyncBinding {
             binding_id: BindingId::new(),
             channel_id: ChannelId::new(channel_id),
-            local_root: PathBuf::from(local_root),
+            local_root: Some(PathBuf::from(local_root)),
             remote_prefix: remote_prefix.map(|p| RelPath::parse(p).expect("valid prefix")),
             sync_mode: SyncMode::Mirror,
             delete_policy: DeletePolicy::KeepRemote,
@@ -1004,7 +1062,7 @@ mod tests {
         ws.upsert_channel(&sample_channel(-1002, "Backup"))
             .expect("upsert ch 2");
 
-        let base = sample_binding(-1001, r"D:\Photos", None);
+        let base = sample_binding(-1001, r"D:\Photos", Some("Photos"));
         ws.create_binding(&base).expect("create base binding");
 
         // Same channel: equal, trailing slash, child, parent, mixed separators.
@@ -1015,7 +1073,7 @@ mod tests {
             r"D:\Photos\Trips",
             r"D:\",
         ] {
-            let candidate = sample_binding(-1001, overlapping, None);
+            let candidate = sample_binding(-1001, overlapping, Some("Other"));
             assert!(
                 ws.create_binding(&candidate).is_err(),
                 "expected overlap rejection for {overlapping:?}"
@@ -1025,7 +1083,7 @@ mod tests {
         // Windows-only: case-insensitive and verbatim prefix variants.
         #[cfg(target_os = "windows")]
         for win_overlapping in [r"d:\photos\trips", r"\\?\D:\Photos", r"\\?\d:\PHOTOS\2026"] {
-            let candidate = sample_binding(-1001, win_overlapping, None);
+            let candidate = sample_binding(-1001, win_overlapping, Some("WinOther"));
             assert!(
                 ws.create_binding(&candidate).is_err(),
                 "expected Windows overlap rejection for {win_overlapping:?}"
@@ -1036,14 +1094,21 @@ mod tests {
             ));
         }
 
-        // Sibling with shared string prefix must stay allowed.
-        let sibling = sample_binding(-1001, r"D:\Photos2", None);
+        // Sibling with shared string prefix and distinct channel subtree must stay allowed.
+        let sibling = sample_binding(-1001, r"D:\Photos2", Some("Archive"));
         ws.create_binding(&sibling)
             .expect("sibling folder must not overlap");
         assert!(!paths_overlap(
             Path::new(r"D:\Photos"),
             Path::new(r"D:\Photos2")
         ));
+
+        // Nested remote prefix on the same channel must be rejected.
+        let nested_prefix = sample_binding(-1001, r"D:\Photos3", Some("Photos/Trips"));
+        assert!(
+            ws.create_binding(&nested_prefix).is_err(),
+            "subtree 'Photos' overlaps nested subtree 'Photos/Trips'"
+        );
 
         // Different channel targeting the same local folder is allowed.
         let other_channel = sample_binding(-1002, r"D:\Photos", None);
@@ -1057,8 +1122,8 @@ mod tests {
         ws.upsert_channel(&sample_channel(-1001, "Photos"))
             .expect("upsert ch");
 
-        let mut b1 = sample_binding(-1001, r"D:\Photos", None);
-        let b2 = sample_binding(-1001, r"D:\Videos", None);
+        let mut b1 = sample_binding(-1001, r"D:\Photos", Some("Photos"));
+        let b2 = sample_binding(-1001, r"D:\Videos", Some("Videos"));
         ws.create_binding(&b1).expect("create b1");
         ws.create_binding(&b2).expect("create b2");
 
@@ -1073,7 +1138,7 @@ mod tests {
         );
 
         let mut bad = b2.clone();
-        bad.local_root = PathBuf::from(r"D:\Photos\Clips");
+        bad.local_root = Some(PathBuf::from(r"D:\Photos\Clips"));
         assert!(
             ws.update_binding(&bad).is_err(),
             "updating into overlapping root must fail"
@@ -1083,7 +1148,7 @@ mod tests {
                 .expect("get b2")
                 .expect("b2 exists")
                 .local_root,
-            PathBuf::from(r"D:\Videos")
+            Some(PathBuf::from(r"D:\Videos"))
         );
 
         let missing = sample_binding(-1001, r"D:\Missing", None);
@@ -1323,14 +1388,22 @@ mod tests {
         let ws = SqliteWorkspaceStore::open_in_memory().expect("open workspace store");
         ws.upsert_channel(&sample_channel(-1001, "Photos"))
             .expect("upsert ch");
-        ws.create_binding(&sample_binding(-1001, r"D:\Photos", None))
+        ws.create_binding(&sample_binding(-1001, r"D:\Photos", Some("Photos")))
             .expect("create base binding");
         assert!(
-            ws.create_binding(&sample_binding(-1001, r"D:\Videos\..\Photos", None))
-                .is_err()
+            ws.create_binding(&sample_binding(
+                -1001,
+                r"D:\Videos\..\Photos",
+                Some("Other")
+            ))
+            .is_err()
         );
-        ws.create_binding(&sample_binding(-1001, r"D:\Photos\..\Videos", None))
-            .expect("non-overlapping parent-dir path must succeed");
+        ws.create_binding(&sample_binding(
+            -1001,
+            r"D:\Photos\..\Videos",
+            Some("Videos"),
+        ))
+        .expect("non-overlapping parent-dir path must succeed");
 
         #[cfg(target_os = "windows")]
         {
@@ -1377,12 +1450,12 @@ mod tests {
         let t1 = thread::spawn(move || {
             let store = SqliteWorkspaceStore::open(&path_a).expect("open ws a");
             b_a.wait();
-            store.create_binding(&sample_binding(-1001, r"D:\Photos", None))
+            store.create_binding(&sample_binding(-1001, r"D:\Photos", Some("Photos")))
         });
         let t2 = thread::spawn(move || {
             let store = SqliteWorkspaceStore::open(&path_b).expect("open ws b");
             b_b.wait();
-            store.create_binding(&sample_binding(-1001, r"D:\Photos\Trips", None))
+            store.create_binding(&sample_binding(-1001, r"D:\Photos\Trips", Some("Trips")))
         });
 
         let results = [t1.join().expect("join t1"), t2.join().expect("join t2")];
@@ -1397,7 +1470,7 @@ mod tests {
             "expected 1 overlap rejection, got {results:?}"
         );
         assert_eq!(ws.list_bindings().expect("list bindings").len(), 1);
-        ws.create_binding(&sample_binding(-1001, r"D:\Videos", None))
+        ws.create_binding(&sample_binding(-1001, r"D:\Videos", Some("Videos")))
             .expect("subsequent non-overlapping insert must succeed");
     }
 }

@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use interprocess::local_socket::tokio::Stream as TokioStream;
 use interprocess::local_socket::traits::tokio::Stream as _;
 use tgtrunk_model::{
-    BindingDraft, BindingId, BindingStatus, CachedFileEntry, ChannelSummary, DaemonCommand,
+    BindingDraft, BindingId, BindingStatus, CachedFilePage, ChannelSummary, DaemonCommand,
     DaemonEvent, DaemonHandshake, DaemonProtocolVersion, DaemonResponse, DaemonStatus,
     DeletePolicy, DryRunPreview, NodeId, SyncBinding, SyncDaemonClient, SyncMode, TgTrunkError,
     UiPreferences,
@@ -56,7 +56,12 @@ impl IpcDaemonClient {
             pid: std::process::id(),
         };
         write_frame(&mut stream, &DaemonCommand::Handshake(client_hs)).await?;
-        let response: DaemonResponse = read_frame(&mut stream).await?;
+        let response: DaemonResponse =
+            tokio::time::timeout(std::time::Duration::from_secs(5), read_frame(&mut stream))
+                .await
+                .map_err(|_| {
+                    TgTrunkError::DaemonUnavailable("ipc handshake timed out".to_owned())
+                })??;
         let server_hs = match response {
             DaemonResponse::Handshake(hs) => hs,
             DaemonResponse::Error {
@@ -105,7 +110,12 @@ impl IpcDaemonClient {
             ))
         })?;
         write_frame(&mut stream, &ConnectionRole::Shutdown).await?;
-        let response: DaemonResponse = read_frame(&mut stream).await?;
+        let response: DaemonResponse =
+            tokio::time::timeout(std::time::Duration::from_secs(5), read_frame(&mut stream))
+                .await
+                .map_err(|_| {
+                    TgTrunkError::DaemonUnavailable("ipc handshake timed out".to_owned())
+                })??;
         match response {
             DaemonResponse::Ack => Ok(()),
             DaemonResponse::Error { message, .. } => Err(TgTrunkError::InvalidState(message)),
@@ -152,15 +162,21 @@ impl SyncDaemonClient for IpcDaemonClient {
         }
     }
 
-    async fn list_cached_files(
+    async fn list_cached_files_page(
         &self,
         binding_id: BindingId,
-    ) -> Result<Vec<CachedFileEntry>, TgTrunkError> {
+        cursor: Option<String>,
+        limit: u32,
+    ) -> Result<CachedFilePage, TgTrunkError> {
         match self
-            .call(DaemonCommand::ListCachedFiles { binding_id })
+            .call(DaemonCommand::ListCachedFiles {
+                binding_id,
+                cursor,
+                limit,
+            })
             .await?
         {
-            DaemonResponse::CachedFiles(files) => Ok(files),
+            DaemonResponse::CachedFiles(page) => Ok(page),
             other => Err(unexpected("CachedFiles", other)),
         }
     }

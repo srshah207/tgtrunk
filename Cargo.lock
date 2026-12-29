@@ -5563,6 +5563,7 @@ dependencies = [
 name = "tgtrunk-store"
 version = "0.1.0"
 dependencies = [
+ "icu_normalizer",
  "rusqlite",
  "rusqlite_migration",
  "tgtrunk-model",

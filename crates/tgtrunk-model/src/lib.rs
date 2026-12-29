@@ -9,13 +9,13 @@ pub mod types;
 
 pub use caption::{CAPTION_MAX_CHARS, CaptionV1, SnapshotCaptionV1};
 pub use daemon_types::{
-    BindingDraft, CachedFileEntry, DaemonAuthStep, DaemonCommand, DaemonEvent, DaemonHandshake,
-    DaemonHealth, DaemonProtocolVersion, DaemonResponse, DaemonStatus,
+    BindingDraft, CachedFileEntry, CachedFilePage, DaemonAuthStep, DaemonCommand, DaemonEvent,
+    DaemonHandshake, DaemonHealth, DaemonProtocolVersion, DaemonResponse, DaemonStatus,
 };
 pub use error::TgTrunkError;
 pub use mount_types::{
-    HydrationState, MOUNT_MARKER_FILE, MountBindingRecord, MountDisplayName, MountNodeState,
-    MountRootConfig, VirtualMountEntry,
+    HydrationState, MOUNT_MARKER_FILE, MountDisplayName, MountNodeState, MountRootConfig,
+    VirtualMountEntry,
 };
 pub use ports::{
     Clock, FileSystem, LocalStore, MetadataStore, SecretStore, SyncDaemonClient, Transport,

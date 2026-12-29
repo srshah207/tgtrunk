@@ -84,7 +84,7 @@ fn mk_binding(channel_id: ChannelId, local_root: PathBuf, mode: SyncMode) -> Syn
     SyncBinding {
         binding_id: BindingId::new(),
         channel_id,
-        local_root,
+        local_root: Some(local_root),
         remote_prefix: None,
         sync_mode: mode,
         delete_policy: DeletePolicy::KeepRemote,

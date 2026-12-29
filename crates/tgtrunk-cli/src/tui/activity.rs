@@ -71,7 +71,7 @@ fn paused_banner_text(b: &BindingStatus) -> String {
     } else {
         "deletes"
     };
-    let root = crate::display_path(&b.binding.local_root);
+    let root = crate::display_binding_root(b.binding.local_root.as_deref());
     format!(
         "{} {noun} paused · {root} ↔ {}   [r] Review",
         b.blocked_deletes, b.channel_title
@@ -269,7 +269,7 @@ pub fn handle_key(key: KeyEvent, state: &AppState, view: &mut ActivityViewState)
         KeyCode::Char('r') if !has_mod => {
             let b = first_paused_delete_binding(state)?;
             let bid = b.binding.binding_id;
-            let root = crate::display_path(&b.binding.local_root);
+            let root = crate::display_binding_root(b.binding.local_root.as_deref());
             let files = view
                 .paused_delete_files
                 .get(&bid)

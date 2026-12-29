@@ -456,7 +456,7 @@ where
             let binding = SyncBinding {
                 binding_id: BindingId::new(),
                 channel_id,
-                local_root: strip_verbatim_prefix(local_root.to_path_buf()),
+                local_root: Some(strip_verbatim_prefix(local_root.to_path_buf())),
                 remote_prefix,
                 sync_mode,
                 delete_policy,
@@ -781,7 +781,12 @@ where
             filter.clone(),
         ));
         let local_store = SharedLocalStore(self.workspace_store.binding_store(binding.binding_id));
-        let fs_arc = (self.fs_factory)(&binding.local_root);
+        let local_root = binding.local_root.as_deref().ok_or_else(|| {
+            TgTrunkError::InvalidState(format!(
+                "mount-only binding '{binding_id}' has no local folder root"
+            ))
+        })?;
+        let fs_arc = (self.fs_factory)(local_root);
         let fs_wrapper = Arc::new(SharedFileSystem(Arc::clone(&fs_arc)));
 
         let mut config = self.base_config.clone();

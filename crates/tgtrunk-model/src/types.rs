@@ -647,12 +647,12 @@ pub struct ChannelRecord {
     pub last_seen_at: Option<i64>,
 }
 
-/// Link between one local directory and a Telegram channel (or optional subfolder).
+/// Link between one optional local directory (`None` = mount-only) and a Telegram channel subtree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncBinding {
     pub binding_id: BindingId,
     pub channel_id: ChannelId,
-    pub local_root: PathBuf,
+    pub local_root: Option<PathBuf>,
     pub remote_prefix: Option<RelPath>,
     pub sync_mode: SyncMode,
     pub delete_policy: DeletePolicy,

@@ -15,11 +15,11 @@ use tgtrunk_fs::{EchoGuard, LocalFs};
 use tgtrunk_ipc::DaemonRequestHandler;
 use tgtrunk_meta::LoroMetadataStore;
 use tgtrunk_model::{
-    AccountInfo, BindingId, CachedFileEntry, ChannelId, ChannelRecord, Clock, DaemonAuthStep,
-    DaemonCommand, DaemonEvent, DaemonHandshake, DaemonHealth, DaemonProtocolVersion,
-    DaemonResponse, DaemonStatus, DeletePolicy, DeviceId, FileSystem, HydrationState,
-    MetadataStore, MountNodeState, NodeId, SecretStore, TgTrunkError, Transport,
-    VirtualDriveProvider, WorkspaceStore,
+    AccountInfo, BindingId, CachedFileEntry, CachedFilePage, ChannelId, ChannelRecord, Clock,
+    DaemonAuthStep, DaemonCommand, DaemonEvent, DaemonHandshake, DaemonHealth,
+    DaemonProtocolVersion, DaemonResponse, DaemonStatus, DeletePolicy, DeviceId, FileSystem,
+    HydrationState, MetadataStore, MountNodeState, NodeId, SecretStore, SyncBinding, TgTrunkError,
+    Transport, VirtualDriveProvider, WorkspaceStore,
 };
 use tgtrunk_secrets::{KEY_API_HASH, KEY_API_ID, KeyringSecretStore, get_or_create_tdlib_db_key};
 use tgtrunk_store::SqliteWorkspaceStore;
@@ -76,6 +76,7 @@ pub struct CoordinatorDaemonBackend {
     ws: Arc<SqliteWorkspaceStore>,
     autostart: Arc<dyn AutoStartRegistrar>,
     mount_provider: Option<Arc<dyn VirtualDriveProvider>>,
+    mount_root_override: Option<PathBuf>,
     runtime: Arc<RwLock<RuntimeState>>,
     lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
     events: broadcast::Sender<DaemonEvent>,
@@ -116,6 +117,7 @@ impl CoordinatorDaemonBackend {
             ws,
             autostart,
             mount_provider: default_mount_provider(),
+            mount_root_override: None,
             runtime: Arc::new(RwLock::new(RuntimeState {
                 transport: None,
                 coordinator: None,
@@ -135,6 +137,32 @@ impl CoordinatorDaemonBackend {
     pub fn with_mount_provider(mut self, provider: Option<Arc<dyn VirtualDriveProvider>>) -> Self {
         self.mount_provider = provider;
         self
+    }
+
+    /// Overrides the canonical virtual mount root used for overlap guards and registration.
+    pub fn with_mount_root(mut self, root: PathBuf) -> Self {
+        self.mount_root_override = Some(root);
+        self
+    }
+
+    fn effective_mount_root(&self) -> Option<PathBuf> {
+        self.mount_root_override
+            .clone()
+            .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().join("TgTrunk")))
+    }
+
+    fn ensure_not_overlapping_mount_root(&self, local_root: &Path) -> Result<(), TgTrunkError> {
+        let Some(mount_root) = self.effective_mount_root() else {
+            return Ok(());
+        };
+        if tgtrunk_store::paths_overlap(local_root, &mount_root) {
+            return Err(TgTrunkError::InvalidState(format!(
+                "folder '{}' overlaps the TgTrunk virtual mount root '{}'",
+                local_root.display(),
+                mount_root.display()
+            )));
+        }
+        Ok(())
     }
 
     /// Starts TDLib automatically when API credentials already exist in the OS keychain.
@@ -358,9 +386,20 @@ impl CoordinatorDaemonBackend {
         if mount_bindings.is_empty() {
             return Ok(());
         }
-        let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().join("TgTrunk")) else {
+        let Some(home) = self.effective_mount_root() else {
             return Ok(());
         };
+        for binding in self.ws.list_bindings()? {
+            if let Some(local_root) = &binding.local_root
+                && tgtrunk_store::paths_overlap(local_root, &home)
+            {
+                return Err(TgTrunkError::InvalidState(format!(
+                    "mount root '{}' overlaps existing binding folder '{}'",
+                    home.display(),
+                    local_root.display()
+                )));
+            }
+        }
         tgtrunk_engine::mount_state::ensure_owned_mount_root(&home)?;
         #[cfg(target_os = "windows")]
         if let Ok(exe) = std::env::current_exe() {
@@ -498,13 +537,11 @@ impl CoordinatorDaemonBackend {
         &self,
         binding_id: BindingId,
     ) -> Result<(ChannelId, DeletePolicy), TgTrunkError> {
-        if let Some(binding) = self.ws.get_binding(binding_id)? {
-            return Ok((binding.channel_id, binding.delete_policy));
-        }
-        if let Some(mount_binding) = self.ws.get_mount_only_binding(binding_id)? {
-            return Ok((mount_binding.channel_id, mount_binding.delete_policy));
-        }
-        Err(TgTrunkError::NotFound("binding not found".to_owned()))
+        let binding = self
+            .ws
+            .get_binding(binding_id)?
+            .ok_or_else(|| TgTrunkError::NotFound("binding not found".to_owned()))?;
+        Ok((binding.channel_id, binding.delete_policy))
     }
 
     fn set_node_pinned(
@@ -521,8 +558,9 @@ impl CoordinatorDaemonBackend {
                 node_id,
                 hydration_state: HydrationState::Cloud,
                 pinned_offline: false,
-                dirty_local: false,
                 staged_path: None,
+                staged_sha256: None,
+                staged_mtime: None,
                 size_bytes: 0,
                 last_error: None,
                 updated_at: SystemClock.now_unix(),
@@ -590,20 +628,37 @@ impl CoordinatorDaemonBackend {
         Ok(())
     }
 
-    fn list_cached_files(
+    fn list_cached_files_page(
         &self,
         binding_id: BindingId,
-    ) -> Result<Vec<CachedFileEntry>, TgTrunkError> {
+        cursor: Option<String>,
+        limit: u32,
+    ) -> Result<CachedFilePage, TgTrunkError> {
         let Some(binding) = self.ws.get_binding(binding_id)? else {
-            return Ok(Vec::new());
+            return Ok(CachedFilePage {
+                entries: Vec::new(),
+                next_cursor: None,
+            });
         };
         let store = self.ws.binding_store(binding_id);
         let skipped: HashSet<_> = store.list_os_skipped()?;
         let files = store.list_synced_files()?;
-        let out = files
-            .into_iter()
+        let page_size = usize::try_from(limit.clamp(1, 1000)).unwrap_or(500);
+        let start = cursor
+            .as_deref()
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(files.len());
+        let end = start.saturating_add(page_size).min(files.len());
+        let next_cursor = (end < files.len()).then(|| end.to_string());
+        let entries = files[start..end]
+            .iter()
+            .cloned()
             .map(|entry| {
-                let local_present = binding.local_root.join(entry.rel_path.as_str()).exists();
+                let local_present = binding
+                    .local_root
+                    .as_ref()
+                    .is_some_and(|root| root.join(entry.rel_path.as_str()).exists());
                 let os_skipped = skipped.contains(&entry.node_id);
                 CachedFileEntry {
                     entry,
@@ -613,7 +668,10 @@ impl CoordinatorDaemonBackend {
                 }
             })
             .collect();
-        Ok(out)
+        Ok(CachedFilePage {
+            entries,
+            next_cursor,
+        })
     }
 }
 
@@ -622,6 +680,16 @@ fn err_reply(err: impl ToString) -> DaemonResponse {
         message: err.to_string(),
         version_mismatch: None,
     }
+}
+
+async fn run_blocking<T, F>(work: F) -> Result<T, TgTrunkError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, TgTrunkError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| TgTrunkError::InvalidState(format!("blocking task failed: {err}")))?
 }
 
 fn dir_size_bytes(dir: &Path) -> u64 {
@@ -663,50 +731,81 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
             DaemonCommand::Status => DaemonResponse::Status(self.build_status().await),
             DaemonCommand::ListBindings => {
                 let coord = self.runtime.read().await.coordinator.clone();
-                match self.coordinator_or_store_statuses(coord.as_deref()) {
+                let backend = self.clone();
+                match run_blocking(move || backend.coordinator_or_store_statuses(coord.as_deref()))
+                    .await
+                {
                     Ok(list) => DaemonResponse::Bindings(list),
                     Err(err) => err_reply(err),
                 }
             }
-            DaemonCommand::ListCachedFiles { binding_id } => {
-                match self.list_cached_files(binding_id) {
-                    Ok(files) => DaemonResponse::CachedFiles(files),
+            DaemonCommand::ListCachedFiles {
+                binding_id,
+                cursor,
+                limit,
+            } => {
+                let backend = self.clone();
+                match run_blocking(move || {
+                    backend.list_cached_files_page(binding_id, cursor, limit)
+                })
+                .await
+                {
+                    Ok(page) => DaemonResponse::CachedFiles(page),
                     Err(err) => err_reply(err),
                 }
             }
             DaemonCommand::ListDismissedCounts => {
-                let mut binding_ids: Vec<BindingId> = self
-                    .ws
-                    .list_bindings()
-                    .map(|list| list.into_iter().map(|b| b.binding_id).collect())
-                    .unwrap_or_default();
-                if let Ok(mount_list) = self.ws.list_mount_only_bindings() {
-                    binding_ids.extend(mount_list.into_iter().map(|b| b.binding_id));
+                let backend = self.clone();
+                match run_blocking(move || {
+                    let mut binding_ids: Vec<BindingId> = backend
+                        .ws
+                        .list_bindings()
+                        .map(|list| list.into_iter().map(|b| b.binding_id).collect())
+                        .unwrap_or_default();
+                    if let Ok(mount_list) = backend.ws.list_mount_only_bindings() {
+                        binding_ids.extend(mount_list.into_iter().map(|b| b.binding_id));
+                    }
+                    let counts = binding_ids
+                        .into_iter()
+                        .filter_map(|bid| {
+                            let n = backend
+                                .ws
+                                .binding_store(bid)
+                                .list_local_dismissed()
+                                .ok()?
+                                .len();
+                            (n > 0).then_some((bid, n))
+                        })
+                        .collect();
+                    Ok(counts)
+                })
+                .await
+                {
+                    Ok(counts) => DaemonResponse::DismissedCounts(counts),
+                    Err(err) => err_reply(err),
                 }
-                let counts = binding_ids
-                    .into_iter()
-                    .filter_map(|bid| {
-                        let n = self
-                            .ws
-                            .binding_store(bid)
-                            .list_local_dismissed()
-                            .ok()?
-                            .len();
-                        (n > 0).then_some((bid, n))
-                    })
-                    .collect();
-                DaemonResponse::DismissedCounts(counts)
             }
-            DaemonCommand::GetUiPreferences => match self.ws.load_ui_preferences() {
-                Ok(prefs) => DaemonResponse::UiPreferences(prefs),
-                Err(err) => err_reply(err),
-            },
-            DaemonCommand::SaveUiPreferences(prefs) => match self.ws.save_ui_preferences(&prefs) {
-                Ok(()) => DaemonResponse::Ack,
-                Err(err) => err_reply(err),
-            },
+            DaemonCommand::GetUiPreferences => {
+                let ws = Arc::clone(&self.ws);
+                match run_blocking(move || ws.load_ui_preferences()).await {
+                    Ok(prefs) => DaemonResponse::UiPreferences(prefs),
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::SaveUiPreferences(prefs) => {
+                let ws = Arc::clone(&self.ws);
+                match run_blocking(move || ws.save_ui_preferences(&prefs)).await {
+                    Ok(()) => DaemonResponse::Ack,
+                    Err(err) => err_reply(err),
+                }
+            }
             DaemonCommand::SetAutostart { enabled } => {
-                match apply_autostart_preference(self.ws.as_ref(), self.autostart.as_ref(), enabled)
+                let ws = Arc::clone(&self.ws);
+                let autostart = Arc::clone(&self.autostart);
+                match run_blocking(move || {
+                    apply_autostart_preference(ws.as_ref(), autostart.as_ref(), enabled)
+                })
+                .await
                 {
                     Ok(v) => DaemonResponse::Autostart(v),
                     Err(err) => err_reply(err),
@@ -756,32 +855,43 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
                 binding_id,
                 node_id,
                 pinned,
-            } => match self.set_node_pinned(binding_id, node_id, pinned) {
-                Ok(()) => DaemonResponse::Ack,
-                Err(err) => err_reply(err),
-            },
+            } => {
+                let backend = self.clone();
+                match run_blocking(move || backend.set_node_pinned(binding_id, node_id, pinned))
+                    .await
+                {
+                    Ok(()) => DaemonResponse::Ack,
+                    Err(err) => err_reply(err),
+                }
+            }
             DaemonCommand::DehydrateNode {
                 binding_id,
                 node_id,
-            } => match self.dehydrate_mount_node(binding_id, node_id) {
-                Ok(()) => DaemonResponse::Ack,
-                Err(err) => err_reply(err),
-            },
+            } => {
+                let backend = self.clone();
+                match run_blocking(move || backend.dehydrate_mount_node(binding_id, node_id)).await
+                {
+                    Ok(()) => DaemonResponse::Ack,
+                    Err(err) => err_reply(err),
+                }
+            }
             DaemonCommand::RenameVirtualPath {
                 from_binding,
                 to_binding,
                 ..
             } => {
-                let res = (|| {
-                    let (from_ch, _) = self.resolve_binding_meta(from_binding)?;
-                    let (to_ch, _) = self.resolve_binding_meta(to_binding)?;
+                let backend = self.clone();
+                let res = run_blocking(move || {
+                    let (from_ch, _) = backend.resolve_binding_meta(from_binding)?;
+                    let (to_ch, _) = backend.resolve_binding_meta(to_binding)?;
                     plan_mount_rename(from_ch, to_ch)?;
                     // Never return fake Ack until live CRDT/remote rename is wired (M3.5b).
                     Err(TgTrunkError::InvalidState(
                         "same-channel virtual-mount rename requires live remote metadata sync (planned in M3.5b)"
                             .to_owned(),
                     ))
-                })();
+                })
+                .await;
                 match res {
                     Ok(()) => DaemonResponse::Ack,
                     Err(err) => err_reply(err),
@@ -790,10 +900,13 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
             DaemonCommand::DeleteVirtualPath {
                 binding_id,
                 node_id,
-            } => match self.delete_virtual_node(binding_id, node_id) {
-                Ok(()) => DaemonResponse::Ack,
-                Err(err) => err_reply(err),
-            },
+            } => {
+                let backend = self.clone();
+                match run_blocking(move || backend.delete_virtual_node(binding_id, node_id)).await {
+                    Ok(()) => DaemonResponse::Ack,
+                    Err(err) => err_reply(err),
+                }
+            }
             DaemonCommand::ConfirmBlockedDeletes { binding_id } => {
                 let Some(coord) = self.runtime.read().await.coordinator.clone() else {
                     return err_reply("Telegram not connected yet");
@@ -847,12 +960,18 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
                 DaemonResponse::Ack
             }
             DaemonCommand::PreviewBinding(draft) => {
+                let Some(local_root) = draft.local_root.as_deref() else {
+                    return err_reply("preview requires a local folder path");
+                };
+                if let Err(err) = self.ensure_not_overlapping_mount_root(local_root) {
+                    return err_reply(err);
+                }
                 let Some(coord) = self.runtime.read().await.coordinator.clone() else {
                     return err_reply("Telegram not connected yet");
                 };
                 match coord
                     .preview_binding(
-                        &draft.local_root,
+                        local_root,
                         draft.channel_id,
                         draft.remote_prefix.as_ref(),
                         draft.mode,
@@ -865,30 +984,44 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
                 }
             }
             DaemonCommand::CreateBinding(draft) => {
+                if let Some(local_root) = draft.local_root.as_deref()
+                    && let Err(err) = self.ensure_not_overlapping_mount_root(local_root)
+                {
+                    return err_reply(err);
+                }
                 if let Err(err) = self.ensure_channel_row(draft.channel_id, &draft.channel_title) {
                     return err_reply(err);
                 }
-                let res = match self.runtime.read().await.coordinator.clone() {
-                    Some(c) => c.add_binding(
-                        &draft.local_root,
+                let res = match (
+                    &draft.local_root,
+                    self.runtime.read().await.coordinator.clone(),
+                ) {
+                    (Some(local_root), Some(c)) => c.add_binding(
+                        local_root,
                         draft.channel_id,
                         &draft.channel_title,
                         draft.remote_prefix,
                         draft.mode,
                         draft.delete_policy,
                     ),
-                    None => {
-                        let binding = tgtrunk_model::SyncBinding {
+                    (local_root, _) => {
+                        let binding = SyncBinding {
                             binding_id: BindingId::new(),
                             channel_id: draft.channel_id,
-                            local_root: draft.local_root,
+                            local_root: local_root.clone(),
                             remote_prefix: draft.remote_prefix,
                             sync_mode: draft.mode,
                             delete_policy: draft.delete_policy,
                             paused: false,
                             created_at: SystemClock.now_unix(),
                         };
-                        self.ws.create_binding(&binding).map(|()| binding)
+                        if local_root.is_some() {
+                            self.ws.create_binding(&binding).map(|()| binding)
+                        } else {
+                            self.ws
+                                .create_mount_only_binding(&binding)
+                                .map(|()| binding)
+                        }
                     }
                 };
                 match res {

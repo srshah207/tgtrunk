@@ -15,6 +15,12 @@ pub fn migrations() -> Migrations<'static> {
             .down(include_str!("../migrations/0004_autostart_pref.down.sql")),
         M::up(include_str!("../migrations/0005_mount_state.up.sql"))
             .down(include_str!("../migrations/0005_mount_state.down.sql")),
+        M::up(include_str!(
+            "../migrations/0006_mount_and_queue_hardening.up.sql"
+        ))
+        .down(include_str!(
+            "../migrations/0006_mount_and_queue_hardening.down.sql"
+        )),
     ])
 }
 
@@ -55,7 +61,7 @@ mod tests {
             .expect("enable foreign keys");
         m.to_latest(&mut conn).expect("migrate to latest");
 
-        assert_eq!(user_version(&conn), 5);
+        assert_eq!(user_version(&conn), 6);
         assert_eq!(
             table_names(&conn),
             vec![
@@ -77,7 +83,7 @@ mod tests {
 
         m.to_latest(&mut conn)
             .expect("re-migrate to latest idempotently");
-        assert_eq!(user_version(&conn), 5);
+        assert_eq!(user_version(&conn), 6);
     }
 
     #[test]
@@ -468,8 +474,11 @@ mod tests {
         )
         .expect("seed local_dismissed_nodes");
 
-        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn)
-            .expect("upgrade v4 -> v5 with FK guard");
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("fk off");
+        m.to_version(&mut conn, 5).expect("upgrade v4 -> v5");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("fk on");
         assert_eq!(user_version(&conn), 5);
         assert!(table_names(&conn).contains(&"mount_node_state".to_owned()));
         for table in [
@@ -521,7 +530,145 @@ mod tests {
             .expect("count preserved mirror bindings");
         assert_eq!(kept, 1);
 
-        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn).expect("re-upgrade v4 -> v5");
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("fk off");
+        m.to_version(&mut conn, 5).expect("re-upgrade v4 -> v5");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("fk on");
         assert_eq!(user_version(&conn), 5);
+    }
+
+    #[test]
+    fn migrations_upgrade_populated_v5_to_v6_and_round_trip() {
+        let m = migrations();
+        m.validate().expect("migrations must be valid");
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("enable foreign keys");
+        m.to_version(&mut conn, 5).expect("migrate to v5");
+
+        conn.execute(
+            "INSERT INTO channels (channel_id, title) VALUES (-100777, 'Vault')",
+            [],
+        )
+        .expect("seed channel");
+        // Distinct subtrees: mirror root '' and mount-only 'Photos'.
+        conn.execute(
+            "INSERT INTO sync_bindings (binding_id, channel_id, local_root, remote_prefix_norm)
+             VALUES ('11111111-1111-4111-8111-111111111111', -100777, 'D:\\Vault', '')",
+            [],
+        )
+        .expect("seed mirror binding");
+        conn.execute(
+            "INSERT INTO sync_bindings (binding_id, channel_id, local_root, remote_prefix, remote_prefix_norm, sync_mode)
+             VALUES ('22222222-2222-4222-8222-222222222222', -100777, NULL, 'Photos', 'Photos', 'on_demand')",
+            [],
+        )
+        .expect("seed mount binding");
+        conn.execute(
+            "INSERT INTO mount_node_state (binding_id, node_id, hydration_state, pinned_offline, dirty_local, size_bytes, updated_at)
+             VALUES ('22222222-2222-4222-8222-222222222222', 'n-dirty', 'synced', 1, 1, 100, 10)",
+            [],
+        )
+        .expect("seed dirty row");
+        conn.execute(
+            "INSERT INTO mount_node_state (binding_id, node_id, hydration_state, pinned_offline, dirty_local, size_bytes, updated_at)
+             VALUES ('22222222-2222-4222-8222-222222222222', 'n-bogus', 'nonsense', 0, 0, 50, 11)",
+            [],
+        )
+        .expect("seed bogus hydration row");
+        conn.execute(
+            "INSERT INTO transfer_queue (binding_id, kind, node_id, rel_path, attempts)
+             VALUES ('11111111-1111-4111-8111-111111111111', 'upload', 'n1', 'a.txt', 1)",
+            [],
+        )
+        .expect("seed queue 1");
+        conn.execute(
+            "INSERT INTO transfer_queue (binding_id, kind, node_id, rel_path, attempts)
+             VALUES ('11111111-1111-4111-8111-111111111111', 'upload', 'n1', 'a.txt', 3)",
+            [],
+        )
+        .expect("seed duplicate queue 2");
+        conn.execute(
+            "INSERT INTO synced_files (binding_id, node_id, rel_path, name, size, mtime, sha256, device_id)
+             VALUES ('11111111-1111-4111-8111-111111111111', 'n1', 'Docs/Report.PDF', 'Report.PDF', 10, 1, 'aa', 'dev1')",
+            [],
+        )
+        .expect("seed synced file");
+
+        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn)
+            .expect("upgrade v5 -> v6 with FK guard");
+        assert_eq!(user_version(&conn), 6);
+
+        let dirty_state: (String, i64) = conn
+            .query_row(
+                "SELECT hydration_state, pinned_offline FROM mount_node_state WHERE node_id = 'n-dirty'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("query migrated dirty row");
+        assert_eq!(dirty_state, ("dirty_local".to_owned(), 1));
+        let bogus_state: String = conn
+            .query_row(
+                "SELECT hydration_state FROM mount_node_state WHERE node_id = 'n-bogus'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query migrated bogus row");
+        assert_eq!(bogus_state, "error");
+
+        // CHECK constraint rejects unknown hydration states.
+        assert!(
+            conn.execute(
+                "INSERT INTO mount_node_state (binding_id, node_id, hydration_state)
+                 VALUES ('22222222-2222-4222-8222-222222222222', 'n-bad', 'invalid')",
+                [],
+            )
+            .is_err()
+        );
+        // Canonical subtree unique index blocks duplicate mount-only row on same subtree as mirror.
+        assert!(
+            conn.execute(
+                "INSERT INTO sync_bindings (binding_id, channel_id, local_root, remote_prefix_norm, sync_mode)
+                 VALUES ('33333333-3333-4333-8333-333333333333', -100777, NULL, '', 'on_demand')",
+                [],
+            )
+            .is_err()
+        );
+        // transfer_queue dedups duplicate (binding_id, rel_path, kind) and exposes retry columns.
+        let q_row: (i64, i64, i64, Option<String>) = conn
+            .query_row(
+                "SELECT count(*), attempts, next_retry_at, expected_sha256 FROM transfer_queue",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .expect("query transfer_queue");
+        assert_eq!(q_row, (1, 3, 0, None));
+        let fold: String = conn
+            .query_row(
+                "SELECT rel_path_fold FROM synced_files WHERE node_id = 'n1'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query rel_path_fold");
+        assert_eq!(fold, "docs/report.pdf");
+
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("fk off");
+        m.to_version(&mut conn, 5).expect("downgrade v6 -> v5");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("fk on");
+        assert_eq!(user_version(&conn), 5);
+        let restored_dirty: i64 = conn
+            .query_row(
+                "SELECT dirty_local FROM mount_node_state WHERE node_id = 'n-dirty'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query restored dirty_local");
+        assert_eq!(restored_dirty, 1);
+
+        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn).expect("re-upgrade v5 -> v6");
+        assert_eq!(user_version(&conn), 6);
     }
 }

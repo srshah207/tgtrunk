@@ -170,18 +170,32 @@ impl SyncDaemonClient for FakeDaemonClient {
         Ok(self.inner.read().await.bindings.clone())
     }
 
-    async fn list_cached_files(
+    async fn list_cached_files_page(
         &self,
         binding_id: BindingId,
-    ) -> Result<Vec<CachedFileEntry>, TgTrunkError> {
-        Ok(self
+        cursor: Option<String>,
+        limit: u32,
+    ) -> Result<tgtrunk_model::CachedFilePage, TgTrunkError> {
+        let all = self
             .inner
             .read()
             .await
             .cached_files
             .get(&binding_id)
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        let page_size = usize::try_from(limit.max(1)).unwrap_or(500);
+        let start = cursor
+            .as_deref()
+            .and_then(|c| c.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(all.len());
+        let end = start.saturating_add(page_size).min(all.len());
+        let next_cursor = (end < all.len()).then(|| end.to_string());
+        Ok(tgtrunk_model::CachedFilePage {
+            entries: all[start..end].to_vec(),
+            next_cursor,
+        })
     }
 
     async fn list_dismissed_counts(&self) -> Result<Vec<(BindingId, usize)>, TgTrunkError> {

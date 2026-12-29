@@ -62,7 +62,7 @@ Today `tgtrunk watch` only syncs while a terminal window stays open, and two pro
 - **Acyclic crate DAG (`docs/rust.md`):** `tgtrunk-model` stays zero-I/O; leaf adapters never depend on each other; `tgtrunk-engine` never imports `tgtrunk-fs`, UI crates, or mount crates; UI/tray/updater crates live at the binary/app edge.
 - **Workspace lints:** `unsafe_code = "forbid"`, `unused_must_use = "deny"`, `clippy --workspace --all-targets -- -D warnings`, `cargo deny check licenses bans sources`.
 - **Single-binary Windows constraint:** ship `tgtrunkd` as a dedicated background binary (`windows_subsystem = "windows"` on Windows, logs written to `<log_dir>/tgtrunkd.log`) so login startup flashes zero console window while `tgtrunk.exe` stdout/`--help` stays normal in PowerShell.
-- **Engine invariants:** preserve `ac5f59c` (`CachedSnapshot` / no `record_self_msg_id` on `snapshot.loro`), never touch shipped `0001`/`0002`/`0003` migrations (new schema changes go in `0004_mount_state.{up,down}.sql`), preserve raw files byte-for-byte, preserve Windows 8 MiB stack reserve + `tgtrunk-tdlib-recv` thread.
+- **Engine invariants:** preserve `ac5f59c` (`CachedSnapshot` / no `record_self_msg_id` on `snapshot.loro`), never touch shipped `0001`/`0002`/`0003` migrations (new schema changes go in `0005_mount_state.{up,down}.sql`), preserve raw files byte-for-byte, preserve Windows 8 MiB stack reserve + `tgtrunk-tdlib-recv` thread.
 - **Mature crates first (verified on crates.io):**
   - `interprocess 2.4.3` (`0BSD OR Apache-2.0`, Tokio async local sockets: Windows named pipes + Unix domain sockets; satisfies `deny.toml` via `Apache-2.0`).
   - `std::fs::File::try_lock()` (built into Rust 1.100 stdlib — zero extra lockfile crate).
@@ -156,8 +156,8 @@ flowchart LR
 
 ### 5.3 Separate `$0` Virtual Mount (`M3.5a` → `M3.5b`)
 
-#### Single Canonical Path & `0004_mount_state` Migration
-- Add reversible migration `0004_mount_state.{up,down}.sql`:
+#### Single Canonical Path & `0005_mount_state` Migration
+- Add reversible migration `0005_mount_state.{up,down}.sql`:
   - Make `sync_bindings.local_root` **nullable** (`NULL` = mount-only binding living directly inside `TgTrunk\<Channel>`).
   - Add `mount_node_state` table (`binding_id`, `node_id`, `hydration_state`, `pinned_offline`, `dirty_local`, `staged_path`, `last_error`, `updated_at`) so `PinnedOffline` and `DirtyLocal` survive daemon crashes/reboots.
 - **No 2× disk duplication:**

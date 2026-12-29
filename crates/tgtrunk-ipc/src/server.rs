@@ -17,6 +17,9 @@ use tracing::{debug, warn};
 use crate::endpoint::IpcEndpoint;
 use crate::framing::{read_frame, write_frame};
 
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const RPC_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// First frame sent on every connection so push events never interleave with RPC replies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ConnectionRole {
@@ -209,13 +212,18 @@ async fn handle_connection(
     handler: Arc<dyn DaemonRequestHandler>,
     cancel: CancellationToken,
 ) {
-    let role: ConnectionRole = match read_frame(&mut stream).await {
-        Ok(role) => role,
-        Err(err) => {
-            debug!("ipc client disconnected before role frame: {err}");
-            return;
-        }
-    };
+    let role: ConnectionRole =
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut stream)).await {
+            Ok(Ok(role)) => role,
+            Ok(Err(err)) => {
+                debug!("ipc client disconnected before role frame: {err}");
+                return;
+            }
+            Err(_) => {
+                debug!("ipc client timed out before role frame");
+                return;
+            }
+        };
     match role {
         ConnectionRole::Rpc => serve_rpc(stream, handler, cancel).await,
         ConnectionRole::Events => serve_events(stream, handler, cancel).await,
@@ -232,8 +240,9 @@ async fn perform_handshake(
     stream: &mut TokioStream,
     handler: &Arc<dyn DaemonRequestHandler>,
 ) -> bool {
-    let Ok(DaemonCommand::Handshake(client_hs)) = read_frame::<_, DaemonCommand>(stream).await
-    else {
+    let hs_frame =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame::<_, DaemonCommand>(stream)).await;
+    let Ok(Ok(DaemonCommand::Handshake(client_hs))) = hs_frame else {
         let err = DaemonResponse::Error {
             message: "handshake required".to_owned(),
             version_mismatch: None,
@@ -266,9 +275,9 @@ async fn serve_rpc(
     loop {
         let cmd: DaemonCommand = tokio::select! {
             () = cancel.cancelled() => break,
-            res = read_frame(&mut stream) => match res {
-                Ok(cmd) => cmd,
-                Err(_) => break,
+            res = tokio::time::timeout(RPC_IDLE_TIMEOUT, read_frame(&mut stream)) => match res {
+                Ok(Ok(cmd)) => cmd,
+                Ok(Err(_)) | Err(_) => break,
             }
         };
         let response = handler.handle_command(cmd).await;

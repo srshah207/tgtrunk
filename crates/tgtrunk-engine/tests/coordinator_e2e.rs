@@ -681,7 +681,7 @@ async fn remove_binding_keeps_files_and_cleans_unreferenced_channel() {
             dir_2.path(),
             ch2.id,
             &ch2.title,
-            None,
+            Some(rel("SubA")),
             SyncMode::Mirror,
             DeletePolicy::Mirror,
         )
@@ -691,7 +691,7 @@ async fn remove_binding_keeps_files_and_cleans_unreferenced_channel() {
             dir_3.path(),
             ch2.id,
             &ch2.title,
-            None,
+            Some(rel("SubB")),
             SyncMode::Mirror,
             DeletePolicy::Mirror,
         )

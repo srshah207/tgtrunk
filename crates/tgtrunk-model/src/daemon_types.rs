@@ -14,7 +14,7 @@ use crate::types::{
 pub struct DaemonProtocolVersion(pub u32);
 
 impl DaemonProtocolVersion {
-    pub const CURRENT: Self = Self(1);
+    pub const CURRENT: Self = Self(2);
 }
 
 /// High-level runtime state reported by `tgtrunkd` to TUI, CLI, and tray clients.
@@ -67,12 +67,19 @@ pub struct DaemonStatus {
 /// Draft configuration submitted when previewing or creating a channel-folder binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BindingDraft {
-    pub local_root: PathBuf,
+    pub local_root: Option<PathBuf>,
     pub channel_id: ChannelId,
     pub channel_title: String,
     pub remote_prefix: Option<RelPath>,
     pub mode: SyncMode,
     pub delete_policy: DeletePolicy,
+}
+
+/// Paginated slice of cached file entries returned by IPC v2 to stay under the frame cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedFilePage {
+    pub entries: Vec<CachedFileEntry>,
+    pub next_cursor: Option<String>,
 }
 
 /// Cached file row returned by `tgtrunkd` so thin clients never open `local.db` directly.
@@ -93,6 +100,8 @@ pub enum DaemonCommand {
     ListBindings,
     ListCachedFiles {
         binding_id: BindingId,
+        cursor: Option<String>,
+        limit: u32,
     },
     ListDismissedCounts,
     GetUiPreferences,
@@ -178,7 +187,7 @@ pub enum DaemonResponse {
     Handshake(DaemonHandshake),
     Status(DaemonStatus),
     Bindings(Vec<BindingStatus>),
-    CachedFiles(Vec<CachedFileEntry>),
+    CachedFiles(CachedFilePage),
     DismissedCounts(Vec<(BindingId, usize)>),
     UiPreferences(UiPreferences),
     Binding(SyncBinding),
@@ -219,8 +228,8 @@ mod tests {
     }
 
     #[test]
-    fn daemon_protocol_version_starts_at_one() {
-        assert_eq!(DaemonProtocolVersion::CURRENT, DaemonProtocolVersion(1));
+    fn daemon_protocol_version_is_two() {
+        assert_eq!(DaemonProtocolVersion::CURRENT, DaemonProtocolVersion(2));
     }
 
     #[test]

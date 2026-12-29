@@ -237,9 +237,7 @@ pub fn select_lru_evictions(
 
     let mut candidates: Vec<&MountNodeState> = entries
         .iter()
-        .filter(|e| {
-            e.hydration_state == HydrationState::Synced && !e.pinned_offline && !e.dirty_local
-        })
+        .filter(|e| e.hydration_state == HydrationState::Synced && !e.pinned_offline)
         .collect();
     candidates.sort_by_key(|e| (e.updated_at, e.node_id));
 

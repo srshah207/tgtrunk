@@ -118,7 +118,12 @@ impl AppState {
                     .find(|s| s.binding.binding_id == id)
                     .map_or_else(
                         || ("Sync channel".to_owned(), PathBuf::new()),
-                        |s| (s.channel_title.clone(), s.binding.local_root.clone()),
+                        |s| {
+                            (
+                                s.channel_title.clone(),
+                                s.binding.local_root.clone().unwrap_or_default(),
+                            )
+                        },
                     );
                 let key = (id, rel_path.as_str().to_owned());
                 let entry = self
@@ -297,7 +302,7 @@ mod tests {
             binding: SyncBinding {
                 binding_id: id,
                 channel_id: ch,
-                local_root: PathBuf::from("sync"),
+                local_root: Some(PathBuf::from("sync")),
                 remote_prefix: None,
                 sync_mode: SyncMode::Mirror,
                 delete_policy: DeletePolicy::KeepRemote,

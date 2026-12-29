@@ -73,7 +73,7 @@ pub(super) fn mk_binding(
         binding: SyncBinding {
             binding_id: BindingId::new(),
             channel_id: ChannelId::new(ch_id),
-            local_root: PathBuf::from(root),
+            local_root: Some(PathBuf::from(root)),
             remote_prefix: None,
             sync_mode: SyncMode::Mirror,
             delete_policy: DeletePolicy::KeepRemote,

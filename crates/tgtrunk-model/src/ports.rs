@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::daemon_types::{
-    BindingDraft, CachedFileEntry, DaemonEvent, DaemonHandshake, DaemonStatus,
+    BindingDraft, CachedFileEntry, CachedFilePage, DaemonEvent, DaemonHandshake, DaemonStatus,
 };
 use crate::error::TgTrunkError;
 use crate::mount_types::{MountRootConfig, VirtualMountEntry};
@@ -229,10 +229,27 @@ pub trait SyncDaemonClient: Send + Sync {
     async fn handshake(&self) -> Result<DaemonHandshake, TgTrunkError>;
     async fn status(&self) -> Result<DaemonStatus, TgTrunkError>;
     async fn list_bindings(&self) -> Result<Vec<BindingStatus>, TgTrunkError>;
+    async fn list_cached_files_page(
+        &self,
+        binding_id: BindingId,
+        cursor: Option<String>,
+        limit: u32,
+    ) -> Result<CachedFilePage, TgTrunkError>;
     async fn list_cached_files(
         &self,
         binding_id: BindingId,
-    ) -> Result<Vec<CachedFileEntry>, TgTrunkError>;
+    ) -> Result<Vec<CachedFileEntry>, TgTrunkError> {
+        let mut cursor = None;
+        let mut out = Vec::new();
+        loop {
+            let page = self.list_cached_files_page(binding_id, cursor, 500).await?;
+            out.extend(page.entries);
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => return Ok(out),
+            }
+        }
+    }
     async fn list_dismissed_counts(&self) -> Result<Vec<(BindingId, usize)>, TgTrunkError>;
     async fn get_ui_preferences(&self) -> Result<UiPreferences, TgTrunkError>;
     async fn subscribe_events(&self) -> Result<mpsc::Receiver<DaemonEvent>, TgTrunkError>;

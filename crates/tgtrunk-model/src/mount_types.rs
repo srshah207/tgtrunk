@@ -6,7 +6,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::error::TgTrunkError;
-use crate::types::{BindingId, ChannelId, DeletePolicy, NodeId, RelPath, SyncMode};
+use crate::types::{BindingId, NodeId, RelPath, Sha256Hex};
 
 /// Ownership marker written at the root of an owned `TgTrunk` virtual mount directory.
 pub const MOUNT_MARKER_FILE: &str = ".tgtrunk-mount";
@@ -66,6 +66,16 @@ impl MountDisplayName {
                 reason: "mount display name must not be empty".to_owned(),
             });
         }
+        if matches!(trimmed, "." | "..")
+            || trimmed
+                .chars()
+                .any(|ch| matches!(ch, '/' | '\\') || ch.is_control())
+        {
+            return Err(TgTrunkError::InvalidPath {
+                path: raw.to_owned(),
+                reason: "mount display name must be a single path segment without separators or control characters".to_owned(),
+            });
+        }
         Ok(Self(trimmed.to_owned()))
     }
 
@@ -82,30 +92,19 @@ pub struct MountRootConfig {
     pub max_cache_bytes: u64,
 }
 
-/// Persisted hydration/pin/dirty metadata row stored in `mount_node_state` (migration `0005`).
+/// Persisted hydration, pin, and staged write-back metadata stored in `mount_node_state` (`0006`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MountNodeState {
     pub binding_id: BindingId,
     pub node_id: NodeId,
     pub hydration_state: HydrationState,
     pub pinned_offline: bool,
-    pub dirty_local: bool,
     pub staged_path: Option<PathBuf>,
+    pub staged_sha256: Option<Sha256Hex>,
+    pub staged_mtime: Option<i64>,
     pub size_bytes: u64,
     pub last_error: Option<String>,
     pub updated_at: i64,
-}
-
-/// Mount-only binding row stored with `sync_bindings.local_root IS NULL` (migration `0005`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MountBindingRecord {
-    pub binding_id: BindingId,
-    pub channel_id: ChannelId,
-    pub remote_prefix: Option<RelPath>,
-    pub sync_mode: SyncMode,
-    pub delete_policy: DeletePolicy,
-    pub paused: bool,
-    pub created_at: i64,
 }
 
 /// Entry published by `tgtrunkd` to OS virtual-mount providers (`cfapi`, `fuser`, macOS Finder).
@@ -146,6 +145,16 @@ mod tests {
         assert!(MountDisplayName::parse("   ").is_err());
         let name = MountDisplayName::parse("Courses - Math").expect("valid");
         assert_eq!(name.as_str(), "Courses - Math");
+    }
+
+    #[test]
+    fn mount_display_name_rejects_path_separators_dots_and_control_chars() {
+        for bad in ["a/b", r"a\b", ".", "..", "foo\nbar", "foo\0bar", "foo\tbar"] {
+            assert!(
+                MountDisplayName::parse(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 
     #[test]
