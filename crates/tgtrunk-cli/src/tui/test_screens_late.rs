@@ -96,7 +96,7 @@ fn add_folder_sheet_shows_five_rows_dry_run_cloud_and_explorer_toggle() {
     let (compact, airy) = (default_theme(), airy_theme());
     let state = AppState {
         screen: ActiveScreen::AddFolder,
-        online: true,
+        connection_status: super::state::ConnectionStatus::Synced,
         ..AppState::new()
     };
     let mut ui = add_folder::AddFolderState::from_preferences(&state.preferences);
@@ -238,7 +238,7 @@ fn activity_screen_shows_pause_banner_both_sides_confirm_modal_and_quiet_idle() 
     let (compact, airy) = (default_theme(), airy_theme());
     let mut state = AppState {
         screen: ActiveScreen::Activity,
-        online: true,
+        connection_status: super::state::ConnectionStatus::Synced,
         ..AppState::new()
     };
     let mut view = activity::ActivityViewState::new();

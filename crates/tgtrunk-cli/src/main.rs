@@ -200,6 +200,11 @@ async fn async_main() -> Result<()> {
             data_dir.display()
         )
     })?;
+    if matches!(command, Command::Tui { .. })
+        && let Some(exit_code) = maybe_redirect_tui_stderr(&data_dir)?
+    {
+        std::process::exit(exit_code);
+    }
     init_tracing(matches!(command, Command::Tui { .. }), &data_dir);
 
     match command {
@@ -383,6 +388,69 @@ fn desktop_project_data_dir() -> Result<PathBuf> {
     let dirs = directories::ProjectDirs::from("", "", "tgtrunk")
         .context("could not determine OS app data directory for tgtrunk")?;
     Ok(dirs.data_local_dir().to_path_buf())
+}
+
+const TUI_STDERR_REDIRECT_ENV: &str = "TGTRUNK_TUI_STDERR_REDIRECTED";
+const MAX_TUI_STDERR_LOG_BYTES: u64 = 10 * 1024 * 1024;
+
+fn open_tui_stderr_log(path: &Path) -> io::Result<fs::File> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let truncate = fs::metadata(path).is_ok_and(|m| m.len() >= MAX_TUI_STDERR_LOG_BYTES);
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!truncate)
+        .truncate(truncate)
+        .open(path)
+}
+
+fn build_tui_stderr_reexec_command(
+    exe: &Path,
+    args: &[std::ffi::OsString],
+    stderr_file: fs::File,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args)
+        .env(TUI_STDERR_REDIRECT_ENV, "1")
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::from(stderr_file));
+    cmd
+}
+
+// GOTCHA: `tdlib-rs 1.4.0` omits `td_execute` and workspace forbids `unsafe`, so re-exec TUI with
+// OS-level `stderr` piped to `tdlib-stderr.log` before TDLib creates any client or prints logs.
+fn maybe_redirect_tui_stderr(data_dir: &Path) -> Result<Option<i32>> {
+    if std::env::var_os(TUI_STDERR_REDIRECT_ENV).is_some()
+        || !io::stdin().is_terminal()
+        || !io::stdout().is_terminal()
+    {
+        return Ok(None);
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    let log_path =
+        tgtrunk_transport_tdlib::tdlib_stderr_log_path(&data_dir.join("tdlib").join("db"));
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let log_path = data_dir.join("tdlib").join("tdlib-stderr.log");
+    let stderr_file = open_tui_stderr_log(&log_path)
+        .with_context(|| format!("failed to open TUI stderr log '{}'", log_path.display()))?;
+    let exe = std::env::current_exe().context("failed to locate current executable")?;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut cmd = build_tui_stderr_reexec_command(&exe, &args, stderr_file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        return Err(cmd.exec()).context("failed to re-exec TUI with redirected stderr");
+    }
+    #[cfg(not(unix))]
+    {
+        let status = cmd
+            .status()
+            .context("failed to launch TUI process with redirected stderr")?;
+        Ok(Some(status.code().unwrap_or(1)))
+    }
 }
 
 fn init_tracing(is_tui: bool, data_dir: &Path) {
@@ -2292,5 +2360,53 @@ mod tests {
             },
         );
         assert!(bars.is_empty());
+    }
+
+    #[test]
+    fn tdlib_logging_configured_synchronously_before_client_creation() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let log_path = dir.path().join("tdlib").join("tdlib-stderr.log");
+        let file = open_tui_stderr_log(&log_path).expect("create stderr log");
+        assert!(log_path.is_file());
+
+        #[cfg(target_os = "windows")]
+        let (exe, args) = (
+            Path::new("cmd"),
+            vec![
+                std::ffi::OsString::from("/C"),
+                std::ffi::OsString::from("echo tdlib-startup-noise 1>&2"),
+            ],
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (exe, args) = (
+            Path::new("sh"),
+            vec![
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from("echo tdlib-startup-noise >&2"),
+            ],
+        );
+
+        let mut cmd = build_tui_stderr_reexec_command(exe, &args, file);
+        // Use `spawn()` instead of `output()` because `output()` overwrites `stderr` with a pipe.
+        let mut child = cmd
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn child");
+        let status = child.wait().expect("wait child");
+        assert!(status.success());
+        assert_eq!(
+            child.stdout.take().map(|mut s| {
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut s, &mut buf).expect("read stdout");
+                buf
+            }),
+            Some(Vec::new()),
+            "stdout must be empty"
+        );
+        let captured = fs::read_to_string(&log_path).expect("read stderr log");
+        assert!(
+            captured.contains("tdlib-startup-noise"),
+            "captured stderr log missing noise: {captured:?}"
+        );
     }
 }

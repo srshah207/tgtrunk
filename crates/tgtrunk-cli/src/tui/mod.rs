@@ -157,7 +157,7 @@ pub async fn sign_out_action<T: Transport + ?Sized>(
 ) -> Result<(), TgTrunkError> {
     transport.log_out().await?;
     state.account_info = None;
-    state.online = false;
+    state.set_online(false);
     state.previous_screen = state.screen;
     state.screen = ActiveScreen::Onboarding;
     state.onboarding_step = 2;
@@ -207,9 +207,11 @@ impl TerminalGuard {
             restore_terminal();
             return Err(err);
         }
-        Terminal::new(CrosstermBackend::new(stdout))
-            .map(|t| (Self, t))
-            .inspect_err(|_| restore_terminal())
+        let mut terminal =
+            Terminal::new(CrosstermBackend::new(stdout)).inspect_err(|_| restore_terminal())?;
+        // Hard-clear alternate screen so prior shell output or scrollback never leaks into frame 0.
+        terminal.clear().inspect_err(|_| restore_terminal())?;
+        Ok((Self, terminal))
     }
 }
 
@@ -354,10 +356,16 @@ pub async fn run_tui_live(
                 Some(Ok(ev)) => {
                     if let Event::Key(k) = &ev
                         && k.kind == KeyEventKind::Press
-                        && k.code == KeyCode::Char('c')
                         && k.modifiers.contains(KeyModifiers::CONTROL)
                     {
-                        break;
+                        if k.code == KeyCode::Char('c') {
+                            break;
+                        }
+                        // Universal repaint escape hatch if an external tool disturbed the screen.
+                        if k.code == KeyCode::Char('l') {
+                            let _ = terminal.clear();
+                            continue;
+                        }
                     }
                     if state.screen == ActiveScreen::Onboarding {
                         if let Some(act) = handle_onboarding_event_live(&ev, clip.as_ref(), &mut state, &mut views, &mut ctx) {

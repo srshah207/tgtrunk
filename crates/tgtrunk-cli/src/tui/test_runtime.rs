@@ -221,7 +221,7 @@ async fn sign_out_action_preserves_bindings_and_api_keys_and_opens_step_2() {
     let transport = Arc::new(FakeSignOutTransport::new());
     let mut state = AppState {
         screen: ActiveScreen::Settings,
-        online: true,
+        connection_status: super::state::ConnectionStatus::Synced,
         account_info: Some(AccountInfo {
             display_name: "Alice".to_owned(),
             phone_hint: Some("+1 •••• 1234".to_owned()),
@@ -242,7 +242,7 @@ async fn sign_out_action_preserves_bindings_and_api_keys_and_opens_step_2() {
     assert_eq!(transport.log_out_calls.load(Ordering::Acquire), 1);
     assert_eq!(state.screen, ActiveScreen::Onboarding);
     assert_eq!(state.onboarding_step, 2);
-    assert!(!state.online);
+    assert!(!state.is_online());
     assert!(state.account_info.is_none());
     assert_eq!(onboarding.step, 2);
     assert_eq!(onboarding.auth_step, AuthSubStep::Phone);

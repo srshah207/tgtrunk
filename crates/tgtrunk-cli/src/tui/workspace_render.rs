@@ -14,10 +14,12 @@ use ratatui::widgets::{Block, Paragraph};
 use tgtrunk_model::{ChannelId, DeletePolicy, SyncMode};
 
 use super::brand;
-use super::file_table::FileTableAdapter;
-use super::state::{AppState, FileRow, FileStatusKind};
+use super::file_table::{
+    FILE_TABLE_COL_SPACING, FileTableAdapter, file_table_header, file_table_widths,
+};
+use super::state::{AppState, ConnectionStatus, FileRow, FileStatusKind};
 use super::theme::ThemeTokens;
-use super::widgets::truncate_text;
+use super::widgets::{pluralize, truncate_text};
 use super::workspace::{WorkspaceOverlay, WorkspaceScope, WorkspaceState};
 use super::workspace_overlays;
 
@@ -54,7 +56,9 @@ pub fn render(
     };
 
     // Toolbar | Rule | Optional Offline Banner | Main Body | Rule | Status Footer
-    let offline_h = u16::from(!state.online);
+    let conn = state.connection_status();
+    let is_offline = matches!(conn, ConnectionStatus::Offline { .. });
+    let offline_h = u16::from(is_offline);
     ws.last_stage_width = stage.width;
     let rows = Layout::vertical([
         C::Length(1),
@@ -65,9 +69,9 @@ pub fn render(
         C::Length(1),
     ])
     .split(stage);
-    render_toolbar(f, rows[0], state, ws, t);
+    render_toolbar(f, rows[0], state, ws, !show_sidebar, t);
     render_hrule(f, rows[1], t);
-    if !state.online {
+    if is_offline {
         f.render_widget(
             Paragraph::new(Line::styled(
                 " ⚠ Offline — queued; syncs when reconnected.  [Retry]",
@@ -152,7 +156,7 @@ fn render_sidebar(
         .count();
     let mut y = area.y;
     let put = |f: &mut Frame<'_>, y: &mut u16, line: Line<'_>, bg: Color| {
-        if *y < area.bottom().saturating_sub(1) {
+        if *y < area.bottom().saturating_sub(2) {
             f.render_widget(
                 Paragraph::new(line).style(Style::default().bg(bg)),
                 Rect::new(area.x, *y, area.width, 1),
@@ -279,20 +283,27 @@ fn render_sidebar(
         );
     }
 
-    // Bottom brand + live status pill pinned to last sidebar row.
-    let (status_lbl, s_color) = if !state.online {
-        ("Offline", t.warn)
-    } else if !state.active_transfers.is_empty() || state.any_sync_in_flight() {
-        ("Syncing", t.accent)
-    } else {
-        ("Synced", t.ok)
+    // Bottom brand + single unified connection pill stacked cleanly so 18/24-col sidebars never clip.
+    let (status_lbl, s_color) = match state.connection_status() {
+        ConnectionStatus::Connecting => ("Connecting…", t.muted),
+        ConnectionStatus::Syncing { .. } => ("Syncing", t.accent),
+        ConnectionStatus::Synced => ("Synced", t.ok),
+        ConnectionStatus::Offline { .. } => ("Offline", t.warn),
     };
-    let mut foot_spans = vec![Span::raw(" ")];
-    foot_spans.extend(brand::lockup_spans(t));
-    foot_spans.push(Span::styled("  ● ", Style::default().fg(s_color)));
-    foot_spans.push(Span::styled(status_lbl, Style::default().fg(s_color)));
+    let mut brand_spans = vec![Span::raw(" ")];
+    brand_spans.extend(brand::lockup_spans(t));
+    if area.height >= 2 {
+        f.render_widget(
+            Paragraph::new(Line::from(brand_spans)).style(Style::default().bg(t.chrome)),
+            Rect::new(area.x, area.bottom().saturating_sub(2), area.width, 1),
+        );
+    }
     f.render_widget(
-        Paragraph::new(Line::from(foot_spans)).style(Style::default().bg(t.chrome)),
+        Paragraph::new(Line::from(vec![
+            Span::styled(" ● ", Style::default().fg(s_color).bg(t.chrome)),
+            Span::styled(status_lbl, Style::default().fg(s_color).bg(t.chrome)),
+        ]))
+        .style(Style::default().bg(t.chrome)),
         Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1),
     );
 }
@@ -302,8 +313,10 @@ fn render_toolbar(
     area: Rect,
     state: &AppState,
     ws: &WorkspaceState,
+    show_traffic_lights: bool,
     t: &ThemeTokens,
 ) {
+    f.render_widget(Block::default().style(Style::default().bg(t.chrome)), area);
     let cols = Layout::horizontal([C::Min(14), C::Length(34)]).split(area);
     let title = match ws.scope {
         WorkspaceScope::AllFiles => "All Files".to_owned(),
@@ -326,14 +339,28 @@ fn render_toolbar(
                 |b| format!("# {}", b.channel_title),
             ),
     };
+    let mut left = Vec::new();
+    if show_traffic_lights {
+        left.extend([
+            Span::raw(" "),
+            Span::styled("●", Style::default().fg(TRAFFIC_RED)),
+            Span::raw(" "),
+            Span::styled("●", Style::default().fg(TRAFFIC_AMBER)),
+            Span::raw(" "),
+            Span::styled("●", Style::default().fg(TRAFFIC_GREEN)),
+            Span::raw("  "),
+        ]);
+    }
+    left.push(Span::styled(" ‹ ›  ", t.muted_style()));
+    left.push(Span::styled(
+        title,
+        Style::default()
+            .fg(t.text)
+            .bg(t.chrome)
+            .add_modifier(Modifier::BOLD),
+    ));
     f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(" ‹ ›  ", t.muted_style()),
-            Span::styled(
-                title,
-                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-            ),
-        ])),
+        Paragraph::new(Line::from(left)).style(Style::default().bg(t.chrome)),
         cols[0],
     );
     let n = state.active_transfers.len();
@@ -345,7 +372,7 @@ fn render_toolbar(
     f.render_widget(
         Paragraph::new(Line::styled(
             format!("{xfer}[+ Sync]  [⌕]  [◨]  [⚙] "),
-            Style::default().fg(t.sub),
+            Style::default().fg(t.sub).bg(t.chrome),
         ))
         .alignment(Alignment::Right),
         cols[1],
@@ -361,32 +388,31 @@ fn render_file_stage(
     now_unix: i64,
 ) {
     let channel_mode = matches!(ws.scope, WorkspaceScope::Channel(_));
-    let head = Layout::vertical([C::Length(1), C::Length(1), C::Min(2)]).split(area);
-    let hdr_txt = if channel_mode {
-        " Name                                Local Folder            Size       Status"
-    } else {
-        " Name                                Modified       Size       Status"
-    };
-    f.render_widget(
-        Paragraph::new(Line::styled(
-            truncate_text(hdr_txt, usize::from(head[0].width)),
-            Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
-        )),
-        head[0],
-    );
-    render_hrule(f, head[1], t);
+    let focused = ws.file_list_focused && ws.overlay == WorkspaceOverlay::None;
+    ws.table_state.focus.set(focused);
+    let sel_styles = t.file_row_styles(focused, true, false);
+    let widths = file_table_widths(area.width, channel_mode);
+    let header = file_table_header(area.width, channel_mode, t);
     let adapter = FileTableAdapter {
         rows,
+        stage_width: area.width,
         channel_mode,
+        focused,
+        hovered_row: ws.hovered_row,
         now_unix,
         theme: t,
     };
+    // GOTCHA: pass matching `focus_style` so `rat-ftable` never calls `revert_style` and flips
+    // `#0066CC`/`#FFFFFF` into unreadable white-on-white.
     let tbl = Table::default()
         .data(adapter)
-        .column_spacing(1)
+        .header(header)
+        .widths(widths)
+        .column_spacing(FILE_TABLE_COL_SPACING)
         .style(Style::default().bg(t.surface).fg(t.text))
-        .select_row_style(Some(Style::default().bg(t.btn_bg).fg(t.btn_fg)));
-    f.render_stateful_widget(tbl, head[2], &mut ws.table_state);
+        .select_row_style(Some(sel_styles.base))
+        .focus_style(Some(sel_styles.base));
+    f.render_stateful_widget(tbl, area, &mut ws.table_state);
 }
 
 fn render_inspector_pane(
@@ -513,9 +539,9 @@ fn render_footer(
 ) {
     let bytes: u64 = rows.iter().map(|r| r.size).sum();
     let msg = format!(
-        " {} folders · {} items · {}",
-        state.bindings.len(),
-        rows.len(),
+        " {} · {} · {}",
+        pluralize(state.bindings.len(), "folder", "folders"),
+        pluralize(rows.len(), "item", "items"),
         HumanBytes(bytes)
     );
     f.render_widget(

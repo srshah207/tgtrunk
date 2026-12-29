@@ -6,7 +6,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
-use super::state::{ActiveScreen, AppState, HitRegistry, HitTarget};
+use super::state::{ActiveScreen, AppState, ConnectionStatus, HitRegistry, HitTarget};
 use super::theme::ThemeTokens;
 
 const LEFT_RAIL_WIDTH: u16 = 16;
@@ -162,14 +162,15 @@ pub fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme
 fn top_status_indicator(state: &AppState) -> (&'static str, StatusTone) {
     if state.attention_count() > 0 {
         ("Attention", StatusTone::Warn)
-    } else if state.any_sync_in_flight() {
-        ("Syncing", StatusTone::Accent)
     } else if state.all_paused() {
         ("Paused", StatusTone::Warn)
-    } else if state.online {
-        ("Online", StatusTone::Ok)
     } else {
-        ("Local", StatusTone::Muted)
+        match state.connection_status() {
+            ConnectionStatus::Connecting => ("Connecting…", StatusTone::Muted),
+            ConnectionStatus::Syncing { .. } => ("Syncing", StatusTone::Accent),
+            ConnectionStatus::Synced => ("Synced", StatusTone::Ok),
+            ConnectionStatus::Offline { .. } => ("Offline", StatusTone::Warn),
+        }
     }
 }
 
@@ -292,6 +293,15 @@ pub fn render_progress_track<'a>(ratio: f64, width: usize, theme: &ThemeTokens) 
         Span::styled("━".repeat(filled), Style::default().fg(theme.accent)),
         Span::styled("─".repeat(empty), Style::default().fg(theme.border_strong)),
     ]
+}
+
+/// Formats a count with singular or plural noun (`1 folder`, `2 folders`, `0 items`).
+pub fn pluralize(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("{count} {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
 }
 
 /// Truncates text cleanly on Unicode scalar boundaries, appending `…` when shortened.

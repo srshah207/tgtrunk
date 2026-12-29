@@ -138,6 +138,20 @@ pub struct TimelineEntry {
     pub tone: TimelineTone,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ConnectionStatus {
+    #[default]
+    Connecting,
+    Syncing {
+        active_files: usize,
+        speed_bps: u64,
+    },
+    Synced,
+    Offline {
+        reason: String,
+    },
+}
+
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)] // Remaining screen fields consumed in Tasks 9-11.
 pub struct AppState {
@@ -159,7 +173,7 @@ pub struct AppState {
     pub selected_folder: usize,
     pub search_query: String,
     pub onboarding_step: u8,
-    pub online: bool,
+    pub connection_status: ConnectionStatus,
 }
 
 impl AppState {
@@ -168,6 +182,45 @@ impl AppState {
             onboarding_step: 1,
             ..Self::default()
         }
+    }
+
+    /// Single source of truth for header, sidebar, and offline banner status pills.
+    pub fn connection_status(&self) -> ConnectionStatus {
+        match &self.connection_status {
+            ConnectionStatus::Offline { reason } => ConnectionStatus::Offline {
+                reason: reason.clone(),
+            },
+            ConnectionStatus::Connecting => ConnectionStatus::Connecting,
+            ConnectionStatus::Synced | ConnectionStatus::Syncing { .. } => {
+                let active_files = self.active_transfers.len();
+                if active_files > 0 || self.bindings.iter().any(|s| s.sync_in_flight) {
+                    ConnectionStatus::Syncing {
+                        active_files,
+                        speed_bps: 0,
+                    }
+                } else {
+                    ConnectionStatus::Synced
+                }
+            }
+        }
+    }
+
+    pub fn set_online(&mut self, online: bool) {
+        self.connection_status = if online {
+            ConnectionStatus::Synced
+        } else {
+            ConnectionStatus::Offline {
+                reason: "Disconnected".to_owned(),
+            }
+        };
+    }
+
+    #[cfg(test)]
+    pub fn is_online(&self) -> bool {
+        matches!(
+            self.connection_status,
+            ConnectionStatus::Synced | ConnectionStatus::Syncing { .. }
+        )
     }
 
     pub fn attention_count(&self) -> usize {

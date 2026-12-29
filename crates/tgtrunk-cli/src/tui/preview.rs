@@ -83,7 +83,14 @@ pub async fn run_tui_preview_onboarding(cancel: CancellationToken) -> anyhow::Re
             }
             ev = next_terminal_event(&mut event_stream) => match ev {
                 Some(Ok(Event::Key(k))) if k.kind == KeyEventKind::Press
-                    && (k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL)) => break,
+                    && k.modifiers.contains(KeyModifiers::CONTROL)
+                    && k.code == KeyCode::Char('c') => break,
+                Some(Ok(Event::Key(k))) if k.kind == KeyEventKind::Press
+                    && k.modifiers.contains(KeyModifiers::CONTROL)
+                    && k.code == KeyCode::Char('l') => {
+                    let _ = terminal.clear();
+                    dirty = true;
+                }
                 Some(Ok(ev)) => {
                     let prev_step = (ui.step, ui.auth_step);
                     if let Some(intent) = ui.handle_event(&ev, clip.as_ref())

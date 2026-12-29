@@ -23,7 +23,7 @@ fn settings_appearance_swatches_updates_account_signout_and_technical_isolation(
     let mut state = AppState {
         screen: ActiveScreen::Settings,
         settings_category: SettingsCategory::Appearance,
-        online: true,
+        connection_status: super::state::ConnectionStatus::Synced,
         account_info: Some(AccountInfo {
             display_name: "Alice".into(),
             phone_hint: Some("+1 ••• ••99".into()),

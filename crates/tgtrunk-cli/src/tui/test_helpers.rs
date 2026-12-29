@@ -157,7 +157,7 @@ fn files_screen_dedups_peek_hittest_cloud_relpath_and_airy_drawer() {
     let (mut state, mut view, t) = (
         AppState {
             screen: ActiveScreen::Files,
-            online: true,
+            connection_status: super::state::ConnectionStatus::Synced,
             ..AppState::new()
         },
         files::FilesViewState::default(),

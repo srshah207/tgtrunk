@@ -81,7 +81,7 @@ pub fn apply_runtime_msg(
         } => {
             ctx.coordinator = Some(coordinator);
             ctx.watch_cancel = Some(watch_cancel);
-            state.online = true;
+            state.set_online(true);
             ctx.schedule_reload();
             if state.screen == ActiveScreen::AddFolder {
                 trigger_preview_if_ready(views, ctx);
@@ -256,7 +256,7 @@ fn apply_auth_state(
         }
         AuthorizationState::Ready => {
             views.onboarding.clear_busy();
-            state.online = true;
+            state.set_online(true);
             if let Some(tr) = &ctx.transport {
                 if !state.bindings.is_empty() && ctx.coordinator.is_none() {
                     backend::spawn_coordinator_bootstrap(
@@ -277,7 +277,7 @@ fn apply_auth_state(
                 }
             }
         }
-        AuthorizationState::Closed if !ctx.signing_out => state.online = false,
+        AuthorizationState::Closed if !ctx.signing_out => state.set_online(false),
         _ => {}
     }
 }

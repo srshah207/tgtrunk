@@ -14,9 +14,10 @@ use tgtrunk_model::{
     SyncBinding, SyncMode, UiPreferences,
 };
 
-use super::state::{ActivityItem, AppState, FileRow, FileStatusKind};
+use super::state::{ActivityItem, AppState, ConnectionStatus, FileRow, FileStatusKind};
 use super::theme::ThemeTokens;
 use super::toast::{TOAST_TTL, ToastStack, ToastTone};
+use super::widgets::pluralize;
 use super::workspace::{self, WorkspaceOverlay, WorkspaceScope, WorkspaceState};
 
 fn theme() -> ThemeTokens {
@@ -25,7 +26,7 @@ fn theme() -> ThemeTokens {
 
 fn sample_app() -> AppState {
     let mut s = AppState::new();
-    s.online = true;
+    s.set_online(true);
     let b1 = BindingId::new();
     let b2 = BindingId::new();
     s.bindings = vec![
@@ -178,9 +179,18 @@ fn workspace_renders_full_height_sidebar_channel_view_empty_and_offline() {
 
     // Offline banner renders when disconnected.
     let mut off = sample_app();
-    off.online = false;
+    off.set_online(false);
     let off_out = render_ws(102, 28, &off, &mut ws);
     assert!(off_out.contains("Offline") && off_out.contains("Retry"));
+    assert!(!off_out.contains("Synced"));
+
+    // Booting session shows Connecting… — never contradictory Offline/Synced badges.
+    let mut booting = sample_app();
+    booting.connection_status = ConnectionStatus::Connecting;
+    let boot_out = render_ws(102, 28, &booting, &mut ws);
+    assert!(boot_out.contains("Connecting…"));
+    assert!(!boot_out.contains("Offline"));
+    assert!(!boot_out.contains("● Synced"));
 
     // Empty state renders calm explainer with CTA when 0 bindings exist.
     let empty = AppState::new();
@@ -247,4 +257,194 @@ fn workspace_inspector_transfers_context_menu_and_shortcuts_work() {
     assert_eq!(ws.overlay, WorkspaceOverlay::InspectorSheet);
     let sheet = render_ws(80, 24, &state, &mut ws);
     assert!(sheet.contains("Size:") && sheet.contains("Channel: # Work Vault"));
+}
+
+#[test]
+fn selected_file_row_has_wcag_aa_contrast_in_every_column() {
+    use ratatui::style::Color;
+    use tgtrunk_model::{ThemeAccent, ThemeBase};
+
+    use super::theme::wcag_contrast_ratio;
+
+    let mut state = sample_app();
+    state.file_rows[0].size = 229_008_998; // ~218.40 MiB
+    let mut ws = WorkspaceState::new();
+    let t = theme();
+    let mut term = Terminal::new(TestBackend::new(120, 32)).expect("term");
+    term.draw(|f| workspace::render(f, f.area(), &state, &mut ws, &t, 1_000 + 3 * 86_400))
+        .expect("draw");
+    let buf = term.backend().buffer();
+    let row_y = (0..32_u16)
+        .find(|&y| {
+            let s: String = (25..120).map(|x| buf[(x, y)].symbol()).collect();
+            s.contains("Q4-Roadmap.pdf")
+        })
+        .expect("row 0 with Q4-Roadmap.pdf");
+    for x in 25..120 {
+        let cell = &buf[(x, row_y)];
+        assert_eq!(
+            cell.bg,
+            Color::Rgb(0x00, 0x66, 0xCC),
+            "focused selected cell ({x}, {row_y}) bg mismatch: {:?}",
+            cell.bg
+        );
+        if !cell.symbol().trim().is_empty() {
+            let ratio = wcag_contrast_ratio(cell.fg, cell.bg);
+            assert!(
+                ratio >= 4.5,
+                "cell ({x}, {row_y}) {:?} fg={:?} bg={:?} contrast={ratio:.2}",
+                cell.symbol(),
+                cell.fg,
+                cell.bg
+            );
+        }
+    }
+
+    // Unfocused selected row uses calm `#2C2C30` fill with WCAG AA contrast.
+    ws.file_list_focused = false;
+    term.draw(|f| workspace::render(f, f.area(), &state, &mut ws, &t, 1_000 + 3 * 86_400))
+        .expect("draw unfocused");
+    let buf = term.backend().buffer();
+    for x in 25..120 {
+        let cell = &buf[(x, row_y)];
+        assert_eq!(cell.bg, Color::Rgb(0x2C, 0x2C, 0x30));
+        if !cell.symbol().trim().is_empty() {
+            assert!(wcag_contrast_ratio(cell.fg, cell.bg) >= 4.5);
+        }
+    }
+
+    // Ink+Mono theme (user's saved local.db preset) must also keep Name legible on selected row.
+    ws.file_list_focused = true;
+    let ink = ThemeTokens::from_preferences(
+        &UiPreferences {
+            theme: ThemeBase::Ink,
+            accent: ThemeAccent::Mono,
+            ..UiPreferences::default()
+        },
+        TermProfile::TrueColor,
+    );
+    term.draw(|f| workspace::render(f, f.area(), &state, &mut ws, &ink, 1_000 + 3 * 86_400))
+        .expect("draw ink");
+    let buf = term.backend().buffer();
+    for x in 25..120 {
+        let cell = &buf[(x, row_y)];
+        assert_eq!(cell.bg, ink.btn_bg);
+        if !cell.symbol().trim().is_empty() {
+            assert!(wcag_contrast_ratio(cell.fg, cell.bg) >= 4.5);
+        }
+    }
+}
+
+#[test]
+fn table_header_and_row_columns_share_exact_x_bounds() {
+    use ratatui::layout::{Layout, Rect};
+
+    use super::file_table::{FILE_TABLE_COL_SPACING, file_table_widths};
+
+    let mut state = sample_app();
+    state.file_rows[0].size = 229_008_998;
+    let mut ws = WorkspaceState::new();
+    let out = render_ws(120, 32, &state, &mut ws);
+    let lines: Vec<&str> = out.lines().collect();
+    let hdr_idx = lines
+        .iter()
+        .position(|l| l.contains("Modified") && l.contains("Status"))
+        .expect("header row");
+    let data_idx = lines
+        .iter()
+        .position(|l| l.contains("Q4-Roadmap.pdf"))
+        .expect("row 0");
+    let stage_x = 25_u16;
+    let stage_w = 120 - stage_x;
+    let col_rects = Layout::horizontal(file_table_widths(stage_w, false))
+        .spacing(FILE_TABLE_COL_SPACING)
+        .split(Rect::new(stage_x, 0, stage_w, 1));
+    let char_x = |line: &str, needle: &str| {
+        let byte_idx = line.find(needle).expect(needle);
+        line[..byte_idx].chars().count() as u16
+    };
+    let in_col = |x: u16, c: usize, label: &str| {
+        assert!(
+            x >= col_rects[c].left() && x < col_rects[c].right(),
+            "{label} x={x} outside col {c} ({}..{})",
+            col_rects[c].left(),
+            col_rects[c].right()
+        );
+    };
+    in_col(char_x(lines[hdr_idx], "Name"), 0, "hdr Name");
+    in_col(char_x(lines[data_idx], "Q4-Roadmap.pdf"), 0, "row Name");
+    in_col(char_x(lines[hdr_idx], "Modified"), 1, "hdr Modified");
+    in_col(char_x(lines[data_idx], "ago"), 1, "row Modified");
+    in_col(char_x(lines[hdr_idx], "Size"), 2, "hdr Size");
+    in_col(char_x(lines[data_idx], "MiB"), 2, "row Size");
+    in_col(char_x(lines[hdr_idx], "Status"), 3, "hdr Status");
+    in_col(char_x(lines[data_idx], "✓"), 3, "row Status");
+
+    // Compact 80x24 stage hides Modified and aligns Name | Size | Status.
+    let c_out = render_ws(80, 24, &state, &mut ws);
+    assert!(!c_out.contains("Modified"));
+    assert!(c_out.contains("Size") && c_out.contains("Status"));
+}
+
+#[test]
+fn workspace_surfaces_use_graphite_with_single_vertical_hairline() {
+    use ratatui::style::Color;
+
+    let state = sample_app();
+    let mut ws = WorkspaceState::new();
+    let t = theme();
+    let mut term = Terminal::new(TestBackend::new(120, 32)).expect("term");
+    term.draw(|f| workspace::render(f, f.area(), &state, &mut ws, &t, 1_100))
+        .expect("draw");
+    let buf = term.backend().buffer();
+    assert_eq!(buf[(2, 1)].bg, Color::Rgb(0x1B, 0x1B, 0x1E));
+    assert_eq!(buf[(2, 18)].bg, Color::Rgb(0x1B, 0x1B, 0x1E));
+    assert_eq!(buf[(2, 2)].bg, Color::Rgb(0x1E, 0x2E, 0x42));
+    assert_eq!(buf[(30, 10)].bg, Color::Rgb(0x23, 0x23, 0x26));
+    for y in 0..32 {
+        assert_eq!(buf[(24, y)].symbol(), "│");
+        assert_eq!(buf[(24, y)].fg, Color::Rgb(0x32, 0x32, 0x36));
+        assert_eq!(buf[(24, y)].bg, Color::Rgb(0x23, 0x23, 0x26));
+        assert_ne!(buf[(23, y)].symbol(), "│");
+        assert_ne!(buf[(25, y)].symbol(), "│");
+    }
+}
+
+#[test]
+fn workspace_topbar_and_sidebar_visible_at_row_zero() {
+    let state = sample_app();
+    let mut ws = WorkspaceState::new();
+    let out = render_ws(120, 32, &state, &mut ws);
+    let row0 = out.lines().next().expect("row 0");
+    assert!(
+        row0.contains("● ● ●"),
+        "row 0 missing traffic lights: {row0:?}"
+    );
+    for tok in ["[+ Sync]", "[⌕]", "[◨]", "[⚙]"] {
+        assert!(row0.contains(tok), "row 0 missing {tok}: {row0:?}");
+    }
+}
+
+#[test]
+fn footer_pluralization_handles_zero_one_many() {
+    assert_eq!(pluralize(0, "folder", "folders"), "0 folders");
+    assert_eq!(pluralize(1, "folder", "folders"), "1 folder");
+    assert_eq!(pluralize(2, "folder", "folders"), "2 folders");
+    assert_eq!(pluralize(0, "item", "items"), "0 items");
+    assert_eq!(pluralize(1, "item", "items"), "1 item");
+    assert_eq!(pluralize(5, "item", "items"), "5 items");
+
+    let mut state = sample_app();
+    state.bindings.truncate(1);
+    state.file_rows.truncate(1);
+    let mut ws = WorkspaceState::new();
+    let out = render_ws(120, 32, &state, &mut ws);
+    assert!(
+        out.contains("1 folder · 1 item ·"),
+        "expected singular footer, got:\n{}",
+        out.lines().last().unwrap_or("")
+    );
+    state.file_rows.clear();
+    let out_zero = render_ws(120, 32, &state, &mut ws);
+    assert!(out_zero.contains("1 folder · 0 items ·"));
 }

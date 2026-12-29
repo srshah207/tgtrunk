@@ -213,7 +213,73 @@ const PAPER: BaseRgbSpec = BaseRgbSpec {
     accent_hover: rgb(0x00, 0x49, 0x99),
 };
 
+/// Explicit per-cell styles for `FileTableAdapter`, avoiding `rat-ftable` `revert_style` flips.
+#[derive(Debug, Clone, Copy)]
+pub struct FileRowStyles {
+    pub base: Style,
+    pub name: Style,
+    pub meta: Style,
+    pub status_ok: Style,
+    pub status_accent: Style,
+    pub status_warn: Style,
+}
+
 impl ThemeTokens {
+    /// Returns WCAG AA selection/hover/normal styles for every file-table column.
+    pub fn file_row_styles(&self, focused: bool, selected: bool, hovered: bool) -> FileRowStyles {
+        if selected && focused {
+            let bg = self.btn_bg;
+            let on_blue = matches!(bg, Color::Rgb(0x00, 0x66, 0xCC));
+            let base_fg = self.btn_fg;
+            let meta_fg = if on_blue {
+                rgb(0xE5, 0xF0, 0xFF)
+            } else {
+                base_fg
+            };
+            // `#C4F9D8` hits 4.74:1 on `#0066CC` (whereas `#A6F4C5` is 4.34:1).
+            let ok_fg = if on_blue {
+                rgb(0xC4, 0xF9, 0xD8)
+            } else {
+                base_fg
+            };
+            let base = Style::default().bg(bg).fg(base_fg);
+            return FileRowStyles {
+                base,
+                name: base.add_modifier(Modifier::BOLD),
+                meta: Style::default().bg(bg).fg(meta_fg),
+                status_ok: Style::default().bg(bg).fg(ok_fg),
+                status_accent: base,
+                status_warn: base.add_modifier(Modifier::BOLD),
+            };
+        }
+        if selected {
+            let bg = self.keycap_bg;
+            let base = Style::default().bg(bg).fg(self.text);
+            return FileRowStyles {
+                base,
+                name: base.add_modifier(Modifier::BOLD),
+                meta: Style::default().bg(bg).fg(self.sub),
+                status_ok: Style::default().bg(bg).fg(self.ok),
+                status_accent: Style::default().bg(bg).fg(self.accent),
+                status_warn: Style::default().bg(bg).fg(self.warn),
+            };
+        }
+        let bg = if hovered {
+            self.pressed_bg
+        } else {
+            self.surface
+        };
+        let base = Style::default().bg(bg).fg(self.text);
+        FileRowStyles {
+            base,
+            name: base,
+            meta: Style::default().bg(bg).fg(self.muted),
+            status_ok: Style::default().bg(bg).fg(self.ok),
+            status_accent: Style::default().bg(bg).fg(self.accent),
+            status_warn: Style::default().bg(bg).fg(self.warn),
+        }
+    }
+
     pub fn from_preferences(prefs: &UiPreferences, color_profile: TermProfile) -> Self {
         let raw = base_spec(prefs.theme);
         let raw_accent = accent_rgb(prefs.theme, prefs.accent);
