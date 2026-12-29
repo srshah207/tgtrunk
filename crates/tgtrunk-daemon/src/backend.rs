@@ -4,11 +4,13 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use tgtrunk_engine::mount_state::{
-    HydrationEvent, MountAction, plan_mount_delete, plan_mount_rename, transition_hydration,
+    HydrationEvent, MountAction, MountBindingLabel, compute_mount_folder_names, plan_mount_delete,
+    plan_mount_rename, transition_hydration,
 };
 use tgtrunk_engine::{EngineConfig, MultiBindingCoordinator};
 use tgtrunk_fs::{EchoGuard, LocalFs};
@@ -18,12 +20,15 @@ use tgtrunk_model::{
     AccountInfo, BindingId, CachedFileEntry, CachedFilePage, ChannelId, ChannelRecord, Clock,
     DaemonAuthStep, DaemonCommand, DaemonEvent, DaemonHandshake, DaemonHealth,
     DaemonProtocolVersion, DaemonResponse, DaemonStatus, DeletePolicy, DeviceId, FileSystem,
-    HydrationState, MetadataStore, MountNodeState, NodeId, SecretStore, SyncBinding, TgTrunkError,
-    Transport, VirtualDriveProvider, WorkspaceStore,
+    HydrationState, MetadataStore, MountNodeState, NodeId, RelPath, SecretStore, SyncBinding,
+    TgTrunkError, Transport, VirtualDriveProvider, VirtualMountEntry, WorkspaceStore,
 };
 use tgtrunk_secrets::{KEY_API_HASH, KEY_API_ID, KeyringSecretStore, get_or_create_tdlib_db_key};
 use tgtrunk_store::SqliteWorkspaceStore;
-use tgtrunk_transport_tdlib::{AuthorizationState, TdlibConfig, TdlibTransport};
+use tgtrunk_transport_tdlib::{
+    AuthorizationState, DEFAULT_HYDRATION_CACHE_BYTES, HydrationRequest, TdlibConfig,
+    TdlibHydrationBroker, TdlibTransport,
+};
 use tokio::sync::{RwLock, broadcast};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -61,11 +66,11 @@ impl Clock for SystemClock {
 struct RuntimeState {
     transport: Option<Arc<TdlibTransport>>,
     coordinator: Option<Arc<DaemonCoordinator>>,
+    live_mount: Option<Arc<dyn VirtualDriveProvider>>,
     watch_cancel: Option<CancellationToken>,
     watch_task: Option<tokio::task::JoinHandle<()>>,
     auth_step: DaemonAuthStep,
     account_info: Option<AccountInfo>,
-    active_transfers: usize,
 }
 
 /// Single-process owner coordinating TDLib, SQLite, autostart, virtual mount, and IPC fan-out.
@@ -77,6 +82,7 @@ pub struct CoordinatorDaemonBackend {
     autostart: Arc<dyn AutoStartRegistrar>,
     mount_provider: Option<Arc<dyn VirtualDriveProvider>>,
     mount_root_override: Option<PathBuf>,
+    active_hydrations: Arc<AtomicUsize>,
     runtime: Arc<RwLock<RuntimeState>>,
     lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
     events: broadcast::Sender<DaemonEvent>,
@@ -118,14 +124,15 @@ impl CoordinatorDaemonBackend {
             autostart,
             mount_provider: default_mount_provider(),
             mount_root_override: None,
+            active_hydrations: Arc::new(AtomicUsize::new(0)),
             runtime: Arc::new(RwLock::new(RuntimeState {
                 transport: None,
                 coordinator: None,
+                live_mount: None,
                 watch_cancel: None,
                 watch_task: None,
                 auth_step: DaemonAuthStep::Starting,
                 account_info: None,
-                active_transfers: 0,
             })),
             lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
             events,
@@ -184,13 +191,14 @@ impl CoordinatorDaemonBackend {
     /// Cancels active watchers, awaits teardown, and closes TDLib before releasing `tgtrunkd.lock`.
     pub async fn stop_services(&self) {
         let _guard = self.lifecycle_lock.lock().await;
-        let (wc, wt, tr) = {
+        let (wc, wt, tr, live_mount) = {
             let mut rt = self.runtime.write().await;
             rt.coordinator = None;
             (
                 rt.watch_cancel.take(),
                 rt.watch_task.take(),
                 rt.transport.take(),
+                rt.live_mount.take(),
             )
         };
         if let Some(cancel) = wc {
@@ -200,7 +208,7 @@ impl CoordinatorDaemonBackend {
             let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
         }
         // Disconnect mount callbacks only; never unregister Sync Root or delete pinned files.
-        if let Some(provider) = &self.mount_provider {
+        if let Some(provider) = live_mount.as_ref().or(self.mount_provider.as_ref()) {
             let _ = provider.disconnect_callbacks().await;
         }
         let _ = tr;
@@ -377,11 +385,8 @@ impl CoordinatorDaemonBackend {
         }
     }
 
-    /// Starts the OS virtual mount only when mount-only bindings exist (avoids surprise dirs).
+    /// Starts the OS virtual mount and publishes placeholders when mount-only bindings exist.
     async fn activate_mount_if_needed(&self) -> Result<(), TgTrunkError> {
-        let Some(provider) = &self.mount_provider else {
-            return Ok(());
-        };
         let mount_bindings = self.ws.list_mount_only_bindings()?;
         if mount_bindings.is_empty() {
             return Ok(());
@@ -400,6 +405,63 @@ impl CoordinatorDaemonBackend {
                 )));
             }
         }
+        let (entries, hydration_map) = self.collect_mount_entries(&mount_bindings)?;
+        let transport = self.runtime.read().await.transport.clone();
+
+        #[cfg(target_os = "windows")]
+        let provider: Option<Arc<dyn VirtualDriveProvider>> = match transport {
+            Some(tr) => {
+                let broker = Arc::new(TdlibHydrationBroker::new(
+                    tr.range_fetcher(),
+                    DEFAULT_HYDRATION_CACHE_BYTES,
+                ));
+                let requests = Arc::new(hydration_map);
+                let cancels: Arc<
+                    std::sync::Mutex<std::collections::HashMap<NodeId, CancellationToken>>,
+                > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+                let active_counter = Arc::clone(&self.active_hydrations);
+                let handle = tokio::runtime::Handle::current();
+                let cancels_fetch = Arc::clone(&cancels);
+                let fetch: tgtrunk_mount_windows::HydrationCallback =
+                    Arc::new(move |node_id, offset, dst| {
+                        let req = requests.get(&node_id).cloned().ok_or_else(|| {
+                            TgTrunkError::NotFound(format!("mount node '{node_id}' not indexed"))
+                        })?;
+                        let token = CancellationToken::new();
+                        if let Ok(mut guard) = cancels_fetch.lock() {
+                            guard.insert(node_id, token.clone());
+                        }
+                        active_counter.fetch_add(1, Ordering::Relaxed);
+                        let res = handle.block_on(broker.read_chunk(&req, offset, dst, token));
+                        active_counter.fetch_sub(1, Ordering::Relaxed);
+                        if let Ok(mut guard) = cancels_fetch.lock() {
+                            guard.remove(&node_id);
+                        }
+                        res
+                    });
+                let cancel_cb: tgtrunk_mount_windows::CancelCallback = Arc::new(move |node_id| {
+                    if let Ok(guard) = cancels.lock()
+                        && let Some(token) = guard.get(&node_id)
+                    {
+                        token.cancel();
+                    }
+                });
+                Some(Arc::new(
+                    tgtrunk_mount_windows::WindowsCfapiProvider::new()
+                        .with_hydration_callback(fetch)
+                        .with_cancel_callback(cancel_cb),
+                ))
+            }
+            None => self.mount_provider.clone(),
+        };
+        #[cfg(not(target_os = "windows"))]
+        let provider = {
+            let _ = (transport, hydration_map);
+            self.mount_provider.clone()
+        };
+        let Some(provider) = provider else {
+            return Ok(());
+        };
         tgtrunk_engine::mount_state::ensure_owned_mount_root(&home)?;
         #[cfg(target_os = "windows")]
         if let Ok(exe) = std::env::current_exe() {
@@ -411,20 +473,98 @@ impl CoordinatorDaemonBackend {
                 display_name: "TgTrunk".to_owned(),
                 max_cache_bytes: 5 * 1024 * 1024 * 1024,
             })
-            .await
+            .await?;
+        provider.publish_entries(&entries).await?;
+        self.runtime.write().await.live_mount = Some(provider);
+        Ok(())
+    }
+
+    fn collect_mount_entries(
+        &self,
+        mount_bindings: &[SyncBinding],
+    ) -> Result<
+        (
+            Vec<VirtualMountEntry>,
+            std::collections::HashMap<NodeId, HydrationRequest>,
+        ),
+        TgTrunkError,
+    > {
+        let channels: std::collections::HashMap<ChannelId, String> = self
+            .ws
+            .list_channels()?
+            .into_iter()
+            .map(|c| (c.channel_id, c.title))
+            .collect();
+        let labels: Vec<MountBindingLabel> = mount_bindings
+            .iter()
+            .map(|b| MountBindingLabel {
+                binding_id: b.binding_id,
+                channel_title: channels
+                    .get(&b.channel_id)
+                    .cloned()
+                    .unwrap_or_else(|| "Untitled channel".to_owned()),
+                remote_prefix: b.remote_prefix.clone(),
+            })
+            .collect();
+        let folder_names = compute_mount_folder_names(&labels);
+        let mut entries = Vec::new();
+        let mut requests = std::collections::HashMap::new();
+        for binding in mount_bindings {
+            let Some(folder) = folder_names.get(&binding.binding_id) else {
+                continue;
+            };
+            let title = channels
+                .get(&binding.channel_id)
+                .cloned()
+                .unwrap_or_else(|| "Untitled channel".to_owned());
+            let files = self
+                .ws
+                .binding_store(binding.binding_id)
+                .list_synced_files()?;
+            for file in files {
+                let rel_str = format!("{}/{}", folder.as_str(), file.rel_path.as_str());
+                let Ok(mount_rel_path) = RelPath::parse(&rel_str) else {
+                    continue;
+                };
+                let hydration_state = self
+                    .ws
+                    .get_mount_node_state(binding.binding_id, &file.node_id)?
+                    .map_or(HydrationState::Cloud, |s| s.hydration_state);
+                requests.insert(
+                    file.node_id,
+                    HydrationRequest {
+                        channel_id: binding.channel_id,
+                        msg_id: file.msg_id,
+                        remote_file_id: file.remote_file_id.clone(),
+                        total_size: file.size,
+                    },
+                );
+                entries.push(VirtualMountEntry {
+                    binding_id: binding.binding_id,
+                    node_id: file.node_id,
+                    mount_rel_path,
+                    size_bytes: file.size,
+                    modified_at: file.mtime,
+                    is_dir: false,
+                    hydration_state,
+                    channel_title: title.clone(),
+                });
+            }
+        }
+        Ok((entries, requests))
     }
 
     async fn build_status(&self) -> DaemonStatus {
         // Snapshot runtime handles and release the RwLock before SQLite/WalkDir/autostart I/O.
-        let (coord, auth_step, account_info, active_transfers) = {
+        let (coord, auth_step, account_info) = {
             let rt = self.runtime.read().await;
             (
                 rt.coordinator.clone(),
                 rt.auth_step,
                 rt.account_info.clone(),
-                rt.active_transfers,
             )
         };
+        let active_hydrations = self.active_hydrations.load(Ordering::Relaxed);
         let backend = self.clone();
         let (bindings, autostart_enabled, tdlib_cache_bytes) =
             tokio::task::spawn_blocking(move || {
@@ -443,6 +583,11 @@ impl CoordinatorDaemonBackend {
             .await
             .unwrap_or_default();
         let paused_deletes_total: usize = bindings.iter().map(|b| b.blocked_deletes).sum();
+        let active_transfers: usize = bindings
+            .iter()
+            .map(|b| b.active_transfers)
+            .sum::<usize>()
+            .saturating_add(active_hydrations);
         let syncing = bindings.iter().any(|b| b.sync_in_flight);
         let all_paused = !bindings.is_empty() && bindings.iter().all(|b| b.binding.paused);
         let health = if matches!(

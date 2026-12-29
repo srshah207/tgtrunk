@@ -30,8 +30,9 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tdlib_rs::enums::{
     AuthorizationState, Chat as ChatEnum, ChatList, ChatType, Chats as ChatsEnum, File as FileEnum,
-    InputFile, InputMessageContent, LogStream, Message as MessageEnum, MessageContent,
-    Messages as MessagesEnum, Update, User as UserEnum,
+    FileDownloadedPrefixSize as FileDownloadedPrefixSizeEnum, InputFile, InputMessageContent,
+    LogStream, Message as MessageEnum, MessageContent, Messages as MessagesEnum, Update,
+    User as UserEnum,
 };
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tdlib_rs::functions;
@@ -775,6 +776,14 @@ impl TdlibTransport {
 
     pub fn files_dir(&self) -> &Path {
         &self.files_dir
+    }
+
+    /// Returns a TDLib-backed `RangeFetcher` suitable for `TdlibHydrationBroker` (`synchronous = false`).
+    pub fn range_fetcher(&self) -> Arc<dyn crate::hydration_broker::RangeFetcher> {
+        Arc::new(TdlibRangeFetcher {
+            client_id: self.client_id,
+            files_dir: self.files_dir.clone(),
+        })
     }
 
     pub fn authorization_state(&self) -> Option<AuthorizationState> {
@@ -1623,6 +1632,102 @@ fn remove_file_ignore_missing(path: &Path) -> Result<(), TgTrunkError> {
             "failed to remove staged file '{}': {err}",
             path.display()
         ))),
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+struct TdlibRangeFetcher {
+    client_id: i32,
+    files_dir: PathBuf,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[async_trait]
+impl crate::hydration_broker::RangeFetcher for TdlibRangeFetcher {
+    async fn resolve_file_id(&self, remote_file_id: &str) -> Result<i32, TgTrunkError> {
+        let FileEnum::File(file) =
+            functions::get_remote_file(remote_file_id.to_owned(), None, self.client_id)
+                .await
+                .map_err(|err| map_tdlib_error("get_remote_file", err))?;
+        Ok(file.id)
+    }
+
+    async fn refresh_file_id(
+        &self,
+        channel_id: ChannelId,
+        msg_id: MessageId,
+    ) -> Result<String, TgTrunkError> {
+        let MessageEnum::Message(msg) =
+            functions::get_message(channel_id.get(), msg_id.get(), self.client_id)
+                .await
+                .map_err(|err| map_tdlib_error("get_message", err))?;
+        map_message(&msg)
+            .remote_file_id
+            .ok_or_else(|| TgTrunkError::NotFound("refreshed message has no document".to_owned()))
+    }
+
+    async fn download_range(
+        &self,
+        file_id: i32,
+        offset: u64,
+        limit: u64,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<PathBuf, TgTrunkError> {
+        let offset_i64 = i64::try_from(offset)
+            .map_err(|_| TgTrunkError::InvalidState("download offset exceeds i64".to_owned()))?;
+        let limit_i64 = i64::try_from(limit)
+            .map_err(|_| TgTrunkError::InvalidState("download limit exceeds i64".to_owned()))?;
+        // Never pass synchronous = true so downloads remain cancellable and time out cleanly (tdlib/td#3017).
+        let _ = functions::download_file(
+            file_id,
+            TDLIB_DOWNLOAD_PRIORITY_MAX,
+            offset_i64,
+            limit_i64,
+            false,
+            self.client_id,
+        )
+        .await
+        .map_err(|err| map_tdlib_error("download_file", err))?;
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if cancel.is_cancelled() {
+                let _ = functions::cancel_download_file(file_id, false, self.client_id).await;
+                return Err(TgTrunkError::Transport("download cancelled".to_owned()));
+            }
+            if Instant::now() >= deadline {
+                let _ = functions::cancel_download_file(file_id, false, self.client_id).await;
+                return Err(TgTrunkError::Transport(
+                    "TDLib partial-range download timed out".to_owned(),
+                ));
+            }
+            let FileDownloadedPrefixSizeEnum::FileDownloadedPrefixSize(prefix) =
+                functions::get_file_downloaded_prefix_size(file_id, offset_i64, self.client_id)
+                    .await
+                    .map_err(|err| map_tdlib_error("get_file_downloaded_prefix_size", err))?;
+            let FileEnum::File(file) = functions::get_file(file_id, self.client_id)
+                .await
+                .map_err(|err| map_tdlib_error("get_file", err))?;
+            let covered = prefix.size >= limit_i64 || file.local.is_downloading_completed;
+            if covered && !file.local.path.is_empty() {
+                let staged = PathBuf::from(&file.local.path);
+                validate_staging_path(&staged, &self.files_dir)?;
+                return Ok(staged);
+            }
+            tokio::select! {
+                () = cancel.cancelled() => {
+                    let _ = functions::cancel_download_file(file_id, false, self.client_id).await;
+                    return Err(TgTrunkError::Transport("download cancelled".to_owned()));
+                }
+                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
+    }
+
+    async fn delete_cached_file(&self, file_id: i32) -> Result<(), TgTrunkError> {
+        functions::delete_file(file_id, self.client_id)
+            .await
+            .map_err(|err| map_tdlib_error("delete_file", err))
     }
 }
 

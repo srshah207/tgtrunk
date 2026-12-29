@@ -30,10 +30,25 @@ fn desktop_ini_is_written_only_at_mount_root_never_subfolders() {
     let ini = String::from_utf16(&units).expect("valid utf-16 desktop.ini");
     assert!(ini.contains("InfoTip=TgTrunk"));
     assert!(ini.contains("IconResource="));
+    assert!(ini.contains("ConfirmFileOp=0"));
     assert!(
         !sub.join("desktop.ini").exists(),
         "subfolders must never contain desktop.ini"
     );
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const READONLY: u32 = 0x1;
+        const HIDDEN: u32 = 0x2;
+        const SYSTEM: u32 = 0x4;
+        let root_attrs = fs::metadata(&root).expect("root meta").file_attributes();
+        let ini_attrs = fs::metadata(root.join("desktop.ini"))
+            .expect("ini meta")
+            .file_attributes();
+        assert_ne!(root_attrs & READONLY, 0, "mount_root must be READONLY");
+        assert_ne!(ini_attrs & HIDDEN, 0, "desktop.ini must be HIDDEN");
+        assert_ne!(ini_attrs & SYSTEM, 0, "desktop.ini must be SYSTEM");
+    }
 }
 
 #[test]
@@ -45,6 +60,10 @@ fn hkcu_context_menu_targets_current_user_only_without_admin_or_paid_cert() {
             key.starts_with(r"HKCU\Software\Classes\"),
             "menu entry must live strictly under HKCU: {key}"
         );
+        assert!(
+            !key.contains(r"\*\shell\"),
+            "global wildcard file shell verb must not be registered: {key}"
+        );
     }
     assert!(
         entries
@@ -55,18 +74,24 @@ fn hkcu_context_menu_targets_current_user_only_without_admin_or_paid_cert() {
 
 #[cfg(target_os = "windows")]
 #[test]
-#[ignore = "registers a real Windows CFAPI sync root in a temp directory"]
+#[ignore = "registers a real Windows CFAPI sync root in a temp directory; set TGTRUNK_RUN_LIVE_CFAPI=1"]
 fn smoke_register_placeholder_and_disconnect_keeps_placeholder() {
+    use std::process::Command;
     use tgtrunk_model::{
         BindingId, HydrationState, MountRootConfig, NodeId, RelPath, VirtualDriveProvider,
         VirtualMountEntry,
     };
     use tgtrunk_mount_windows::WindowsCfapiProvider;
 
+    if std::env::var_os("TGTRUNK_RUN_LIVE_CFAPI").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+
     let temp = tempfile::tempdir().expect("tempdir");
     let root = temp.path().join("TgTrunkSmoke");
     fs::create_dir_all(&root).expect("create root");
-    let payload = b"hello cfapi byte-for-byte".to_vec();
+    // > 512 KiB payload exercises multiple 256 KiB aligned CFAPI transfer chunks.
+    let payload: Vec<u8> = (0..(600 * 1024)).map(|i| (i % 251) as u8).collect();
     let payload_clone = payload.clone();
     let provider = WindowsCfapiProvider::new()
         .with_account_name(format!("smoke-{}", NodeId::new()))
@@ -88,14 +113,16 @@ fn smoke_register_placeholder_and_disconnect_keeps_placeholder() {
             .register_root(&MountRootConfig {
                 mount_root: root.clone(),
                 display_name: "TgTrunk Smoke".to_owned(),
-                max_cache_bytes: 1024 * 1024,
+                max_cache_bytes: 2 * 1024 * 1024,
             })
             .await
             .expect("register root");
+        write_root_desktop_ini(&root, Path::new(r"C:\Windows\System32\shell32.dll"))
+            .expect("write desktop.ini");
         let entry = VirtualMountEntry {
             binding_id: BindingId::new(),
             node_id: NodeId::new(),
-            mount_rel_path: RelPath::parse("Courses/note.txt").expect("rel"),
+            mount_rel_path: RelPath::parse("Courses/note.bin").expect("rel"),
             size_bytes: payload.len() as u64,
             modified_at: 100,
             is_dir: false,
@@ -103,8 +130,27 @@ fn smoke_register_placeholder_and_disconnect_keeps_placeholder() {
             channel_title: "Courses".to_owned(),
         };
         provider.publish_entries(&[entry]).await.expect("publish");
+        let placeholder = root.join("Courses").join("note.bin");
+        assert!(placeholder.exists());
+
+        // Read from a child process so block_implicit_hydration() permits third-party hydration.
+        let copy_dst = temp.path().join("hydrated.bin");
+        let ps_cmd = format!(
+            "Copy-Item -LiteralPath '{}' -Destination '{}' -Force",
+            placeholder.display(),
+            copy_dst.display()
+        );
+        let status = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+            .status()
+            .expect("spawn child reader");
+        assert!(status.success(), "child process hydration read failed");
+        let read_back = fs::read(&copy_dst).expect("read hydrated copy");
+        assert_eq!(read_back.len(), payload.len());
+        assert_eq!(read_back, payload);
+
         provider.disconnect_callbacks().await.expect("disconnect");
-        assert!(root.join("Courses").join("note.txt").exists());
+        assert!(placeholder.exists());
         provider.unregister_root().await.expect("unregister");
     });
 }

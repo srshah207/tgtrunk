@@ -29,14 +29,21 @@ mod imp {
 
     const PROVIDER_NAME: &str = "TgTrunk";
     const ACCOUNT_NAME: &str = "default";
-    const CFAPI_CHUNK_BYTES: usize = 4096;
+    // CFAPI requires 4 KiB alignment for non-EOF offsets; 256 KiB chunks cut kernel round-trips 64x.
+    const CFAPI_ALIGN_BYTES: u64 = 4096;
+    const CFAPI_CHUNK_BYTES: usize = 256 * 1024;
+    const PROGRESS_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(8);
 
     /// Streams one bounded chunk at `offset` into `dst` (never buffers whole files in RAM).
     pub type HydrationCallback =
         Arc<dyn Fn(NodeId, u64, &mut [u8]) -> Result<usize, TgTrunkError> + Send + Sync>;
 
+    /// Notified when Explorer cancels an in-flight `FETCH_DATA` request for `node_id`.
+    pub type CancelCallback = Arc<dyn Fn(NodeId) + Send + Sync>;
+
     struct CfSyncFilter {
         fetch: Option<HydrationCallback>,
+        cancel: Option<CancelCallback>,
     }
 
     impl SyncFilter for CfSyncFilter {
@@ -52,15 +59,39 @@ mod imp {
             let node_id =
                 parse_node_blob(request.file_blob()).ok_or(CloudErrorKind::InvalidRequest)?;
             let total = request.file_size();
+            if total == 0 {
+                return Ok(());
+            }
             let range = info.required_file_range();
             let end = range.end.min(total);
-            // CFAPI requires 4 KiB-aligned writes unless the chunk ends at EOF.
-            let mut offset = (range.start / CFAPI_CHUNK_BYTES as u64) * CFAPI_CHUNK_BYTES as u64;
-            let mut buf = [0_u8; CFAPI_CHUNK_BYTES];
+            let mut offset = (range.start / CFAPI_ALIGN_BYTES) * CFAPI_ALIGN_BYTES;
+            let mut buf = vec![0_u8; CFAPI_CHUNK_BYTES];
             while offset < end {
                 let want = usize::try_from((total - offset).min(CFAPI_CHUNK_BYTES as u64))
                     .unwrap_or(CFAPI_CHUNK_BYTES);
-                let n = fetch(node_id, offset, &mut buf[..want]).map_err(map_hydration_err)?;
+                // Periodic CfReportProviderProgress resets CFAPI's 60-second FETCH_DATA callback timeout.
+                let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+                let fetch_res = std::thread::scope(|scope| {
+                    let ticket_ref = &ticket;
+                    let completed = offset.min(total);
+                    let hb = scope.spawn(move || {
+                        loop {
+                            match stop_rx.recv_timeout(PROGRESS_HEARTBEAT_INTERVAL) {
+                                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    break;
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                    let _ = ticket_ref.report_progress(total, completed);
+                                }
+                            }
+                        }
+                    });
+                    let res = fetch(node_id, offset, &mut buf[..want]);
+                    let _ = stop_tx.send(());
+                    let _ = hb.join();
+                    res
+                });
+                let n = fetch_res.map_err(map_hydration_err)?.min(want);
                 if n == 0 {
                     break;
                 }
@@ -71,6 +102,14 @@ mod imp {
                 let _ = ticket.report_progress(total, offset.min(total));
             }
             Ok(())
+        }
+
+        fn cancel_fetch_data(&self, request: Request, _info: info::CancelFetchData) {
+            if let (Some(cancel), Some(node_id)) =
+                (&self.cancel, parse_node_blob(request.file_blob()))
+            {
+                cancel(node_id);
+            }
         }
 
         fn dehydrate(
@@ -119,6 +158,7 @@ mod imp {
     pub struct WindowsCfapiProvider {
         state: Mutex<Option<ProviderState>>,
         fetch: Option<HydrationCallback>,
+        cancel: Option<CancelCallback>,
         provider_suffix: String,
     }
 
@@ -127,6 +167,7 @@ mod imp {
             Self {
                 state: Mutex::new(None),
                 fetch: None,
+                cancel: None,
                 provider_suffix: ACCOUNT_NAME.to_owned(),
             }
         }
@@ -140,6 +181,12 @@ mod imp {
         /// Attaches a bounded-chunk hydration callback invoked when Explorer reads a placeholder.
         pub fn with_hydration_callback(mut self, fetch: HydrationCallback) -> Self {
             self.fetch = Some(fetch);
+            self
+        }
+
+        /// Attaches a cancel callback invoked when Explorer aborts an active `FETCH_DATA` request.
+        pub fn with_cancel_callback(mut self, cancel: CancelCallback) -> Self {
+            self.cancel = Some(cancel);
             self
         }
 
@@ -202,13 +249,30 @@ mod imp {
         TgTrunkError::Filesystem(format!("windows cfapi error: {err}"))
     }
 
-    fn to_placeholder(entry: &VirtualMountEntry) -> PlaceholderFile {
+    fn split_parent_and_leaf(
+        mount_root: &Path,
+        entry: &VirtualMountEntry,
+    ) -> Result<(PathBuf, String), TgTrunkError> {
+        let rel = entry.mount_rel_path.as_str();
+        let (parent_rel, leaf) = match rel.rsplit_once('/') {
+            Some((p, l)) => (Some(p), l),
+            None => (None, rel),
+        };
+        let parent_dir = match parent_rel {
+            Some(p) => mount_root.join(p.replace('/', "\\")),
+            None => mount_root.to_path_buf(),
+        };
+        Ok((parent_dir, leaf.to_owned()))
+    }
+
+    fn to_placeholder(entry: &VirtualMountEntry, leaf_name: &str) -> PlaceholderFile {
         let meta = if entry.is_dir {
             Metadata::directory()
         } else {
             Metadata::file().size(entry.size_bytes)
         };
-        let mut ph = PlaceholderFile::new(entry.mount_rel_path.as_str())
+        // Win32 CfCreatePlaceholders requires parent directory + single leaf name (no path separators).
+        let mut ph = PlaceholderFile::new(leaf_name)
             .metadata(meta)
             .mark_in_sync()
             .blob(entry.node_id.to_string().into_bytes());
@@ -219,10 +283,10 @@ mod imp {
     }
 
     fn ensure_parent_dirs(mount_root: &Path, rel_path: &str) -> Result<(), TgTrunkError> {
-        if let Some(parent) = Path::new(rel_path).parent()
-            && !parent.as_os_str().is_empty()
+        if let Some((parent, _)) = rel_path.rsplit_once('/')
+            && !parent.is_empty()
         {
-            fs::create_dir_all(mount_root.join(parent))
+            fs::create_dir_all(mount_root.join(parent.replace('/', "\\")))
                 .map_err(|err| TgTrunkError::Filesystem(err.to_string()))?;
         }
         Ok(())
@@ -252,6 +316,7 @@ mod imp {
 
             let filter = CfSyncFilter {
                 fetch: self.fetch.clone(),
+                cancel: self.cancel.clone(),
             };
             let connection = Session::new()
                 .block_implicit_hydration()
@@ -316,15 +381,23 @@ mod imp {
             if entries.is_empty() {
                 return Ok(());
             }
+            let mut by_parent: std::collections::BTreeMap<PathBuf, Vec<PlaceholderFile>> =
+                std::collections::BTreeMap::new();
             for entry in entries {
                 ensure_parent_dirs(&mount_root, entry.mount_rel_path.as_str())?;
+                let (parent_dir, leaf) = split_parent_and_leaf(&mount_root, entry)?;
+                by_parent
+                    .entry(parent_dir)
+                    .or_default()
+                    .push(to_placeholder(entry, &leaf));
             }
-            let mut placeholders: Vec<PlaceholderFile> =
-                entries.iter().map(to_placeholder).collect();
-            placeholders
-                .as_mut_slice()
-                .create(&mount_root)
-                .map_err(win_err)
+            for (parent_dir, mut placeholders) in by_parent {
+                placeholders
+                    .as_mut_slice()
+                    .create(&parent_dir)
+                    .map_err(win_err)?;
+            }
+            Ok(())
         }
 
         async fn report_hydration_progress(
@@ -353,10 +426,11 @@ mod imp {
                     .clone()
             };
             ensure_parent_dirs(&mount_root, entry.mount_rel_path.as_str())?;
-            let mut placeholder = [to_placeholder(entry).overwrite()];
+            let (parent_dir, leaf) = split_parent_and_leaf(&mount_root, entry)?;
+            let mut placeholder = [to_placeholder(entry, &leaf).overwrite()];
             placeholder
                 .as_mut_slice()
-                .create(&mount_root)
+                .create(&parent_dir)
                 .map_err(win_err)
         }
     }
@@ -420,6 +494,6 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "windows")]
-pub use imp::HydrationCallback;
 pub use imp::WindowsCfapiProvider;
+#[cfg(target_os = "windows")]
+pub use imp::{CancelCallback, HydrationCallback};

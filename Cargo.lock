@@ -5462,6 +5462,8 @@ name = "tgtrunk-engine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "hex",
+ "sha2 0.11.3",
  "tempfile",
  "tgtrunk-fs",
  "tgtrunk-meta",
@@ -5522,6 +5524,7 @@ dependencies = [
  "async-trait",
  "relative-path",
  "serde",
+ "serde_json",
  "thiserror 2.0.24",
  "tokio",
  "uuid",
@@ -5589,6 +5592,7 @@ dependencies = [
  "tempfile",
  "tgtrunk-model",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 

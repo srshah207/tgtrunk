@@ -118,6 +118,24 @@ enum Command {
         #[command(subcommand)]
         action: DaemonAction,
     },
+    /// Manage virtual-mount bindings inside ~/TgTrunk
+    Mount {
+        #[command(subcommand)]
+        action: MountAction,
+    },
+}
+
+#[derive(Debug, Subcommand, PartialEq, Eq)]
+enum MountAction {
+    /// Mount a Telegram channel (or subfolder) on demand without a duplicate local folder
+    Add {
+        /// Telegram channel ID to mount inside the virtual drive
+        #[arg(allow_hyphen_values = true)]
+        channel: i64,
+        /// Optional subfolder prefix inside the channel
+        #[arg(long)]
+        prefix: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -209,6 +227,70 @@ async fn async_main() -> Result<()> {
         Command::Watch => run_watch_command(&data_dir).await,
         Command::Status => run_status_command(&data_dir).await,
         Command::Daemon { action } => run_daemon_command(&data_dir, action).await,
+        Command::Mount { action } => run_mount_command(&data_dir, action).await,
+    }
+}
+
+async fn run_mount_command(data_dir: &Path, action: MountAction) -> Result<()> {
+    match action {
+        MountAction::Add { channel, prefix } => {
+            let remote_prefix = prefix
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(tgtrunk_model::RelPath::parse)
+                .transpose()
+                .context("invalid --prefix path")?;
+            let channel_id = ChannelId::new(channel);
+            if let Some(client) = daemon_client::try_connect_running_daemon(data_dir).await? {
+                use tgtrunk_model::SyncDaemonClient;
+                let draft = tgtrunk_model::BindingDraft {
+                    local_root: None,
+                    channel_id,
+                    channel_title: "Untitled channel".to_owned(),
+                    remote_prefix,
+                    mode: SyncMode::OnDemand,
+                    delete_policy: DeletePolicy::KeepRemote,
+                };
+                let binding = client.create_binding(draft).await?;
+                println!(
+                    "Added virtual mount binding {} (restart tgtrunkd to publish placeholders).",
+                    binding.binding_id
+                );
+                return Ok(());
+            }
+            if daemon_client::is_daemon_lock_held(data_dir)? {
+                bail!("tgtrunkd is starting up and holds local.db; retry in a moment");
+            }
+            let ws = SqliteWorkspaceStore::open(&local_db_path(data_dir))
+                .context("failed to open local.db")?;
+            if ws.get_channel(channel_id)?.is_none() {
+                ws.upsert_channel(&ChannelRecord {
+                    channel_id,
+                    title: "Untitled channel".to_owned(),
+                    checkpoint_msg_id: None,
+                    last_loro_vv: None,
+                    last_snapshot_edit_date: 0,
+                    last_seen_at: Some(now_unix()),
+                })?;
+            }
+            let binding = SyncBinding {
+                binding_id: BindingId::new(),
+                channel_id,
+                local_root: None,
+                remote_prefix,
+                sync_mode: SyncMode::OnDemand,
+                delete_policy: DeletePolicy::KeepRemote,
+                paused: false,
+                created_at: now_unix(),
+            };
+            ws.create_mount_only_binding(&binding)?;
+            println!(
+                "Added virtual mount binding {}. Next: run `tgtrunk daemon start`.",
+                binding.binding_id
+            );
+            Ok(())
+        }
     }
 }
 
@@ -2205,6 +2287,17 @@ mod tests {
             })
         );
         assert!(Cli::try_parse_from(["tgtrunk", "daemon", "autostart", "invalid"]).is_err());
+        assert_eq!(
+            Cli::try_parse_from(["tgtrunk", "mount", "add", "-100123", "--prefix", "Courses"])
+                .expect("mount add")
+                .command,
+            Some(Command::Mount {
+                action: MountAction::Add {
+                    channel: -100123,
+                    prefix: Some("Courses".to_owned()),
+                },
+            })
+        );
     }
 
     #[test]
