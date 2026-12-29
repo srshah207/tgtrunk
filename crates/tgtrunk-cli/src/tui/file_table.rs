@@ -229,7 +229,7 @@ impl<'a> TableData<'a> for FileTableAdapter<'a> {
                 FileStatusKind::Transferring(p) => (format!("↑ {p}%"), styles.status_accent),
                 FileStatusKind::Pending(n) => (format!("{n} left"), styles.status_warn),
                 FileStatusKind::Cloud => ("Cloud".to_owned(), styles.meta),
-                FileStatusKind::Skipped => ("⚠ >2 GB".to_owned(), styles.status_warn),
+                FileStatusKind::Skipped => ("! >2 GB".to_owned(), styles.status_warn),
             },
         };
         let align = file_table_column_alignment(column, compact, self.channel_mode);

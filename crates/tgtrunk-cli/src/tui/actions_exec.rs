@@ -221,7 +221,7 @@ pub async fn dispatch_action(
             spawn_native_folder_pick(true, start, views, ctx);
         }
         Action::PreviewAddSyncChanged => {
-            super::dispatch::trigger_add_sync_preview(views, ctx);
+            super::dispatch::trigger_add_sync_preview(state, views, ctx);
         }
         Action::CreateChannelFromSheet(title) => {
             if let Some(tr) = &ctx.transport {

@@ -4,14 +4,15 @@
 
 use std::path::PathBuf;
 
-use indicatif::HumanBytes;
 use ratatui::layout::Rect;
 use ratatui_explorer::FileExplorer;
-use tgtrunk_model::{ChannelId, DeletePolicy, DryRunPreview, RelPath, SyncMode};
+use tgtrunk_model::{BindingStatus, ChannelId, DeletePolicy, DryRunPreview, RelPath, SyncMode};
 
 use super::add_folder::{ChannelOption, build_dir_explorer};
-use super::first_sync::{delete_pill, mode_pill, normalize_remote_prefix, suggested_channel_title};
+use super::first_sync::{delete_pill, mode_pill, suggested_channel_title};
 use super::mac_sheet::ModalChromeHitbox;
+use super::mapping_conflict::{MappingConflict, auto_select_channel_index};
+use super::os_path::{self, HostOs};
 use super::theme::ThemeTokens;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,6 +40,7 @@ pub enum AddSyncPreview {
     Idle,
     Computing,
     Ready(DryRunPreview),
+    Blocked(MappingConflict),
     Error(String),
 }
 
@@ -169,6 +171,16 @@ impl AddSyncSheetState {
         }
     }
 
+    /// Picks the first non-root-bound channel when opening with no channel pre-selected.
+    pub fn auto_select_default_channel(&mut self, bindings: &[BindingStatus]) {
+        if self.selected_channel.is_some() {
+            return;
+        }
+        if let Some(idx) = auto_select_channel_index(&self.channels, bindings) {
+            self.selected_channel = Some(self.channels[idx].channel_id);
+        }
+    }
+
     pub fn filtered_channels(&self) -> Vec<(usize, &ChannelOption)> {
         let q = self.channel_filter.trim().to_ascii_lowercase();
         self.channels
@@ -179,13 +191,13 @@ impl AddSyncSheetState {
     }
 
     pub fn resolved_folder_path(&self) -> PathBuf {
-        let raw = self.folder_path.trim().trim_matches('"');
+        let raw = os_path::strip_verbatim_for_os(&self.folder_path, HostOs::current());
         let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
-        crate::expand_home_dir(raw, home.as_deref())
+        crate::expand_home_dir(&raw, home.as_deref())
     }
 
     pub fn parsed_prefix(&self) -> Option<RelPath> {
-        let norm = normalize_remote_prefix(&self.subfolder);
+        let norm = os_path::normalize_remote_subfolder(&self.subfolder);
         (!norm.is_empty())
             .then(|| RelPath::parse(&norm).ok())
             .flatten()
@@ -199,7 +211,8 @@ impl AddSyncSheetState {
     pub fn can_submit(&self) -> bool {
         !self.folder_path.trim().is_empty()
             && self.selected_channel_opt().is_some()
-            && !matches!(self.preview, AddSyncPreview::Error(_))
+            && self.error.is_none()
+            && matches!(self.preview, AddSyncPreview::Ready(_))
     }
 
     pub fn disabled_hint(&self) -> &'static str {
@@ -207,8 +220,12 @@ impl AddSyncSheetState {
             "Choose a folder to start"
         } else if self.selected_channel_opt().is_none() {
             "Pick a channel to start"
-        } else {
+        } else if matches!(self.preview, AddSyncPreview::Blocked(_)) || self.error.is_some() {
             "Resolve the warning above"
+        } else if matches!(self.preview, AddSyncPreview::Computing) {
+            "Checking folder…"
+        } else {
+            "Waiting for folder preview"
         }
     }
 
@@ -242,21 +259,5 @@ impl AddSyncSheetState {
             self.explorer = Some(exp);
             self.sub_overlay = AddSyncSubOverlay::BrowseFallback;
         }
-    }
-}
-
-pub fn format_channel_meta(bindings_count: usize, total_bytes: u64) -> String {
-    if bindings_count == 0 {
-        "Empty".to_owned()
-    } else if total_bytes == 0 {
-        if bindings_count == 1 {
-            "1 folder".to_owned()
-        } else {
-            format!("{bindings_count} folders")
-        }
-    } else if bindings_count == 1 {
-        format!("1 folder · {}", HumanBytes(total_bytes))
-    } else {
-        format!("{bindings_count} folders · {}", HumanBytes(total_bytes))
     }
 }

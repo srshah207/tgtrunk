@@ -123,7 +123,7 @@ fn render_inline_single(
     } else if let PreviewStatus::Blocked(msg) = &ui.preview_status {
         f.render_widget(
             Paragraph::new(Line::styled(
-                truncate_text(&format!("⚠ {msg}"), usize::from(rows[4].width)),
+                truncate_text(&format!("! {msg}"), usize::from(rows[4].width)),
                 Style::default().fg(t.danger),
             )),
             rows[4],

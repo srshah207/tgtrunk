@@ -186,6 +186,7 @@ impl WorkspaceState {
     pub fn open_add_sync_sheet(&mut self, state: &AppState) {
         self.add_sync.delete_policy = state.preferences.default_delete_policy;
         self.add_sync.error = None;
+        self.add_sync.auto_select_default_channel(&state.bindings);
         self.add_sync.focus = super::add_sync_sheet::AddSyncFocus::Folder;
         self.add_sync.sub_overlay = super::add_sync_sheet::AddSyncSubOverlay::None;
         self.overlay = WorkspaceOverlay::AddSync;

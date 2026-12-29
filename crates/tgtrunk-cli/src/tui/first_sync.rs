@@ -7,6 +7,7 @@ use ratatui::layout::Rect;
 use tgtrunk_model::{ChannelId, DeletePolicy, DryRunPreview, RelPath, SyncMode};
 
 use super::onboarding_port::FirstSyncDraft;
+use super::os_path::{self, HostOs};
 
 pub const CHANNEL_TITLE_MAX_CHARS: usize = 128;
 
@@ -74,12 +75,7 @@ pub struct Step3HitRects {
 
 /// Normalizes virtual channel subfolders to clean `/` paths (empty string = channel root).
 pub fn normalize_remote_prefix(raw: &str) -> String {
-    raw.trim()
-        .replace('\\', "/")
-        .split('/')
-        .filter(|seg| !seg.is_empty())
-        .collect::<Vec<_>>()
-        .join("/")
+    os_path::normalize_remote_subfolder(raw)
 }
 
 /// Suggests a recognizable private channel name from the selected local folder leaf.
@@ -92,11 +88,7 @@ pub fn suggested_channel_title(folder_raw: &str) -> String {
 
 /// Extracts the leaf folder name across Windows and POSIX separators.
 pub fn folder_leaf(raw: &str) -> Option<&str> {
-    raw.trim()
-        .trim_matches('"')
-        .trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .find(|s| !s.is_empty())
+    os_path::extract_leaf_name(raw, HostOs::current())
 }
 
 /// Validates a new private channel title against empty and Telegram safety length limits.
@@ -128,15 +120,7 @@ pub fn auto_suggest_subfolder(
 
 /// Normalizes a local folder path for overlap comparisons across Windows/macOS/Linux.
 pub fn norm_local_key(path: &Path) -> String {
-    let s = crate::display_path(path)
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_owned();
-    if cfg!(any(target_os = "windows", target_os = "macos")) {
-        s.to_ascii_lowercase()
-    } else {
-        s
-    }
+    os_path::comparison_key_for_os(&crate::display_path(path), HostOs::current())
 }
 
 /// Rejects exact duplicates and ancestor/descendant local folders targeting the same channel.
@@ -204,53 +188,9 @@ pub fn aggregate_preview(mappings: &[PendingMapping]) -> (usize, u64, usize, usi
 
 /// Shortens `$HOME`/`%USERPROFILE%` to `~` and middle-truncates long paths so anchor + leaf stay visible.
 pub fn format_middle_path(path: &Path, max_cols: usize) -> String {
-    if max_cols == 0 {
-        return String::new();
-    }
     let full = crate::display_path(path);
-    let shortened = shorten_home(&full);
-    let chars: Vec<char> = shortened.chars().collect();
-    if chars.len() <= max_cols {
-        return shortened;
-    }
-    if max_cols <= 3 {
-        return "…".to_owned();
-    }
-    let keep = max_cols - 1;
-    let head_len = (keep / 3).max(2).min(keep - 1);
-    let tail_len = keep - head_len;
-    let mut out = String::with_capacity(max_cols + 2);
-    out.extend(&chars[..head_len]);
-    out.push('…');
-    out.extend(&chars[chars.len() - tail_len..]);
-    out
-}
-
-fn shorten_home(full: &str) -> String {
-    let Some(base) = directories::BaseDirs::new() else {
-        return full.to_owned();
-    };
-    let home = crate::display_path(base.home_dir());
-    if home.is_empty() {
-        return full.to_owned();
-    }
-    let prefix_match = if cfg!(any(target_os = "windows", target_os = "macos")) {
-        full.get(..home.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(&home))
-    } else {
-        full.starts_with(&home)
-    };
-    if prefix_match {
-        let rest = &full[home.len()..];
-        if rest.is_empty() {
-            return "~".to_owned();
-        }
-        if rest.starts_with(['/', '\\']) {
-            return format!("~{rest}");
-        }
-    }
-    // Also shorten synthetic `/Users/<name>/...` or `C:\Users\<name>\...` only when matching actual home.
-    full.to_owned()
+    let home = directories::BaseDirs::new().map(|b| crate::display_path(b.home_dir()));
+    os_path::format_middle_path_for_os(&full, home.as_deref(), max_cols, HostOs::current())
 }
 
 pub fn format_preview_line(p: &DryRunPreview) -> String {

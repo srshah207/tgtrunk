@@ -137,7 +137,7 @@ pub fn render_sync_settings_sheet(
         || "Applies to every new folder you add".to_owned(),
         |m| match &m.preview {
             MappingPreviewState::Ready(p) => format!("Preview: {}", format_preview_line(p)),
-            MappingPreviewState::Error(e) => format!("⚠ {e}"),
+            MappingPreviewState::Error(e) => format!("! {e}"),
             MappingPreviewState::Computing => "Preview: checking files…".to_owned(),
         },
     );
@@ -259,7 +259,7 @@ pub fn render_add_folder_sheet(
     if let PreviewStatus::Blocked(msg) = &ui.preview_status {
         f.render_widget(
             Paragraph::new(Line::styled(
-                truncate_text(&format!("⚠ {msg}"), usize::from(rows[1].width)),
+                truncate_text(&format!("! {msg}"), usize::from(rows[1].width)),
                 Style::default().fg(t.danger),
             )),
             rows[1],

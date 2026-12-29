@@ -733,7 +733,28 @@ fn apply_onboarding_intent(
                                 ctx.msg_tx.clone(),
                             );
                         }
-                        Err(err) => errors.push(err.to_string()),
+                        Err(err) => {
+                            let raw = err.to_string();
+                            let channels: Vec<_> = views
+                                .onboarding
+                                .channels
+                                .iter()
+                                .map(|c| super::add_folder::ChannelOption {
+                                    channel_id: c.channel_id,
+                                    title: c.title.clone(),
+                                })
+                                .collect();
+                            let msg = super::mapping_conflict::map_backend_binding_error(
+                                &raw,
+                                draft.channel_id,
+                                &draft.channel_title,
+                                &state.bindings,
+                                &channels,
+                                super::os_path::HostOs::current(),
+                            )
+                            .map_or(raw, |c| c.to_user_message());
+                            errors.push(msg);
+                        }
                     }
                 }
                 if let Some(first_err) = errors.into_iter().next() {
@@ -964,7 +985,19 @@ pub(super) fn submit_add_folder(state: &mut AppState, views: &mut UiViews, ctx: 
                 state.screen = ActiveScreen::Files;
                 backend::spawn_sync_binding(coord, b.binding_id, ctx.msg_tx.clone());
             }
-            Err(err) => views.add_folder.error = Some(err.to_string()),
+            Err(err) => {
+                let raw = err.to_string();
+                let msg = super::mapping_conflict::map_backend_binding_error(
+                    &raw,
+                    ch.channel_id,
+                    &ch.title,
+                    &state.bindings,
+                    &views.add_folder.channels,
+                    super::os_path::HostOs::current(),
+                )
+                .map_or(raw, |c| c.to_user_message());
+                views.add_folder.error = Some(msg);
+            }
         }
     } else if let Some(tr) = ctx.transport.clone() {
         let binding = tgtrunk_model::SyncBinding {
@@ -1035,13 +1068,46 @@ fn map_add_sync_intent(intent: super::add_sync_events::AddSyncIntent) -> Option<
     }
 }
 
-pub(super) fn trigger_add_sync_preview(views: &mut UiViews, ctx: &mut LiveContext) {
+pub(super) fn trigger_add_sync_preview(
+    state: &AppState,
+    views: &mut UiViews,
+    ctx: &mut LiveContext,
+) {
     let sheet = &mut views.workspace.add_sync;
+    sheet.error = None;
     let root = sheet.resolved_folder_path();
     let Some(ch) = sheet.selected_channel_opt().cloned() else {
         sheet.preview = super::add_sync_sheet::AddSyncPreview::Idle;
         return;
     };
+    let os = super::os_path::HostOs::current();
+    // Auto-fill `/<Leaf>` when sharing a non-root channel so `N→1` fan-in avoids collisions.
+    if sheet.subfolder.trim().is_empty()
+        && let Some(suggested) = super::mapping_conflict::suggest_subfolder_for_existing_channel(
+            &sheet.folder_path,
+            ch.channel_id,
+            &state.bindings,
+            os,
+        )
+    {
+        suggested.as_str().clone_into(&mut sheet.subfolder);
+    }
+    let prefix = sheet.parsed_prefix();
+    if let Some(conflict) = super::mapping_conflict::check_binding_conflict(
+        &root,
+        ch.channel_id,
+        &ch.title,
+        prefix.as_ref(),
+        &state.bindings,
+        &sheet.channels,
+        os,
+    ) {
+        if let Some(c) = ctx.preview_cancel.take() {
+            c.cancel();
+        }
+        sheet.preview = super::add_sync_sheet::AddSyncPreview::Blocked(conflict);
+        return;
+    }
     if !root.is_dir() {
         sheet.preview = super::add_sync_sheet::AddSyncPreview::Idle;
         return;
@@ -1064,7 +1130,7 @@ pub(super) fn trigger_add_sync_preview(views: &mut UiViews, ctx: &mut LiveContex
             generation,
             local_root: root,
             channel_id: ch.channel_id,
-            remote_prefix: sheet.parsed_prefix(),
+            remote_prefix: prefix,
             sync_mode: sheet.sync_mode,
             delete_policy: sheet.delete_policy,
         },
@@ -1078,18 +1144,38 @@ pub(super) fn commit_add_sync_sheet(
     views: &mut UiViews,
     ctx: &mut LiveContext,
 ) {
+    let os = super::os_path::HostOs::current();
     let sheet = &mut views.workspace.add_sync;
     let raw_root = sheet.resolved_folder_path();
     if !raw_root.is_dir() {
-        sheet.error = Some("Choose an existing folder on this device".to_owned());
+        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_string_lossy().to_string());
+        let path_display =
+            super::os_path::shorten_home_for_os(&raw_root.to_string_lossy(), home.as_deref(), os);
+        sheet.preview = super::add_sync_sheet::AddSyncPreview::Blocked(
+            super::mapping_conflict::MappingConflict::FolderNotAccessible { path_display },
+        );
+        sheet.error = None;
         return;
     }
     let Some(ch) = sheet.selected_channel_opt().cloned() else {
         sheet.error = Some("Pick a private Telegram channel first".to_owned());
         return;
     };
-    let root = strip_verbatim_prefix(fs::canonicalize(&raw_root).unwrap_or(raw_root));
+    let root = super::os_path::normalize_existing_for_os(&raw_root, os);
     let prefix = sheet.parsed_prefix();
+    if let Some(conflict) = super::mapping_conflict::check_binding_conflict(
+        &root,
+        ch.channel_id,
+        &ch.title,
+        prefix.as_ref(),
+        &state.bindings,
+        &sheet.channels,
+        os,
+    ) {
+        sheet.preview = super::add_sync_sheet::AddSyncPreview::Blocked(conflict);
+        sheet.error = None;
+        return;
+    }
     let (mode, policy) = (sheet.sync_mode, sheet.delete_policy);
     let leaf = super::workspace::leaf_folder_name(Some(&root));
     let Some(coord) = ctx.coordinator.clone() else {
@@ -1115,7 +1201,20 @@ pub(super) fn commit_add_sync_sheet(
             backend::spawn_sync_binding(coord, b.binding_id, ctx.msg_tx.clone());
         }
         Err(err) => {
-            sheet.error = Some(err.to_string());
+            let raw = err.to_string();
+            if let Some(conflict) = super::mapping_conflict::map_backend_binding_error(
+                &raw,
+                ch.channel_id,
+                &ch.title,
+                &state.bindings,
+                &sheet.channels,
+                os,
+            ) {
+                sheet.preview = super::add_sync_sheet::AddSyncPreview::Blocked(conflict);
+                sheet.error = None;
+            } else {
+                sheet.error = Some(raw);
+            }
         }
     }
 }

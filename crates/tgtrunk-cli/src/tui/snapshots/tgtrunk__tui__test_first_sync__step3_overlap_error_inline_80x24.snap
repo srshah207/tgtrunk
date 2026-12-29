@@ -10,7 +10,7 @@ expression: ov
  ╭──────────────────────────────╮            ╭────────────────────────────────╮ 
  │ D:\Projects\Work             │  Browse  → │# Work Vault                  ▼ │ 
  ╰──────────────────────────────╯            ╰────────────────────────────────╯ 
- ⚠ Already synced to # Work Vault (D:\Projects). Pick another folder/channel.   
+ ! Already synced to # Work Vault (D:\Projects). Pick another folder/channel.   
  Preview: fix the warning above before syncing                                  
  Defaults: Keep on both · Keep in Telegram                     Sync settings ▸  
                                                                                 

@@ -26,11 +26,13 @@ pub mod home_overview;
 pub mod mac_controls;
 pub mod mac_primitives;
 pub mod mac_sheet;
+pub mod mapping_conflict;
 mod messages;
 pub mod modal_host;
 pub mod onboarding;
 mod onboarding_port;
 mod onboarding_render;
+pub mod os_path;
 pub mod preview;
 pub mod quick_look;
 mod runtime;
@@ -48,6 +50,8 @@ mod test_helpers;
 mod test_home_mouse;
 #[cfg(test)]
 mod test_onboarding;
+#[cfg(test)]
+mod test_os_path_overlap;
 #[cfg(test)]
 mod test_phase1_polish;
 #[cfg(test)]

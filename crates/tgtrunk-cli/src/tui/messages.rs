@@ -153,7 +153,7 @@ pub fn apply_runtime_msg(
                     } else {
                         views.workspace.add_sync.folder_path = display;
                         views.workspace.add_sync.error = None;
-                        super::dispatch::trigger_add_sync_preview(views, ctx);
+                        super::dispatch::trigger_add_sync_preview(state, views, ctx);
                     }
                 }
                 FolderPickResult::UnavailableFallbackToTui => {
@@ -189,9 +189,24 @@ pub fn apply_runtime_msg(
             if m.starts_with("Could not create channel") {
                 views.workspace.add_sync.error = Some(m.clone());
             } else if m.starts_with("Preview failed") {
-                views.workspace.add_sync.preview =
-                    super::add_sync_sheet::AddSyncPreview::Error(m.clone());
-                views.workspace.add_sync.error = Some(m.clone());
+                if let Some(ch) = views.workspace.add_sync.selected_channel_opt()
+                    && let Some(conflict) = super::mapping_conflict::map_backend_binding_error(
+                        &m,
+                        ch.channel_id,
+                        &ch.title,
+                        &state.bindings,
+                        &views.workspace.add_sync.channels,
+                        super::os_path::HostOs::current(),
+                    )
+                {
+                    views.workspace.add_sync.preview =
+                        super::add_sync_sheet::AddSyncPreview::Blocked(conflict);
+                    views.workspace.add_sync.error = None;
+                } else {
+                    views.workspace.add_sync.preview =
+                        super::add_sync_sheet::AddSyncPreview::Error(m.clone());
+                    views.workspace.add_sync.error = Some(m.clone());
+                }
             }
             views
                 .workspace

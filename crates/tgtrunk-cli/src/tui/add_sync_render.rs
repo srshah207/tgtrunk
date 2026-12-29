@@ -8,14 +8,16 @@ use ratatui::layout::{Alignment, Constraint as C, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, FrameExt as _, Paragraph};
-use tgtrunk_model::{BindingStatus, DeletePolicy, SyncMode};
+use tgtrunk_model::{DeletePolicy, SyncMode};
 
 use super::add_sync_sheet::{
     AddSyncFocus, AddSyncHitMap, AddSyncHitTarget, AddSyncPreview, AddSyncSheetState,
-    AddSyncSubOverlay, format_channel_meta,
+    AddSyncSubOverlay,
 };
 use super::mac_controls::{ButtonState, ButtonVariant, MacButton, MacInput};
 use super::mac_sheet::{self, ModalChromeHitbox};
+use super::mapping_conflict::{channel_availability, map_backend_binding_error};
+use super::os_path::HostOs;
 use super::state::AppState;
 use super::text_fit::{display_width, truncate_end};
 use super::theme::ThemeTokens;
@@ -39,14 +41,22 @@ pub fn render(
 
     // Filter row appears strictly when > 5 private channels exist (keeps 1-5 channels whisper-clean).
     let show_filter = sheet.channels.len() > 5;
-    let list_h = inner.height.saturating_sub(11).clamp(3, 6);
+    let (prev_txt, prev_fg) = preview_line(state, sheet, t);
+    let has_two_line_msg = (sheet.error.is_some()
+        || matches!(
+            sheet.preview,
+            AddSyncPreview::Blocked(_) | AddSyncPreview::Error(_)
+        ))
+        && display_width(&prev_txt) > usize::from(inner.width);
+    let prev_h = if has_two_line_msg { 2_u16 } else { 1_u16 };
+    let list_h = inner.height.saturating_sub(10 + prev_h).clamp(2, 6);
     let rows = Layout::vertical([
         C::Length(1),      // 0: FOLDER ON THIS DEVICE
         C::Length(3),      // 1: MacInput + [ Browse… ]
         C::Length(1),      // 2: TELEGRAM CHANNEL + [ + New Channel ]
         C::Length(list_h), // 3: Inset scrollable private channel list
         C::Length(1),      // 4: SYNC BEHAVIOR + [ Sync settings ▸ ]
-        C::Length(1),      // 5: PREVIEW
+        C::Length(prev_h), // 5: PREVIEW / plain-English conflict (wraps up to 2 lines)
         C::Length(1),      // 6: Divider
         C::Length(1),      // 7: [ Cancel ]   hint   [  Start Syncing →  ]
         C::Min(0),
@@ -157,12 +167,14 @@ pub fn render(
     );
     sheet.hitmap.push(beh[2], AddSyncHitTarget::SyncSettingsBtn);
 
-    let (prev_txt, prev_fg) = preview_line(sheet, t);
+    let prev_lines = wrap_to_lines(&prev_txt, usize::from(rows[5].width), usize::from(prev_h));
     f.render_widget(
-        Paragraph::new(Line::styled(
-            truncate_end(&prev_txt, usize::from(rows[5].width)),
-            Style::default().fg(prev_fg).bg(t.sheet_bg),
-        )),
+        Paragraph::new(
+            prev_lines
+                .into_iter()
+                .map(|line| Line::styled(line, Style::default().fg(prev_fg).bg(t.sheet_bg)))
+                .collect::<Vec<_>>(),
+        ),
         rows[5],
     );
 
@@ -252,11 +264,15 @@ pub fn render(
     }
 }
 
-fn preview_line(sheet: &AddSyncSheetState, t: &ThemeTokens) -> (String, ratatui::style::Color) {
+fn preview_line(
+    state: &AppState,
+    sheet: &AddSyncSheetState,
+    t: &ThemeTokens,
+) -> (String, ratatui::style::Color) {
     if sheet.picking_folder {
         ("Choosing folder in File Explorer…".to_owned(), t.accent)
     } else if let Some(err) = &sheet.error {
-        (format!("⚠ {err}"), t.danger)
+        (format_conflict_or_error(err, state, sheet), t.danger)
     } else {
         match &sheet.preview {
             AddSyncPreview::Idle => (
@@ -264,7 +280,8 @@ fn preview_line(sheet: &AddSyncSheetState, t: &ThemeTokens) -> (String, ratatui:
                 t.placeholder,
             ),
             AddSyncPreview::Computing => ("Checking folder contents…".to_owned(), t.accent),
-            AddSyncPreview::Error(e) => (format!("⚠ {e}"), t.danger),
+            AddSyncPreview::Blocked(conflict) => (conflict.to_user_message(), t.danger),
+            AddSyncPreview::Error(e) => (format_conflict_or_error(e, state, sheet), t.danger),
             AddSyncPreview::Ready(p) if p.uploads == 0 && p.downloads == 0 => (
                 "Folder is empty — new files sync automatically.".to_owned(),
                 t.sub,
@@ -284,6 +301,56 @@ fn preview_line(sheet: &AddSyncSheetState, t: &ThemeTokens) -> (String, ratatui:
             }
         }
     }
+}
+
+fn format_conflict_or_error(raw: &str, state: &AppState, sheet: &AddSyncSheetState) -> String {
+    if let Some(ch) = sheet.selected_channel_opt()
+        && let Some(conflict) = map_backend_binding_error(
+            raw,
+            ch.channel_id,
+            &ch.title,
+            &state.bindings,
+            &sheet.channels,
+            HostOs::current(),
+        )
+    {
+        return conflict.to_user_message();
+    }
+    if raw.starts_with("! ") {
+        raw.to_owned()
+    } else {
+        format!("! {raw}")
+    }
+}
+
+fn wrap_to_lines(text: &str, width: usize, max_lines: usize) -> Vec<String> {
+    if max_lines <= 1 || width == 0 {
+        return vec![truncate_end(text, width)];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if current.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{current} {word}")
+        };
+        if display_width(&candidate) <= width {
+            current = candidate;
+        } else if lines.len() + 1 == max_lines {
+            lines.push(truncate_end(&candidate, width));
+            return lines;
+        } else {
+            if !current.is_empty() {
+                lines.push(current);
+            }
+            current = truncate_end(word, width);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
 }
 
 fn render_channel_list(
@@ -385,11 +452,11 @@ fn render_channel_list(
         };
         let dot = if selected { " ● " } else { " ○ " };
         let dot_fg = if selected { t.focus_ring } else { t.muted };
-        let cnt = channel_binding_count(&state.bindings, *ch_id);
+        let avail = channel_availability(*ch_id, &state.bindings).format_label();
         let meta = if selected {
-            format!("{}  ✓ ", format_channel_meta(cnt, 0))
+            format!("{avail}  ✓ ")
         } else {
-            format!("{} ", format_channel_meta(cnt, 0))
+            format!("{avail} ")
         };
         let cols =
             Layout::horizontal([C::Min(10), C::Length(display_width(&meta) as u16)]).split(r);
@@ -706,11 +773,4 @@ fn render_browse_fallback(
         )),
         cols[1],
     );
-}
-
-fn channel_binding_count(bindings: &[BindingStatus], cid: tgtrunk_model::ChannelId) -> usize {
-    bindings
-        .iter()
-        .filter(|b| b.binding.channel_id == cid)
-        .count()
 }

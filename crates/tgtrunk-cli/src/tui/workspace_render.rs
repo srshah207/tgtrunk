@@ -82,7 +82,7 @@ pub fn render(
     if is_offline {
         f.render_widget(
             Paragraph::new(Line::styled(
-                " ⚠ Offline — queued; syncs when reconnected.  Retry",
+                " ! Offline — queued; syncs when reconnected.  Retry",
                 Style::default().fg(t.btn_fg).bg(t.warn),
             ))
             .style(Style::default().bg(t.warn)),
@@ -331,7 +331,7 @@ fn render_sidebar(
         WorkspaceScope::Recent,
     );
     let skip_lbl = if skipped_n > 0 {
-        format!("⚠ {skipped_n}")
+        format!("! {skipped_n}")
     } else {
         "0".to_owned()
     };
