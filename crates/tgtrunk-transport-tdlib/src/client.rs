@@ -651,6 +651,7 @@ pub struct TdlibTransport {
     current_auth: Arc<Mutex<Option<AuthorizationState>>>,
     staged_files: StagedFileRegistry,
     progress: Arc<TransferProgressRegistry>,
+    file_notifiers: crate::hydration_broker::FileNotifiers,
 }
 
 /// Unsupported-OS placeholder for targets without a prebuilt `libtdjson` yet.
@@ -725,15 +726,19 @@ impl TdlibTransport {
         let pending_sends = Arc::new(PendingSends::default());
         let current_auth = Arc::new(Mutex::new(None));
         let progress = Arc::new(TransferProgressRegistry::default());
+        let file_notifiers = crate::hydration_broker::FileNotifiers::default();
 
         let recv_handle = match spawn_receive_thread(
             client_id,
             Arc::clone(&run_flag),
-            updates_tx.clone(),
-            auth_tx.clone(),
-            Arc::clone(&pending_sends),
-            Arc::clone(&current_auth),
-            Arc::clone(&progress),
+            ReceiveLoopContext {
+                updates_tx: updates_tx.clone(),
+                auth_tx: auth_tx.clone(),
+                pending_sends: Arc::clone(&pending_sends),
+                current_auth: Arc::clone(&current_auth),
+                progress: Arc::clone(&progress),
+                file_notifiers: file_notifiers.clone(),
+            },
         ) {
             Ok(handle) => handle,
             Err(err) => {
@@ -754,6 +759,7 @@ impl TdlibTransport {
             current_auth,
             staged_files: StagedFileRegistry::default(),
             progress,
+            file_notifiers,
         };
 
         let init_res = initialize_client(
@@ -783,6 +789,7 @@ impl TdlibTransport {
         Arc::new(TdlibRangeFetcher {
             client_id: self.client_id,
             files_dir: self.files_dir.clone(),
+            file_notifiers: self.file_notifiers.clone(),
         })
     }
 
@@ -960,15 +967,29 @@ fn store_active_recv_thread(run_flag: Arc<AtomicBool>, handle: thread::JoinHandl
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-fn spawn_receive_thread(
-    client_id: i32,
-    run_flag: Arc<AtomicBool>,
+struct ReceiveLoopContext {
     updates_tx: broadcast::Sender<RemoteUpdate>,
     auth_tx: broadcast::Sender<AuthorizationState>,
     pending_sends: Arc<PendingSends>,
     current_auth: Arc<Mutex<Option<AuthorizationState>>>,
     progress: Arc<TransferProgressRegistry>,
+    file_notifiers: crate::hydration_broker::FileNotifiers,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn spawn_receive_thread(
+    client_id: i32,
+    run_flag: Arc<AtomicBool>,
+    ctx: ReceiveLoopContext,
 ) -> Result<thread::JoinHandle<()>, TgTrunkError> {
+    let ReceiveLoopContext {
+        updates_tx,
+        auth_tx,
+        pending_sends,
+        current_auth,
+        progress,
+        file_notifiers,
+    } = ctx;
     thread::Builder::new()
         .name("tgtrunk-tdlib-recv".to_owned())
         .stack_size(TDLIB_RECV_THREAD_STACK_BYTES)
@@ -1020,6 +1041,7 @@ fn spawn_receive_thread(
                     }
                     Update::File(file_update) => {
                         progress.on_file_update(&file_update.file);
+                        file_notifiers.signal(file_update.file.id);
                     }
                     _ => {}
                 }
@@ -1639,6 +1661,7 @@ fn remove_file_ignore_missing(path: &Path) -> Result<(), TgTrunkError> {
 struct TdlibRangeFetcher {
     client_id: i32,
     files_dir: PathBuf,
+    file_notifiers: crate::hydration_broker::FileNotifiers,
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -1677,7 +1700,9 @@ impl crate::hydration_broker::RangeFetcher for TdlibRangeFetcher {
             .map_err(|_| TgTrunkError::InvalidState("download offset exceeds i64".to_owned()))?;
         let limit_i64 = i64::try_from(limit)
             .map_err(|_| TgTrunkError::InvalidState("download limit exceeds i64".to_owned()))?;
-        // Never pass synchronous = true so downloads remain cancellable and time out cleanly (tdlib/td#3017).
+        // Register Notify before download_file so an early Update::File cannot be missed.
+        let (notify, _guard) = self.file_notifiers.register(file_id);
+        // Never pass synchronous = true so downloads remain cancellable and reset on progress (tdlib/td#3017).
         let _ = functions::download_file(
             file_id,
             TDLIB_DOWNLOAD_PRIORITY_MAX,
@@ -1689,39 +1714,52 @@ impl crate::hydration_broker::RangeFetcher for TdlibRangeFetcher {
         .await
         .map_err(|err| map_tdlib_error("download_file", err))?;
 
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            if cancel.is_cancelled() {
-                let _ = functions::cancel_download_file(file_id, false, self.client_id).await;
-                return Err(TgTrunkError::Transport("download cancelled".to_owned()));
-            }
-            if Instant::now() >= deadline {
-                let _ = functions::cancel_download_file(file_id, false, self.client_id).await;
-                return Err(TgTrunkError::Transport(
-                    "TDLib partial-range download timed out".to_owned(),
-                ));
-            }
-            let FileDownloadedPrefixSizeEnum::FileDownloadedPrefixSize(prefix) =
-                functions::get_file_downloaded_prefix_size(file_id, offset_i64, self.client_id)
-                    .await
-                    .map_err(|err| map_tdlib_error("get_file_downloaded_prefix_size", err))?;
-            let FileEnum::File(file) = functions::get_file(file_id, self.client_id)
-                .await
-                .map_err(|err| map_tdlib_error("get_file", err))?;
-            let covered = prefix.size >= limit_i64 || file.local.is_downloading_completed;
-            if covered && !file.local.path.is_empty() {
-                let staged = PathBuf::from(&file.local.path);
-                validate_staging_path(&staged, &self.files_dir)?;
-                return Ok(staged);
-            }
-            tokio::select! {
-                () = cancel.cancelled() => {
-                    let _ = functions::cancel_download_file(file_id, false, self.client_id).await;
-                    return Err(TgTrunkError::Transport("download cancelled".to_owned()));
+        let latest_path = Arc::new(Mutex::new(None::<PathBuf>));
+        let wait_res = crate::hydration_broker::poll_range_until_covered(
+            limit,
+            notify,
+            cancel,
+            crate::hydration_broker::DOWNLOAD_STALL_TIMEOUT,
+            crate::hydration_broker::DOWNLOAD_POLL_FALLBACK,
+            || {
+                let latest_path = Arc::clone(&latest_path);
+                let client_id = self.client_id;
+                async move {
+                    let FileDownloadedPrefixSizeEnum::FileDownloadedPrefixSize(prefix) =
+                        functions::get_file_downloaded_prefix_size(file_id, offset_i64, client_id)
+                            .await
+                            .map_err(|err| {
+                                map_tdlib_error("get_file_downloaded_prefix_size", err)
+                            })?;
+                    let FileEnum::File(file) = functions::get_file(file_id, client_id)
+                        .await
+                        .map_err(|err| map_tdlib_error("get_file", err))?;
+                    let covered = prefix.size >= limit_i64 || file.local.is_downloading_completed;
+                    if covered
+                        && !file.local.path.is_empty()
+                        && let Ok(mut slot) = latest_path.lock()
+                    {
+                        *slot = Some(PathBuf::from(&file.local.path));
+                    }
+                    let prefix_u64 = u64::try_from(prefix.size.max(0)).unwrap_or(0);
+                    Ok((prefix_u64, covered))
                 }
-                () = tokio::time::sleep(Duration::from_millis(100)) => {}
-            }
+            },
+        )
+        .await;
+        if let Err(err) = wait_res {
+            let _ = functions::cancel_download_file(file_id, false, self.client_id).await;
+            return Err(err);
         }
+        let staged = latest_path
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .ok_or_else(|| {
+                TgTrunkError::Transport("TDLib completed download with empty local path".to_owned())
+            })?;
+        validate_staging_path(&staged, &self.files_dir)?;
+        Ok(staged)
     }
 
     async fn delete_cached_file(&self, file_id: i32) -> Result<(), TgTrunkError> {

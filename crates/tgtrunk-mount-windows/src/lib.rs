@@ -6,6 +6,79 @@ mod desktop_ini;
 pub use context_menu::build_hkcu_open_menu_entries;
 pub use desktop_ini::write_root_desktop_ini;
 
+use std::collections::HashMap;
+use tgtrunk_model::{HydrationState, NodeId, RelPath, VirtualMountEntry};
+
+/// Snapshot of one published placeholder used to skip unchanged entries and avoid `Box::leak`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedEntryMeta {
+    pub mount_rel_path: RelPath,
+    pub size_bytes: u64,
+    pub modified_at: i64,
+    pub is_dir: bool,
+    pub hydration_state: HydrationState,
+}
+
+impl From<&VirtualMountEntry> for PublishedEntryMeta {
+    fn from(entry: &VirtualMountEntry) -> Self {
+        Self {
+            mount_rel_path: entry.mount_rel_path.clone(),
+            size_bytes: entry.size_bytes,
+            modified_at: entry.modified_at,
+            is_dir: entry.is_dir,
+            hydration_state: entry.hydration_state,
+        }
+    }
+}
+
+/// In-memory index of placeholders already materialized under `mount_root`.
+#[derive(Debug, Default)]
+pub struct PublishedIndex {
+    entries: HashMap<NodeId, PublishedEntryMeta>,
+}
+
+impl PublishedIndex {
+    pub fn record(&mut self, entry: &VirtualMountEntry) {
+        self.entries
+            .insert(entry.node_id, PublishedEntryMeta::from(entry));
+    }
+
+    pub fn get(&self, node_id: &NodeId) -> Option<&PublishedEntryMeta> {
+        self.entries.get(node_id)
+    }
+
+    pub fn remove(&mut self, node_id: &NodeId) {
+        self.entries.remove(node_id);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Result of diffing desired mount entries against [`PublishedIndex`].
+#[derive(Debug, Default)]
+pub struct PublishedDiff<'a> {
+    pub to_create: Vec<&'a VirtualMountEntry>,
+    pub to_update: Vec<&'a VirtualMountEntry>,
+}
+
+/// Splits incoming mount entries into creates vs in-place updates; identical nodes are skipped.
+pub fn diff_published_entries<'a>(
+    index: &PublishedIndex,
+    entries: &'a [VirtualMountEntry],
+) -> PublishedDiff<'a> {
+    let mut diff = PublishedDiff::default();
+    for entry in entries {
+        match index.get(&entry.node_id) {
+            None => diff.to_create.push(entry),
+            Some(prev) if *prev != PublishedEntryMeta::from(entry) => diff.to_update.push(entry),
+            Some(_) => {}
+        }
+    }
+    diff
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::fs;
@@ -16,6 +89,7 @@ mod imp {
     use cloud_filter::error::{CResult, CloudErrorKind};
     use cloud_filter::filter::{Request, SyncFilter, info, ticket};
     use cloud_filter::metadata::Metadata;
+    use cloud_filter::placeholder::{ConvertOptions, OpenOptions, UpdateOptions};
     use cloud_filter::placeholder_file::{BatchCreate, PlaceholderFile};
     use cloud_filter::root::{
         Connection, HydrationPolicy, HydrationType, PopulationType, ProtectionMode, SecurityId,
@@ -152,6 +226,8 @@ mod imp {
         mount_root: PathBuf,
         sync_root_id: SyncRootId,
         connection: Option<Connection<CfSyncFilter>>,
+        published: super::PublishedIndex,
+        converted_dirs: std::collections::HashSet<PathBuf>,
     }
 
     /// Windows Cloud Filter (`cfapi`) provider keeping Sync Root registered across daemon restarts.
@@ -282,14 +358,78 @@ mod imp {
         ph
     }
 
-    fn ensure_parent_dirs(mount_root: &Path, rel_path: &str) -> Result<(), TgTrunkError> {
-        if let Some((parent, _)) = rel_path.rsplit_once('/')
-            && !parent.is_empty()
-        {
-            fs::create_dir_all(mount_root.join(parent.replace('/', "\\")))
-                .map_err(|err| TgTrunkError::Filesystem(err.to_string()))?;
+    fn ensure_parent_dirs(
+        mount_root: &Path,
+        rel_path: &str,
+        converted_dirs: &mut std::collections::HashSet<PathBuf>,
+    ) -> Result<(), TgTrunkError> {
+        let Some((parent, _)) = rel_path.rsplit_once('/') else {
+            return Ok(());
+        };
+        if parent.is_empty() {
+            return Ok(());
+        }
+        // Convert each child directory under mount_root (never mount_root itself) to an in-sync placeholder dir.
+        let mut current = mount_root.to_path_buf();
+        for segment in parent.split('/').filter(|s| !s.is_empty()) {
+            current.push(segment);
+            if !current.exists() {
+                fs::create_dir(&current)
+                    .map_err(|err| TgTrunkError::Filesystem(err.to_string()))?;
+            }
+            if converted_dirs.contains(&current) {
+                continue;
+            }
+            let blob = current
+                .strip_prefix(mount_root)
+                .unwrap_or(&current)
+                .to_string_lossy()
+                .into_owned();
+            if let Ok(mut ph) = OpenOptions::new().exclusive().open(&current)
+                && matches!(ph.info(), Ok(None))
+            {
+                let _ = ph.convert_to_placeholder(
+                    ConvertOptions::default()
+                        .mark_in_sync()
+                        .blob(blob.into_bytes()),
+                    None,
+                );
+            }
+            converted_dirs.insert(current.clone());
         }
         Ok(())
+    }
+
+    fn update_placeholder_in_place(
+        mount_root: &Path,
+        entry: &VirtualMountEntry,
+    ) -> Result<bool, TgTrunkError> {
+        let (parent_dir, leaf) = split_parent_and_leaf(mount_root, entry)?;
+        let full_path = parent_dir.join(leaf);
+        if !full_path.exists() {
+            return Ok(false);
+        }
+        let meta = if entry.is_dir {
+            Metadata::directory()
+        } else {
+            Metadata::file().size(entry.size_bytes)
+        };
+        let blob = entry.node_id.to_string();
+        // Borrow blob slice via UpdateOptions to avoid cloud-filter 0.0.6 PlaceholderFile::blob() Box::leak.
+        let mut ph = OpenOptions::new()
+            .write_access()
+            .exclusive()
+            .open(&full_path)
+            .map_err(win_err)?;
+        ph.update(
+            UpdateOptions::default()
+                .metadata(meta)
+                .mark_in_sync()
+                .blob(blob.as_bytes()),
+            None,
+        )
+        .map_err(win_err)?;
+        Ok(true)
     }
 
     #[async_trait]
@@ -331,6 +471,8 @@ mod imp {
                 mount_root: cfg.mount_root.clone(),
                 sync_root_id,
                 connection: Some(connection),
+                published: super::PublishedIndex::default(),
+                converted_dirs: std::collections::HashSet::new(),
             });
             Ok(())
         }
@@ -366,36 +508,73 @@ mod imp {
         }
 
         async fn publish_entries(&self, entries: &[VirtualMountEntry]) -> Result<(), TgTrunkError> {
-            let mount_root = {
-                let guard = self.state.lock().map_err(|_| {
-                    TgTrunkError::InvalidState("cfapi state lock poisoned".to_owned())
-                })?;
-                guard
-                    .as_ref()
-                    .ok_or_else(|| {
-                        TgTrunkError::InvalidState("sync root not registered".to_owned())
-                    })?
-                    .mount_root
-                    .clone()
-            };
             if entries.is_empty() {
                 return Ok(());
             }
+            let (mount_root, diff_create, diff_update, mut converted_dirs) = {
+                let guard = self.state.lock().map_err(|_| {
+                    TgTrunkError::InvalidState("cfapi state lock poisoned".to_owned())
+                })?;
+                let st = guard.as_ref().ok_or_else(|| {
+                    TgTrunkError::InvalidState("sync root not registered".to_owned())
+                })?;
+                let diff = super::diff_published_entries(&st.published, entries);
+                (
+                    st.mount_root.clone(),
+                    diff.to_create.into_iter().cloned().collect::<Vec<_>>(),
+                    diff.to_update.into_iter().cloned().collect::<Vec<_>>(),
+                    st.converted_dirs.clone(),
+                )
+            };
+            if diff_create.is_empty() && diff_update.is_empty() {
+                return Ok(());
+            }
+            let mut recorded = Vec::with_capacity(diff_create.len() + diff_update.len());
             let mut by_parent: std::collections::BTreeMap<PathBuf, Vec<PlaceholderFile>> =
                 std::collections::BTreeMap::new();
-            for entry in entries {
-                ensure_parent_dirs(&mount_root, entry.mount_rel_path.as_str())?;
-                let (parent_dir, leaf) = split_parent_and_leaf(&mount_root, entry)?;
+            for entry in diff_create {
+                ensure_parent_dirs(
+                    &mount_root,
+                    entry.mount_rel_path.as_str(),
+                    &mut converted_dirs,
+                )?;
+                let (parent_dir, leaf) = split_parent_and_leaf(&mount_root, &entry)?;
                 by_parent
                     .entry(parent_dir)
                     .or_default()
-                    .push(to_placeholder(entry, &leaf));
+                    .push(to_placeholder(&entry, &leaf));
+                recorded.push(entry);
+            }
+            for entry in diff_update {
+                ensure_parent_dirs(
+                    &mount_root,
+                    entry.mount_rel_path.as_str(),
+                    &mut converted_dirs,
+                )?;
+                if !update_placeholder_in_place(&mount_root, &entry)? {
+                    let (parent_dir, leaf) = split_parent_and_leaf(&mount_root, &entry)?;
+                    by_parent
+                        .entry(parent_dir)
+                        .or_default()
+                        .push(to_placeholder(&entry, &leaf));
+                }
+                recorded.push(entry);
             }
             for (parent_dir, mut placeholders) in by_parent {
                 placeholders
                     .as_mut_slice()
                     .create(&parent_dir)
                     .map_err(win_err)?;
+            }
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| TgTrunkError::InvalidState("cfapi state lock poisoned".to_owned()))?;
+            if let Some(st) = guard.as_mut() {
+                st.converted_dirs = converted_dirs;
+                for entry in &recorded {
+                    st.published.record(entry);
+                }
             }
             Ok(())
         }
@@ -413,25 +592,42 @@ mod imp {
             &self,
             entry: &VirtualMountEntry,
         ) -> Result<(), TgTrunkError> {
-            let mount_root = {
+            let (mount_root, already_published, mut converted_dirs) = {
                 let guard = self.state.lock().map_err(|_| {
                     TgTrunkError::InvalidState("cfapi state lock poisoned".to_owned())
                 })?;
-                guard
-                    .as_ref()
-                    .ok_or_else(|| {
-                        TgTrunkError::InvalidState("sync root not registered".to_owned())
-                    })?
-                    .mount_root
-                    .clone()
+                let st = guard.as_ref().ok_or_else(|| {
+                    TgTrunkError::InvalidState("sync root not registered".to_owned())
+                })?;
+                (
+                    st.mount_root.clone(),
+                    st.published.get(&entry.node_id).is_some(),
+                    st.converted_dirs.clone(),
+                )
             };
-            ensure_parent_dirs(&mount_root, entry.mount_rel_path.as_str())?;
-            let (parent_dir, leaf) = split_parent_and_leaf(&mount_root, entry)?;
-            let mut placeholder = [to_placeholder(entry, &leaf).overwrite()];
-            placeholder
-                .as_mut_slice()
-                .create(&parent_dir)
-                .map_err(win_err)
+            ensure_parent_dirs(
+                &mount_root,
+                entry.mount_rel_path.as_str(),
+                &mut converted_dirs,
+            )?;
+            let updated = already_published && update_placeholder_in_place(&mount_root, entry)?;
+            if !updated {
+                let (parent_dir, leaf) = split_parent_and_leaf(&mount_root, entry)?;
+                let mut placeholder = [to_placeholder(entry, &leaf).overwrite()];
+                placeholder
+                    .as_mut_slice()
+                    .create(&parent_dir)
+                    .map_err(win_err)?;
+            }
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| TgTrunkError::InvalidState("cfapi state lock poisoned".to_owned()))?;
+            if let Some(st) = guard.as_mut() {
+                st.converted_dirs = converted_dirs;
+                st.published.record(entry);
+            }
+            Ok(())
         }
     }
 }

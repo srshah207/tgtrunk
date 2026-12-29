@@ -251,3 +251,27 @@ pub fn select_lru_evictions(
     }
     evict
 }
+
+/// Result of splitting entries that collide under Unicode NFC + lowercase path folding.
+pub type CaseFoldPartition = (Vec<(NodeId, RelPath)>, Vec<(NodeId, RelPath, String)>);
+
+/// Folds `rel_path` via Unicode NFC + lowercase and splits colliding entries deterministically.
+pub fn partition_case_fold_collisions(entries: &[(NodeId, RelPath)]) -> CaseFoldPartition {
+    let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut kept = Vec::new();
+    let mut skipped = Vec::new();
+    for (node_id, rel_path) in entries {
+        let folded = nfc.normalize(rel_path.as_str()).to_lowercase();
+        if seen.insert(folded.clone()) {
+            kept.push((*node_id, rel_path.clone()));
+        } else {
+            skipped.push((
+                *node_id,
+                rel_path.clone(),
+                format!("case/Unicode collision with existing path '{folded}'"),
+            ));
+        }
+    }
+    (kept, skipped)
+}

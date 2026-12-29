@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use tgtrunk_engine::mount_state::{
-    HydrationEvent, MountAction, MountBindingLabel, compute_mount_folder_names, plan_mount_delete,
-    plan_mount_rename, transition_hydration,
+    HydrationEvent, MountAction, MountBindingLabel, compute_mount_folder_names,
+    partition_case_fold_collisions, plan_mount_delete, plan_mount_rename, transition_hydration,
 };
 use tgtrunk_engine::{EngineConfig, MultiBindingCoordinator};
 use tgtrunk_fs::{EchoGuard, LocalFs};
@@ -83,6 +83,7 @@ pub struct CoordinatorDaemonBackend {
     mount_provider: Option<Arc<dyn VirtualDriveProvider>>,
     mount_root_override: Option<PathBuf>,
     active_hydrations: Arc<AtomicUsize>,
+    mount_requests: Arc<std::sync::Mutex<std::collections::HashMap<NodeId, HydrationRequest>>>,
     runtime: Arc<RwLock<RuntimeState>>,
     lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
     events: broadcast::Sender<DaemonEvent>,
@@ -125,6 +126,7 @@ impl CoordinatorDaemonBackend {
             mount_provider: default_mount_provider(),
             mount_root_override: None,
             active_hydrations: Arc::new(AtomicUsize::new(0)),
+            mount_requests: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             runtime: Arc::new(RwLock::new(RuntimeState {
                 transport: None,
                 coordinator: None,
@@ -355,12 +357,25 @@ impl CoordinatorDaemonBackend {
         let mut ev_rx = coord.subscribe();
         let ev_tx = self.events.clone();
         let ev_cancel = wc.clone();
+        let ev_backend = Arc::clone(self);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     () = ev_cancel.cancelled() => break,
                     res = ev_rx.recv() => match res {
-                        Ok(ev) => { let _ = ev_tx.send(DaemonEvent::Binding(Box::new(ev))); }
+                        Ok(ev) => {
+                            let should_refresh = matches!(
+                                ev.event,
+                                tgtrunk_model::SyncEvent::Finished
+                                    | tgtrunk_model::SyncEvent::CheckpointWritten { .. }
+                            );
+                            let _ = ev_tx.send(DaemonEvent::Binding(Box::new(ev)));
+                            if should_refresh
+                                && let Err(err) = ev_backend.refresh_mount_entries().await
+                            {
+                                warn!("live mount refresh skipped: {err}");
+                            }
+                        }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             let _ = ev_tx.send(DaemonEvent::ResyncRequired);
                         }
@@ -406,6 +421,9 @@ impl CoordinatorDaemonBackend {
             }
         }
         let (entries, hydration_map) = self.collect_mount_entries(&mount_bindings)?;
+        if let Ok(mut guard) = self.mount_requests.lock() {
+            *guard = hydration_map;
+        }
         let transport = self.runtime.read().await.transport.clone();
 
         #[cfg(target_os = "windows")]
@@ -415,7 +433,7 @@ impl CoordinatorDaemonBackend {
                     tr.range_fetcher(),
                     DEFAULT_HYDRATION_CACHE_BYTES,
                 ));
-                let requests = Arc::new(hydration_map);
+                let requests = Arc::clone(&self.mount_requests);
                 let cancels: Arc<
                     std::sync::Mutex<std::collections::HashMap<NodeId, CancellationToken>>,
                 > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -424,9 +442,15 @@ impl CoordinatorDaemonBackend {
                 let cancels_fetch = Arc::clone(&cancels);
                 let fetch: tgtrunk_mount_windows::HydrationCallback =
                     Arc::new(move |node_id, offset, dst| {
-                        let req = requests.get(&node_id).cloned().ok_or_else(|| {
-                            TgTrunkError::NotFound(format!("mount node '{node_id}' not indexed"))
-                        })?;
+                        let req = requests
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(&node_id).cloned())
+                            .ok_or_else(|| {
+                                TgTrunkError::NotFound(format!(
+                                    "mount node '{node_id}' not indexed"
+                                ))
+                            })?;
                         let token = CancellationToken::new();
                         if let Ok(mut guard) = cancels_fetch.lock() {
                             guard.insert(node_id, token.clone());
@@ -454,9 +478,85 @@ impl CoordinatorDaemonBackend {
             }
             None => self.mount_provider.clone(),
         };
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        let provider: Option<Arc<dyn VirtualDriveProvider>> = match transport {
+            Some(tr) => {
+                // Bridge sync FUSE threads to Tokio via bounded channel so callbacks never call Handle::block_on.
+                type FuseReadJob = (
+                    HydrationRequest,
+                    u64,
+                    usize,
+                    std::sync::mpsc::SyncSender<Result<Vec<u8>, TgTrunkError>>,
+                );
+                let broker = Arc::new(TdlibHydrationBroker::new(
+                    tr.range_fetcher(),
+                    DEFAULT_HYDRATION_CACHE_BYTES,
+                ));
+                let (job_tx, mut job_rx) = tokio::sync::mpsc::channel::<FuseReadJob>(16);
+                let active_worker = Arc::clone(&self.active_hydrations);
+                let worker_cancel = self.shutdown.child_token();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            () = worker_cancel.cancelled() => break,
+                            maybe_job = job_rx.recv() => {
+                                let Some((req, offset, len, reply_tx)) = maybe_job else { break };
+                                let broker = Arc::clone(&broker);
+                                let active = Arc::clone(&active_worker);
+                                tokio::spawn(async move {
+                                    active.fetch_add(1, Ordering::Relaxed);
+                                    let mut buf = vec![0_u8; len];
+                                    let res = broker
+                                        .read_chunk(&req, offset, &mut buf, CancellationToken::new())
+                                        .await
+                                        .map(|n| {
+                                            buf.truncate(n);
+                                            buf
+                                        });
+                                    active.fetch_sub(1, Ordering::Relaxed);
+                                    let _ = reply_tx.send(res);
+                                });
+                            }
+                        }
+                    }
+                });
+                let requests = Arc::clone(&self.mount_requests);
+                let fetch: tgtrunk_mount_linux::HydrationCallback =
+                    Arc::new(move |node_id, offset, dst| {
+                        let req = requests
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(&node_id).cloned())
+                            .ok_or_else(|| {
+                                TgTrunkError::NotFound(format!(
+                                    "mount node '{node_id}' not indexed"
+                                ))
+                            })?;
+                        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                        job_tx
+                            .blocking_send((req, offset, dst.len(), reply_tx))
+                            .map_err(|_| {
+                                TgTrunkError::Transport("FUSE hydration worker closed".to_owned())
+                            })?;
+                        let bytes =
+                            reply_rx
+                                .recv_timeout(Duration::from_secs(65))
+                                .map_err(|_| {
+                                    TgTrunkError::Transport("FUSE hydration timed out".to_owned())
+                                })??;
+                        let n = bytes.len().min(dst.len());
+                        dst[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    });
+                Some(Arc::new(
+                    tgtrunk_mount_linux::LinuxFuseProvider::new().with_hydration_callback(fetch),
+                ))
+            }
+            None => self.mount_provider.clone(),
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let provider = {
-            let _ = (transport, hydration_map);
+            let _ = transport;
             self.mount_provider.clone()
         };
         let Some(provider) = provider else {
@@ -477,6 +577,26 @@ impl CoordinatorDaemonBackend {
         provider.publish_entries(&entries).await?;
         self.runtime.write().await.live_mount = Some(provider);
         Ok(())
+    }
+
+    /// Re-snapshots mount-only bindings and pushes diffs to the live virtual mount without restart.
+    pub async fn refresh_mount_entries(&self) -> Result<(), TgTrunkError> {
+        let live_mount = self.runtime.read().await.live_mount.clone();
+        let Some(provider) = live_mount else {
+            return self.activate_mount_if_needed().await;
+        };
+        let ws = Arc::clone(&self.ws);
+        let backend = self.clone();
+        let (entries, hydration_map) = run_blocking(move || {
+            let mount_bindings = ws.list_mount_only_bindings()?;
+            backend.collect_mount_entries(&mount_bindings)
+        })
+        .await?;
+        if let Ok(mut guard) = self.mount_requests.lock() {
+            *guard = hydration_map;
+        }
+        // Call OS mount adapter strictly outside SQLite locks.
+        provider.publish_entries(&entries).await
     }
 
     fn collect_mount_entries(
@@ -521,7 +641,25 @@ impl CoordinatorDaemonBackend {
                 .ws
                 .binding_store(binding.binding_id)
                 .list_synced_files()?;
+            let raw_pairs: Vec<(NodeId, RelPath)> = files
+                .iter()
+                .map(|f| (f.node_id, f.rel_path.clone()))
+                .collect();
+            let (kept, collisions) = partition_case_fold_collisions(&raw_pairs);
+            let allowed_nodes: HashSet<NodeId> = kept.into_iter().map(|(id, _)| id).collect();
+            for (node_id, rel_path, reason) in collisions {
+                warn!(
+                    binding_id = %binding.binding_id,
+                    %node_id,
+                    path = %rel_path,
+                    %reason,
+                    "skipping colliding virtual mount entry"
+                );
+            }
             for file in files {
+                if !allowed_nodes.contains(&file.node_id) {
+                    continue;
+                }
                 let rel_str = format!("{}/{}", folder.as_str(), file.rel_path.as_str());
                 let Ok(mount_rel_path) = RelPath::parse(&rel_str) else {
                     continue;
@@ -1170,7 +1308,14 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
                     }
                 };
                 match res {
-                    Ok(binding) => DaemonResponse::Binding(binding),
+                    Ok(binding) => {
+                        if binding.local_root.is_none()
+                            && let Err(err) = self.refresh_mount_entries().await
+                        {
+                            warn!("dynamic mount refresh after CreateBinding skipped: {err}");
+                        }
+                        DaemonResponse::Binding(binding)
+                    }
                     Err(err) => err_reply(err),
                 }
             }
@@ -1212,7 +1357,12 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
                     None => self.ws.delete_binding(binding_id).map(|()| true),
                 };
                 match res {
-                    Ok(removed) => DaemonResponse::BindingRemoved(removed),
+                    Ok(removed) => {
+                        if removed && let Err(err) = self.refresh_mount_entries().await {
+                            warn!("dynamic mount refresh after RemoveBinding skipped: {err}");
+                        }
+                        DaemonResponse::BindingRemoved(removed)
+                    }
                     Err(err) => err_reply(err),
                 }
             }

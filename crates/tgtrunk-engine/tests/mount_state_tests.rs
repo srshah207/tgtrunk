@@ -155,3 +155,34 @@ fn lru_eviction_skips_pinned_and_dirty_and_evicts_oldest_clean_first() {
     let evicted = select_lru_evictions(&[newer_clean, dirty, pinned, old_clean.clone()], 2200);
     assert_eq!(evicted, vec![(bid, old_clean.node_id)]);
 }
+
+#[test]
+fn detect_case_fold_collisions_flags_case_and_nfd_duplicates() {
+    use tgtrunk_engine::mount_state::partition_case_fold_collisions;
+
+    let paths = vec![
+        (
+            NodeId::new(),
+            RelPath::parse("Courses/Report.pdf").expect("p1"),
+        ),
+        (
+            NodeId::new(),
+            RelPath::parse("Courses/report.pdf").expect("p2"),
+        ),
+        (
+            NodeId::new(),
+            RelPath::parse("Courses/Cafe\u{0301}.txt").expect("p3"),
+        ),
+        (
+            NodeId::new(),
+            RelPath::parse("Courses/Caf\u{00e9}.txt").expect("p4"),
+        ),
+        (
+            NodeId::new(),
+            RelPath::parse("Courses/Unique.txt").expect("p5"),
+        ),
+    ];
+    let (kept, skipped) = partition_case_fold_collisions(&paths);
+    assert_eq!(kept.len(), 3);
+    assert_eq!(skipped.len(), 2);
+}

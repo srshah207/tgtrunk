@@ -263,3 +263,96 @@ async fn list_cached_files_paginates_deterministically() {
     assert_eq!(page2.entries.len(), 2);
     assert!(page2.next_cursor.is_none());
 }
+
+struct RecordingMountProvider {
+    published: std::sync::Mutex<Vec<usize>>,
+}
+
+#[async_trait::async_trait]
+impl tgtrunk_model::VirtualDriveProvider for RecordingMountProvider {
+    async fn register_root(
+        &self,
+        _cfg: &tgtrunk_model::MountRootConfig,
+    ) -> Result<(), TgTrunkError> {
+        Ok(())
+    }
+    async fn disconnect_callbacks(&self) -> Result<(), TgTrunkError> {
+        Ok(())
+    }
+    async fn unregister_root(&self) -> Result<(), TgTrunkError> {
+        Ok(())
+    }
+    async fn publish_entries(
+        &self,
+        entries: &[tgtrunk_model::VirtualMountEntry],
+    ) -> Result<(), TgTrunkError> {
+        self.published.lock().expect("lock").push(entries.len());
+        Ok(())
+    }
+    async fn report_hydration_progress(
+        &self,
+        _node_id: NodeId,
+        _done: u64,
+        _total: u64,
+    ) -> Result<(), TgTrunkError> {
+        Ok(())
+    }
+    async fn notify_entry_changed(
+        &self,
+        _entry: &tgtrunk_model::VirtualMountEntry,
+    ) -> Result<(), TgTrunkError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn create_mount_binding_dynamically_refreshes_live_provider() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let ws = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("ws"));
+    let recorder = Arc::new(RecordingMountProvider {
+        published: std::sync::Mutex::new(Vec::new()),
+    });
+    let backend = CoordinatorDaemonBackend::new(
+        temp.path().to_path_buf(),
+        "0.1.0",
+        Arc::clone(&ws),
+        Arc::new(NoopAutostart),
+        CancellationToken::new(),
+    )
+    .with_mount_root(temp.path().join("TgTrunk"))
+    .with_mount_provider(Some(recorder.clone()));
+
+    let reply = backend
+        .handle_command(DaemonCommand::CreateBinding(BindingDraft {
+            local_root: None,
+            channel_id: ChannelId::new(-1_055),
+            channel_title: "Media".to_owned(),
+            remote_prefix: None,
+            mode: SyncMode::OnDemand,
+            delete_policy: DeletePolicy::KeepRemote,
+        }))
+        .await;
+    let DaemonResponse::Binding(binding) = reply else {
+        panic!("expected created binding, got {reply:?}");
+    };
+    assert_eq!(recorder.published.lock().expect("lock").len(), 1);
+
+    ws.binding_store(binding.binding_id)
+        .upsert_synced_file(&FileEntry {
+            node_id: NodeId::new(),
+            rel_path: RelPath::parse("movie.mp4").expect("rel"),
+            name: "movie.mp4".to_owned(),
+            size: 1024,
+            mtime: 10,
+            sha256: Sha256Hex::parse(&"d".repeat(64)).expect("sha"),
+            msg_id: None,
+            remote_file_id: None,
+            device_id: DeviceId::new(),
+        })
+        .expect("seed file");
+    backend
+        .refresh_mount_entries()
+        .await
+        .expect("refresh live mount");
+    assert_eq!(*recorder.published.lock().expect("lock"), vec![0, 1]);
+}

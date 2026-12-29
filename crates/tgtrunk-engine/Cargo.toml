@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 hex.workspace = true
+icu_normalizer.workspace = true
 sha2.workspace = true
 tgtrunk-model = { path = "../tgtrunk-model" }
 tgtrunk-sync = { path = "../tgtrunk-sync" }

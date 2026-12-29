@@ -67,6 +67,50 @@ fn hkcu_context_menu_omits_unscoped_global_shell_verbs() {
     assert!(entries.is_empty());
 }
 
+#[test]
+fn published_index_diff_skips_unchanged_and_separates_updates_from_creates() {
+    use tgtrunk_model::{BindingId, HydrationState, NodeId, RelPath, VirtualMountEntry};
+    use tgtrunk_mount_windows::{PublishedIndex, diff_published_entries};
+
+    let bid = BindingId::new();
+    let n1 = NodeId::new();
+    let n2 = NodeId::new();
+    let e1 = VirtualMountEntry {
+        binding_id: bid,
+        node_id: n1,
+        mount_rel_path: RelPath::parse("Courses/a.txt").expect("rel"),
+        size_bytes: 100,
+        modified_at: 10,
+        is_dir: false,
+        hydration_state: HydrationState::Cloud,
+        channel_title: "Courses".to_owned(),
+    };
+    let mut index = PublishedIndex::default();
+    let diff1 = diff_published_entries(&index, std::slice::from_ref(&e1));
+    assert_eq!(diff1.to_create.len(), 1);
+    assert!(diff1.to_update.is_empty());
+    index.record(&e1);
+
+    // Repeating identical entries must be a complete no-op (prevents Box::leak growth).
+    let diff2 = diff_published_entries(&index, std::slice::from_ref(&e1));
+    assert!(diff2.to_create.is_empty());
+    assert!(diff2.to_update.is_empty());
+
+    let mut e1_mod = e1.clone();
+    e1_mod.size_bytes = 250;
+    let e2 = VirtualMountEntry {
+        node_id: n2,
+        mount_rel_path: RelPath::parse("Courses/b.txt").expect("rel"),
+        ..e1.clone()
+    };
+    let updated_batch = [e1_mod, e2];
+    let diff3 = diff_published_entries(&index, &updated_batch);
+    assert_eq!(diff3.to_create.len(), 1);
+    assert_eq!(diff3.to_create[0].node_id, n2);
+    assert_eq!(diff3.to_update.len(), 1);
+    assert_eq!(diff3.to_update[0].node_id, n1);
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 #[ignore = "registers a real Windows CFAPI sync root in a temp directory; set TGTRUNK_RUN_LIVE_CFAPI=1"]
@@ -141,16 +185,40 @@ fn smoke_register_placeholder_and_disconnect_keeps_placeholder() {
         let entry = VirtualMountEntry {
             binding_id: BindingId::new(),
             node_id: NodeId::new(),
-            mount_rel_path: RelPath::parse("Courses/note.bin").expect("rel"),
+            mount_rel_path: RelPath::parse("Courses/2026/note.bin").expect("rel"),
             size_bytes: payload.len() as u64,
             modified_at: 100,
             is_dir: false,
             hydration_state: HydrationState::Cloud,
             channel_title: "Courses".to_owned(),
         };
-        provider.publish_entries(&[entry]).await.expect("publish");
-        let placeholder = root.join("Courses").join("note.bin");
+        provider
+            .publish_entries(std::slice::from_ref(&entry))
+            .await
+            .expect("publish");
+        // Re-publishing identical snapshot must be a no-op (zero Box::leak churn).
+        provider
+            .publish_entries(std::slice::from_ref(&entry))
+            .await
+            .expect("idempotent publish");
+        let placeholder = root.join("Courses").join("2026").join("note.bin");
         assert!(placeholder.exists());
+        // Dynamic new file appears without restarting provider.
+        let second = VirtualMountEntry {
+            node_id: NodeId::new(),
+            mount_rel_path: RelPath::parse("Courses/2026/second.bin").expect("rel"),
+            ..entry.clone()
+        };
+        provider
+            .publish_entries(&[entry, second])
+            .await
+            .expect("dynamic publish");
+        assert!(
+            root.join("Courses")
+                .join("2026")
+                .join("second.bin")
+                .exists()
+        );
 
         // Read from a child process so block_implicit_hydration() permits third-party hydration.
         let copy_dst = temp.path().join("hydrated.bin");

@@ -293,3 +293,107 @@ async fn global_semaphore_caps_parallel_hydrations_at_two() {
     }
     assert!(fetcher.max_active_downloads.load(Ordering::SeqCst) <= 2);
 }
+
+#[tokio::test]
+async fn notify_wakes_poll_immediately_and_stall_timeout_resets_on_progress() {
+    use std::time::Duration;
+    use tgtrunk_transport_tdlib::hydration_broker::poll_range_until_covered;
+
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let notify_tx = Arc::clone(&notify);
+    let prefix = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let prefix_tx = Arc::clone(&prefix);
+    tokio::spawn(async move {
+        for val in [30_u64, 60, 100] {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            prefix_tx.store(val, Ordering::SeqCst);
+            notify_tx.notify_waiters();
+        }
+    });
+
+    let start = std::time::Instant::now();
+    // Stall timeout (50ms) < total runtime (75ms), so only progress-resetting timeout succeeds.
+    poll_range_until_covered(
+        100,
+        notify,
+        CancellationToken::new(),
+        Duration::from_millis(50),
+        Duration::from_secs(5),
+        || {
+            let p = prefix.clone();
+            async move { Ok((p.load(Ordering::SeqCst), false)) }
+        },
+    )
+    .await
+    .expect("progress resets stall timeout");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "Notify must wake immediately instead of sleeping for 5s fallback tick"
+    );
+}
+
+#[tokio::test]
+async fn lru_eviction_skips_file_with_active_reader_lease() {
+    let fetcher = Arc::new(FakeFetcher::new(vec![1_u8; 600]));
+    fetcher
+        .data
+        .lock()
+        .expect("lock")
+        .insert(10, vec![1_u8; 600]);
+    fetcher
+        .data
+        .lock()
+        .expect("lock")
+        .insert(11, vec![2_u8; 600]);
+    fetcher
+        .data
+        .lock()
+        .expect("lock")
+        .insert(12, vec![3_u8; 600]);
+    for id in [10, 11, 12] {
+        fetcher
+            .remote_map
+            .lock()
+            .expect("lock")
+            .insert(format!("rf-{id}"), id);
+    }
+    let broker = TdlibHydrationBroker::new(Arc::clone(&fetcher), 1000);
+    let lease = broker.acquire_reader_lease(10).expect("lease 10");
+    let mut dst = [0_u8; 64];
+    for id in [10, 11] {
+        broker
+            .read_chunk(
+                &HydrationRequest {
+                    channel_id: ChannelId::new(-1),
+                    msg_id: Some(MessageId::new(id as i64)),
+                    remote_file_id: Some(format!("rf-{id}")),
+                    total_size: 600,
+                },
+                0,
+                &mut dst,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("read ok");
+    }
+    assert!(
+        fetcher.deleted.lock().expect("lock").is_empty(),
+        "must not evict file 10 while active reader lease is held"
+    );
+    drop(lease);
+    broker
+        .read_chunk(
+            &HydrationRequest {
+                channel_id: ChannelId::new(-1),
+                msg_id: Some(MessageId::new(12)),
+                remote_file_id: Some("rf-12".to_owned()),
+                total_size: 600,
+            },
+            0,
+            &mut dst,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("read 12");
+    assert!(fetcher.deleted.lock().expect("lock").contains(&10));
+}

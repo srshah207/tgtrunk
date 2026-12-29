@@ -254,7 +254,7 @@ async fn run_mount_command(data_dir: &Path, action: MountAction) -> Result<()> {
                 };
                 let binding = client.create_binding(draft).await?;
                 println!(
-                    "Added virtual mount binding {} (restart tgtrunkd to publish placeholders).",
+                    "Added virtual mount binding {} (published to live TgTrunk mount).",
                     binding.binding_id
                 );
                 return Ok(());
