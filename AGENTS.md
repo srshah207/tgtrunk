@@ -17,6 +17,7 @@ Cross-platform, multi-device, Google Drive/Dropbox-style two-way folder sync ove
 - Checking product design or active milestone tasks: browse [docs/superpowers/specs/](docs/superpowers/specs/) and [docs/superpowers/plans/](docs/superpowers/plans/)
 - Writing git commit messages: follow [.agents/rules/conventional-commits.md](.agents/rules/conventional-commits.md) (Conventional Commits v1.0.0; enforced by `.githooks/commit-msg`)
 - Writing any code or comments: follow [.agents/rules/coding-standards.md](.agents/rules/coding-standards.md) (reuse-first, SOLID/DRY, minimal/optimized, concise ADHD-friendly comments)
+- Exchanging proposals, plans, reviews, or research with Neon (browser orchestrator): follow [.agents/rules/orchestrator-exchange.md](.agents/rules/orchestrator-exchange.md) (shared Drive hub `14NMhf6jkCY1gotpjjOdhMQImr7h9J2JE`)
 - Designing modules, error messages, CLI/UI flows, or reviewing PRs: read [docs/patterns-and-ux.md](docs/patterns-and-ux.md)
 
 ## Maintenance
