@@ -141,7 +141,8 @@ impl IpcDaemonServer {
 
         let name = endpoint_to_name(&endpoint)?;
         let opts = ListenerOptions::new().name(name);
-        #[cfg(unix)]
+        // macOS rejects `fchmod` on socket fds inside `interprocess::mode`; chmod path below instead.
+        #[cfg(all(unix, not(target_os = "macos")))]
         let opts = {
             use interprocess::os::unix::local_socket::ListenerOptionsExt;
             opts.mode(0o600)
@@ -154,6 +155,12 @@ impl IpcDaemonServer {
         let listener = opts
             .create_tokio()
             .map_err(|err| TgTrunkError::DaemonUnavailable(format!("ipc bind failed: {err}")))?;
+        #[cfg(target_os = "macos")]
+        if let Some(path) = endpoint.unix_socket_path() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|err| TgTrunkError::Filesystem(err.to_string()))?;
+        }
 
         Ok(Self {
             endpoint,
