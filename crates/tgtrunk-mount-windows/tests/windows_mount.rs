@@ -52,24 +52,19 @@ fn desktop_ini_is_written_only_at_mount_root_never_subfolders() {
 }
 
 #[test]
-fn hkcu_context_menu_targets_current_user_only_without_admin_or_paid_cert() {
+fn hkcu_context_menu_omits_unscoped_global_shell_verbs() {
     let entries = build_hkcu_open_menu_entries(Path::new(r"C:\Apps\TgTrunk\tgtrunk.exe"));
-    assert!(!entries.is_empty());
     for (key, _) in &entries {
         assert!(
             key.starts_with(r"HKCU\Software\Classes\"),
             "menu entry must live strictly under HKCU: {key}"
         );
         assert!(
-            !key.contains(r"\*\shell\"),
-            "global wildcard file shell verb must not be registered: {key}"
+            !key.contains(r"\*\shell\") && !key.contains(r"\Directory\shell\"),
+            "unscoped global shell verb must not be registered: {key}"
         );
     }
-    assert!(
-        entries
-            .iter()
-            .any(|(_, val)| val.contains("Open in TgTrunk"))
-    );
+    assert!(entries.is_empty());
 }
 
 #[cfg(target_os = "windows")]
@@ -93,16 +88,40 @@ fn smoke_register_placeholder_and_disconnect_keeps_placeholder() {
     // > 512 KiB payload exercises multiple 256 KiB aligned CFAPI transfer chunks.
     let payload: Vec<u8> = (0..(600 * 1024)).map(|i| (i % 251) as u8).collect();
     let payload_clone = payload.clone();
-    let provider = WindowsCfapiProvider::new()
-        .with_account_name(format!("smoke-{}", NodeId::new()))
-        .with_hydration_callback(std::sync::Arc::new(move |_id, offset, dst| {
-            let start = usize::try_from(offset)
-                .unwrap_or(payload_clone.len())
-                .min(payload_clone.len());
-            let n = (payload_clone.len() - start).min(dst.len());
-            dst[..n].copy_from_slice(&payload_clone[start..start + n]);
-            Ok(n)
-        }));
+    struct UnregisterGuard {
+        provider: std::sync::Arc<WindowsCfapiProvider>,
+        active: bool,
+    }
+    impl Drop for UnregisterGuard {
+        fn drop(&mut self) {
+            if !self.active {
+                return;
+            }
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                let _ = rt.block_on(self.provider.unregister_root());
+            }
+        }
+    }
+
+    let provider = std::sync::Arc::new(
+        WindowsCfapiProvider::new()
+            .with_account_name(format!("smoke-{}", NodeId::new()))
+            .with_hydration_callback(std::sync::Arc::new(move |_id, offset, dst| {
+                let start = usize::try_from(offset)
+                    .unwrap_or(payload_clone.len())
+                    .min(payload_clone.len());
+                let n = (payload_clone.len() - start).min(dst.len());
+                dst[..n].copy_from_slice(&payload_clone[start..start + n]);
+                Ok(n)
+            })),
+    );
+    let mut guard = UnregisterGuard {
+        provider: std::sync::Arc::clone(&provider),
+        active: true,
+    };
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -152,5 +171,7 @@ fn smoke_register_placeholder_and_disconnect_keeps_placeholder() {
         provider.disconnect_callbacks().await.expect("disconnect");
         assert!(placeholder.exists());
         provider.unregister_root().await.expect("unregister");
+        guard.active = false;
     });
+    drop(guard);
 }

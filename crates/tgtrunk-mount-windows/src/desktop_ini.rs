@@ -27,11 +27,12 @@ pub fn write_root_desktop_ini(mount_root: &Path, icon_exe_path: &Path) -> Result
     fs::write(&ini_path, bytes).map_err(|err| {
         TgTrunkError::Filesystem(format!("failed to write '{}': {err}", ini_path.display()))
     })?;
-    apply_explorer_attributes(mount_root, &ini_path)
+    apply_explorer_attributes(mount_root, &ini_path);
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
-fn apply_explorer_attributes(mount_root: &Path, ini_path: &Path) -> Result<(), TgTrunkError> {
+fn apply_explorer_attributes(mount_root: &Path, ini_path: &Path) {
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
     use std::process::Command;
@@ -44,28 +45,27 @@ fn apply_explorer_attributes(mount_root: &Path, ini_path: &Path) -> Result<(), T
     let attrib = sys_root.join("System32").join("attrib.exe");
 
     for (args, target) in [(&["+r"][..], mount_root), (&["+h", "+s"][..], ini_path)] {
-        let status = Command::new(&attrib)
+        // Missing Explorer folder icon must warn instead of failing sync-root registration.
+        match Command::new(&attrib)
             .args(args)
             .arg(target)
             .creation_flags(CREATE_NO_WINDOW)
             .status()
-            .map_err(|err| {
-                TgTrunkError::Filesystem(format!(
-                    "failed to run attrib.exe on '{}': {err}",
-                    target.display()
-                ))
-            })?;
-        if !status.success() {
-            return Err(TgTrunkError::Filesystem(format!(
-                "attrib.exe exited with {status} for '{}'",
-                target.display()
-            )));
+        {
+            Ok(status) if status.success() => {}
+            Ok(status) => tracing::warn!(
+                path = %target.display(),
+                %status,
+                "attrib.exe exited non-zero while applying desktop.ini Explorer attributes"
+            ),
+            Err(err) => tracing::warn!(
+                path = %target.display(),
+                error = %err,
+                "failed to spawn attrib.exe for desktop.ini Explorer attributes"
+            ),
         }
     }
-    Ok(())
 }
 
 #[cfg(not(target_os = "windows"))]
-fn apply_explorer_attributes(_mount_root: &Path, _ini_path: &Path) -> Result<(), TgTrunkError> {
-    Ok(())
-}
+fn apply_explorer_attributes(_mount_root: &Path, _ini_path: &Path) {}

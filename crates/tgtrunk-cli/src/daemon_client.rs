@@ -348,4 +348,15 @@ mod tests {
             acquire_exclusive_daemon_lock(dir.path()).expect("lock succeeds after release");
         drop(reacquired);
     }
+
+    #[tokio::test]
+    async fn daemon_lock_stays_held_across_await_until_guard_drops() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let _owner_lock = acquire_exclusive_daemon_lock(dir.path()).expect("acquire");
+            tokio::task::yield_now().await;
+            assert!(is_daemon_lock_held(dir.path()).expect("check held"));
+        }
+        assert!(!is_daemon_lock_held(dir.path()).expect("check released"));
+    }
 }
