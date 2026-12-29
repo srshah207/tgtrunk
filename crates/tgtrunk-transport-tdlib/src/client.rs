@@ -1,7 +1,7 @@
 //! `tdlib-rs` client lifecycle, message mapping, and safe staging-cache cleanup.
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -29,9 +29,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tdlib_rs::enums::{
-    AuthorizationState, Chat as ChatEnum, ChatList, ChatType, Chats as ChatsEnum, File as FileEnum,
-    InputFile, InputMessageContent, LogStream, Message as MessageEnum, MessageContent,
-    Messages as MessagesEnum, Update, User as UserEnum,
+    AuthorizationState, Chat as ChatEnum, ChatList, ChatMemberStatus, ChatType, Chats as ChatsEnum,
+    File as FileEnum, InputFile, InputMessageContent, LogStream, Message as MessageEnum,
+    MessageContent, Messages as MessagesEnum, Supergroup as SupergroupEnum, Update,
+    User as UserEnum,
 };
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tdlib_rs::functions;
@@ -1150,13 +1151,30 @@ impl Transport for TdlibTransport {
             let ChatEnum::Chat(chat) = functions::get_chat(chat_id, self.client_id)
                 .await
                 .map_err(|err| map_tdlib_error("get_chat", err))?;
-            if matches!(chat.r#type, ChatType::Supergroup(ref sg) if sg.is_channel) {
+            let ChatType::Supergroup(ref sg) = chat.r#type else {
+                continue;
+            };
+            if !sg.is_channel {
+                continue;
+            }
+            let Ok(SupergroupEnum::Supergroup(info)) =
+                functions::get_supergroup(sg.supergroup_id, self.client_id).await
+            else {
+                // Skip inaccessible or deleted chats instead of failing the picker.
+                continue;
+            };
+            if is_eligible_private_channel(&info) {
                 channels.push(ChannelSummary {
                     id: ChannelId::new(chat.id),
                     title: chat.title,
                 });
             }
         }
+        channels.sort_by(|a, b| {
+            a.title
+                .to_ascii_lowercase()
+                .cmp(&b.title.to_ascii_lowercase())
+        });
         Ok(channels)
     }
 
@@ -1470,6 +1488,49 @@ fn mask_phone_number(phone: &str) -> Option<String> {
     let prefix: String = digits[..prefix_len].iter().collect();
     let sign = if trimmed.starts_with('+') { "+" } else { "" };
     Some(format!("{sign}{prefix} •••• {tail}"))
+}
+
+/// Allows only private, writable, active broadcast channels (never public or read-only).
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub(crate) fn is_eligible_private_channel(sg: &tdlib_rs::types::Supergroup) -> bool {
+    if !sg.is_channel || sg.is_forum || sg.is_direct_messages_group {
+        return false;
+    }
+    if has_any_username(sg.usernames.as_ref()) {
+        return false;
+    }
+    match &sg.status {
+        ChatMemberStatus::Creator(c) => c.is_member,
+        ChatMemberStatus::Administrator(a) => a.rights.can_post_messages,
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn has_any_username(usernames: Option<&tdlib_rs::types::Usernames>) -> bool {
+    let Some(u) = usernames else {
+        return false;
+    };
+    u.active_usernames
+        .iter()
+        .chain(u.disabled_usernames.iter())
+        .chain(u.collectible_usernames.iter())
+        .any(|name| !name.trim().is_empty())
+        || !u.editable_username.trim().is_empty()
+}
+
+/// Orders already-bound `TgTrunk` channels first (by title), then remaining channels alphabetically.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub fn sort_private_channels(channels: &mut [ChannelSummary], bound_ids: &HashSet<ChannelId>) {
+    channels.sort_by(|a, b| {
+        let a_bound = bound_ids.contains(&a.id);
+        let b_bound = bound_ids.contains(&b.id);
+        b_bound.cmp(&a_bound).then_with(|| {
+            a.title
+                .to_ascii_lowercase()
+                .cmp(&b.title.to_ascii_lowercase())
+        })
+    });
 }
 
 // TDLib orders `active_usernames` with primary first; `editable_username` may be disabled.
@@ -2722,6 +2783,118 @@ mod tests {
                 collectible_usernames: Vec::new(),
             };
             assert_eq!(primary_active_username(Some(&disabled_only)), None);
+        }
+
+        #[test]
+        fn tdlib_private_channel_filter_excludes_public_and_readonly_channels() {
+            use tdlib_rs::enums::ChatMemberStatus as S;
+            use tdlib_rs::types::{
+                ChatAdministratorRights, ChatMemberStatusAdministrator, ChatMemberStatusCreator,
+                ChatMemberStatusMember, Supergroup, Usernames,
+            };
+
+            let base = || Supergroup {
+                id: 1,
+                usernames: None,
+                date: 0,
+                status: S::Creator(ChatMemberStatusCreator {
+                    is_member: true,
+                    ..Default::default()
+                }),
+                member_count: 1,
+                boost_level: 0,
+                has_automatic_translation: false,
+                has_linked_chat: false,
+                has_location: false,
+                sign_messages: false,
+                show_message_sender: false,
+                join_to_send_messages: false,
+                join_by_request: false,
+                is_slow_mode_enabled: false,
+                is_channel: true,
+                is_broadcast_group: false,
+                is_forum: false,
+                is_direct_messages_group: false,
+                is_administered_direct_messages_group: false,
+                verification_status: None,
+                has_direct_messages_group: false,
+                has_forum_tabs: false,
+                restriction_info: None,
+                paid_message_star_count: 0,
+                active_story_state: None,
+            };
+
+            // 1. Public channel with username -> EXCLUDED
+            let mut public_ch = base();
+            public_ch.usernames = Some(Usernames {
+                active_usernames: vec!["cheapdeals".to_owned()],
+                ..Default::default()
+            });
+            assert!(!is_eligible_private_channel(&public_ch));
+
+            // 2. Subscribed read-only channel (# CHEAP DEALS) -> EXCLUDED
+            let mut readonly_member = base();
+            readonly_member.status = S::Member(ChatMemberStatusMember::default());
+            assert!(!is_eligible_private_channel(&readonly_member));
+
+            // 3. Admin without can_post_messages -> EXCLUDED
+            let mut readonly_admin = base();
+            readonly_admin.status = S::Administrator(ChatMemberStatusAdministrator {
+                rights: ChatAdministratorRights {
+                    can_post_messages: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            assert!(!is_eligible_private_channel(&readonly_admin));
+
+            // 4. Left / non-member creator / non-channel supergroup / forum -> EXCLUDED
+            let mut left = base();
+            left.status = S::Left;
+            assert!(!is_eligible_private_channel(&left));
+            let mut non_member_creator = base();
+            non_member_creator.status = S::Creator(ChatMemberStatusCreator {
+                is_member: false,
+                ..Default::default()
+            });
+            assert!(!is_eligible_private_channel(&non_member_creator));
+            let mut group = base();
+            group.is_channel = false;
+            assert!(!is_eligible_private_channel(&group));
+
+            // 5. Private channel as Creator -> INCLUDED
+            assert!(is_eligible_private_channel(&base()));
+
+            // 6. Private channel as Admin with can_post_messages -> INCLUDED
+            let mut writer_admin = base();
+            writer_admin.status = S::Administrator(ChatMemberStatusAdministrator {
+                rights: ChatAdministratorRights {
+                    can_post_messages: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            assert!(is_eligible_private_channel(&writer_admin));
+
+            // Deterministic ordering: bound first, then alphabetical.
+            let mut list = vec![
+                ChannelSummary {
+                    id: ChannelId::new(-1_003),
+                    title: "Zeta".to_owned(),
+                },
+                ChannelSummary {
+                    id: ChannelId::new(-1_002),
+                    title: "Alpha".to_owned(),
+                },
+                ChannelSummary {
+                    id: ChannelId::new(-1_001),
+                    title: "Vault".to_owned(),
+                },
+            ];
+            let bound = HashSet::from([ChannelId::new(-1_001)]);
+            sort_private_channels(&mut list, &bound);
+            let titles: Vec<&str> = list.iter().map(|c| c.title.as_str()).collect();
+            assert_eq!(titles, vec!["Vault", "Alpha", "Zeta"]);
         }
     }
 
