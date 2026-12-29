@@ -1,12 +1,12 @@
-//! GOAL: Virtualized `rat_widget::table::TableData` adapter for Home Workspace file browsing.
-//! FLOW: Shared `file_table_widths` + `file_table_header` + `FileTableAdapter` -> Exact column alignment.
+//! GOAL: Virtualized `rat_widget::table::TableData` adapter for Home Overview and file browsing.
+//! FLOW: Shared `file_table_widths` + `file_table_header` + `FileTableAdapter` -> Exact alignment.
 //! INVARIANT: Zero cloning per frame; explicit WCAG AA selection styles (never `revert_style` flips).
 
 use indicatif::HumanBytes;
 use rat_widget::table::TableData;
 use rat_widget::table::textdata::{Cell, Row};
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Alignment, Constraint as C, Rect};
+use ratatui::layout::{Alignment, Constraint as C, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Widget;
@@ -17,6 +17,15 @@ use super::widgets::{format_relative_age, truncate_text};
 
 pub const FILE_TABLE_COL_SPACING: u16 = 2;
 pub const COMPACT_STAGE_THRESHOLD: u16 = 76;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileSortColumn {
+    #[default]
+    Name,
+    Modified,
+    Size,
+    Status,
+}
 
 /// Single source of truth for header and row column widths on wide and compact stages.
 pub fn file_table_widths(stage_width: u16, channel_mode: bool) -> Vec<C> {
@@ -30,52 +39,115 @@ pub fn file_table_widths(stage_width: u16, channel_mode: bool) -> Vec<C> {
     }
 }
 
+/// Computes exact header column rectangles sharing `file_table_widths` and `FILE_TABLE_COL_SPACING`.
+pub fn file_table_column_rects(area: Rect, channel_mode: bool) -> Vec<(FileSortColumn, Rect)> {
+    let compact = area.width < COMPACT_STAGE_THRESHOLD;
+    let cols = Layout::horizontal(file_table_widths(area.width, channel_mode))
+        .spacing(FILE_TABLE_COL_SPACING)
+        .split(Rect::new(area.x, area.y, area.width, 1));
+    let kinds: &[FileSortColumn] = if compact {
+        &[
+            FileSortColumn::Name,
+            FileSortColumn::Size,
+            FileSortColumn::Status,
+        ]
+    } else {
+        &[
+            FileSortColumn::Name,
+            FileSortColumn::Modified,
+            FileSortColumn::Size,
+            FileSortColumn::Status,
+        ]
+    };
+    kinds
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, k)| (k, cols[i]))
+        .collect()
+}
+
 /// Shared alignment so every header label matches the data cells directly below it.
 pub fn file_table_column_alignment(column: usize, compact: bool, channel_mode: bool) -> Alignment {
     if compact {
-        match column {
-            0 => Alignment::Left,
-            _ => Alignment::Right,
+        if column == 0 {
+            Alignment::Left
+        } else {
+            Alignment::Right
         }
+    } else if column == 0 || (column == 1 && channel_mode) {
+        Alignment::Left
     } else {
-        match column {
-            0 => Alignment::Left,
-            1 if channel_mode => Alignment::Left,
-            _ => Alignment::Right,
-        }
+        Alignment::Right
     }
 }
 
-/// Native `rat-ftable` header row sharing `file_table_widths` and alignments with body cells.
-pub fn file_table_header(stage_width: u16, channel_mode: bool, t: &ThemeTokens) -> Row<'static> {
+/// Native `rat-ftable` header row with sort indicator (`▾` / `▴`) and hover highlight.
+pub fn file_table_header(
+    stage_width: u16,
+    channel_mode: bool,
+    sort_col: FileSortColumn,
+    sort_desc: bool,
+    hovered_col: Option<FileSortColumn>,
+    t: &ThemeTokens,
+) -> Row<'static> {
     let compact = stage_width < COMPACT_STAGE_THRESHOLD;
-    let labels: &[&str] = if compact {
-        &["Name", "Size", "Status"]
+    let specs: &[(FileSortColumn, &str)] = if compact {
+        &[
+            (FileSortColumn::Name, "Name"),
+            (FileSortColumn::Size, "Size"),
+            (FileSortColumn::Status, "Status"),
+        ]
     } else if channel_mode {
-        &["Name", "Local Folder", "Size", "Status"]
+        &[
+            (FileSortColumn::Name, "Name"),
+            (FileSortColumn::Modified, "Local Folder"),
+            (FileSortColumn::Size, "Size"),
+            (FileSortColumn::Status, "Status"),
+        ]
     } else {
-        &["Name", "Modified", "Size", "Status"]
+        &[
+            (FileSortColumn::Name, "Name"),
+            (FileSortColumn::Modified, "Modified"),
+            (FileSortColumn::Size, "Size"),
+            (FileSortColumn::Status, "Status"),
+        ]
     };
-    let hdr_style = Style::default()
-        .fg(t.muted)
-        .bg(t.surface)
-        .add_modifier(Modifier::BOLD);
-    let cells = labels.iter().enumerate().map(|(col, label)| {
+    let cells = specs.iter().enumerate().map(|(col, (kind, label))| {
         let align = file_table_column_alignment(col, compact, channel_mode);
-        let pad_label = if col == 0 {
-            format!(" {label}")
+        let arrow = if *kind == sort_col {
+            if sort_desc { " ▾" } else { " ▴" }
         } else {
-            (*label).to_owned()
+            ""
+        };
+        let fg = if hovered_col == Some(*kind) || *kind == sort_col {
+            t.text
+        } else {
+            t.muted
+        };
+        let style = Style::default()
+            .fg(fg)
+            .bg(t.surface)
+            .add_modifier(Modifier::BOLD);
+        let text = if col == 0 {
+            format!(" {label}{arrow}")
+        } else {
+            format!("{label}{arrow}")
         };
         Cell::from(Text::from(
-            Line::from(Span::styled(pad_label, hdr_style)).alignment(align),
+            Line::from(Span::styled(text, style)).alignment(align),
         ))
-        .style(Some(hdr_style))
+        .style(Some(style))
     });
-    Row::new(cells).height(1).style(Some(hdr_style))
+    Row::new(cells).height(1).style(Some(
+        Style::default()
+            .fg(t.muted)
+            .bg(t.surface)
+            .add_modifier(Modifier::BOLD),
+    ))
 }
 
-/// Virtualized adapter backing both Folder view (`Name | Modified | Size | Status`) and Channel view.
+/// Virtualized adapter backing Home Recent Files, Folder views, and Channel views.
 pub struct FileTableAdapter<'a> {
     pub rows: &'a [FileRow],
     pub stage_width: u16,

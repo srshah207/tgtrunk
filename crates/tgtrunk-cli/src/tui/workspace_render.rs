@@ -1,6 +1,6 @@
-//! GOAL: Full-height macOS Home Workspace renderer (sidebar, toolbar, `rat-ftable`, Inspector, empty/offline).
-//! FLOW: `render` -> Sidebar | Toolbar + Optional Offline + FileTableAdapter/Empty | Optional Inspector | Overlays.
-//! INVARIANT: Zero outer margins, zero color emoji, zero numeric IDs outside collapsed Technical Info.
+//! GOAL: Apple-crafted full-height macOS Home Workspace renderer with live `HomeHitMap` registration.
+//! FLOW: Sidebar (`#1B1B1E`) | Single `│` | Toolbar (`#1B1B1E`) + `Home` or `FileTable` (`#232326`) | Inspector.
+//! INVARIANT: Zero outer margins, zero clipped right-edge pills, zero raw `[x]` toolbar brackets.
 
 use std::collections::BTreeMap;
 
@@ -15,12 +15,15 @@ use tgtrunk_model::{ChannelId, DeletePolicy, SyncMode};
 
 use super::brand;
 use super::file_table::{
-    FILE_TABLE_COL_SPACING, FileTableAdapter, file_table_header, file_table_widths,
+    FILE_TABLE_COL_SPACING, FileSortColumn, FileTableAdapter, file_table_column_rects,
+    file_table_header, file_table_widths,
 };
+use super::home_hitmap::HomeHitTarget;
+use super::home_overview;
 use super::state::{AppState, ConnectionStatus, FileRow, FileStatusKind};
 use super::theme::ThemeTokens;
 use super::widgets::{pluralize, truncate_text};
-use super::workspace::{WorkspaceOverlay, WorkspaceScope, WorkspaceState};
+use super::workspace::{WorkspaceOverlay, WorkspaceScope, WorkspaceState, leaf_folder_name};
 use super::workspace_overlays;
 
 const TRAFFIC_RED: Color = Color::Rgb(0xFF, 0x5F, 0x56);
@@ -35,11 +38,13 @@ pub fn render(
     t: &ThemeTokens,
     now_unix: i64,
 ) {
+    ws.hitmap.clear();
     f.render_widget(Block::default().style(Style::default().bg(t.surface)), area);
     let show_sidebar = ws.sidebar_open && area.width >= 72;
     let sidebar_w = if area.width >= 96 { 24 } else { 18 };
     let stage = if show_sidebar {
         let cols = Layout::horizontal([C::Length(sidebar_w), C::Length(1), C::Min(20)]).split(area);
+        ws.hitmap.sidebar_area = cols[0];
         render_sidebar(f, cols[0], state, ws, t);
         for y in cols[1].top()..cols[1].bottom() {
             f.render_widget(
@@ -54,16 +59,15 @@ pub fn render(
     } else {
         area
     };
+    ws.hitmap.stage_area = stage;
+    ws.last_stage_width = stage.width;
 
-    // Toolbar | Rule | Optional Offline Banner | Main Body | Rule | Status Footer
     let conn = state.connection_status();
     let is_offline = matches!(conn, ConnectionStatus::Offline { .. });
-    let offline_h = u16::from(is_offline);
-    ws.last_stage_width = stage.width;
     let rows = Layout::vertical([
         C::Length(1),
         C::Length(1),
-        C::Length(offline_h),
+        C::Length(u16::from(is_offline)),
         C::Min(4),
         C::Length(1),
         C::Length(1),
@@ -74,12 +78,13 @@ pub fn render(
     if is_offline {
         f.render_widget(
             Paragraph::new(Line::styled(
-                " ⚠ Offline — queued; syncs when reconnected.  [Retry]",
+                " ⚠ Offline — queued; syncs when reconnected.  Retry",
                 Style::default().fg(t.btn_fg).bg(t.warn),
             ))
             .style(Style::default().bg(t.warn)),
             rows[2],
         );
+        ws.hitmap.push(rows[2], HomeHitTarget::OfflineRetry);
     }
 
     let filtered = ws.filtered_files(state);
@@ -104,14 +109,17 @@ pub fn render(
                 Rect::new(cols[1].x, y, 1, 1),
             );
         }
-        render_inspector_pane(f, cols[2], state, selected, ws.technical_expanded, t);
+        ws.hitmap.inspector_area = cols[2];
+        render_inspector_pane(f, cols[2], state, selected, ws, t);
         cols[0]
     } else {
         rows[3]
     };
 
     if state.bindings.is_empty() {
-        render_empty_state(f, body, t);
+        render_empty_state(f, body, ws, t);
+    } else if ws.scope == WorkspaceScope::Home {
+        home_overview::render(f, body, state, &filtered, ws, t, now_unix);
     } else {
         render_file_stage(f, body, &filtered, ws, t, now_unix);
     }
@@ -119,24 +127,33 @@ pub fn render(
     render_hrule(f, rows[4], t);
     render_footer(f, rows[5], state, &filtered, t);
 
-    // Floating overlays
     match ws.overlay {
         WorkspaceOverlay::None => {}
         WorkspaceOverlay::Transfers => {
-            workspace_overlays::render_transfers_popover(f, area, state, t)
+            workspace_overlays::render_transfers_popover(f, area, state, &mut ws.hitmap, t)
         }
-        WorkspaceOverlay::ContextMenu => {
-            workspace_overlays::render_context_menu(f, area, ws.menu_idx, t)
+        WorkspaceOverlay::ContextMenu => workspace_overlays::render_context_menu(
+            f,
+            area,
+            ws.menu_idx,
+            ws.menu_anchor,
+            &mut ws.hitmap,
+            t,
+        ),
+        WorkspaceOverlay::Shortcuts => {
+            workspace_overlays::render_shortcuts_hud(f, area, &mut ws.hitmap, t)
         }
-        WorkspaceOverlay::Shortcuts => workspace_overlays::render_shortcuts_hud(f, area, t),
         WorkspaceOverlay::InspectorSheet => workspace_overlays::render_inspector_sheet(
             f,
             area,
-            state,
             selected,
             ws.technical_expanded,
+            &mut ws.hitmap,
             t,
         ),
+        WorkspaceOverlay::ConfirmRemove(bid) => {
+            workspace_overlays::render_confirm_remove(f, area, bid, state, &mut ws.hitmap, t)
+        }
     }
     ws.toasts.render(f, area, t);
 }
@@ -145,7 +162,7 @@ fn render_sidebar(
     f: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
-    ws: &WorkspaceState,
+    ws: &mut WorkspaceState,
     t: &ThemeTokens,
 ) {
     f.render_widget(Block::default().style(Style::default().bg(t.chrome)), area);
@@ -154,106 +171,153 @@ fn render_sidebar(
         .iter()
         .filter(|r| r.status == FileStatusKind::Skipped)
         .count();
+    let max_y = area.bottom().saturating_sub(2);
     let mut y = area.y;
-    let put = |f: &mut Frame<'_>, y: &mut u16, line: Line<'_>, bg: Color| {
-        if *y < area.bottom().saturating_sub(2) {
-            f.render_widget(
-                Paragraph::new(line).style(Style::default().bg(bg)),
-                Rect::new(area.x, *y, area.width, 1),
-            );
-            *y += 1;
-        }
-    };
+
+    // Row 0 traffic lights; red dot is clickable to quit.
     let traffic = Line::from(vec![
         Span::raw(" "),
-        Span::styled("●", Style::default().fg(TRAFFIC_RED)),
+        Span::styled("●", Style::default().fg(TRAFFIC_RED).bg(t.chrome)),
         Span::raw(" "),
-        Span::styled("●", Style::default().fg(TRAFFIC_AMBER)),
+        Span::styled("●", Style::default().fg(TRAFFIC_AMBER).bg(t.chrome)),
         Span::raw(" "),
-        Span::styled("●", Style::default().fg(TRAFFIC_GREEN)),
+        Span::styled("●", Style::default().fg(TRAFFIC_GREEN).bg(t.chrome)),
     ]);
-    put(f, &mut y, traffic, t.chrome);
-    y = y.saturating_add(1);
+    f.render_widget(
+        Paragraph::new(traffic).style(Style::default().bg(t.chrome)),
+        Rect::new(area.x, y, area.width, 1),
+    );
+    ws.hitmap
+        .push(Rect::new(area.x, y, 3, 1), HomeHitTarget::QuitDot);
+    y = y.saturating_add(2);
 
-    let w = usize::from(area.width.saturating_sub(4));
-    let smart_row = |label: &str, count: String, active: bool| {
-        let bg = if active { t.active_pill_bg } else { t.chrome };
-        let line = Line::from(vec![
-            Span::styled(
-                format!(
-                    " {} ",
-                    truncate_text(label, w.saturating_sub(count.len() + 1))
+    let item_row = |f: &mut Frame<'_>,
+                    ws: &mut WorkspaceState,
+                    y: &mut u16,
+                    label: &str,
+                    count: Option<String>,
+                    scope: WorkspaceScope| {
+        if *y >= max_y {
+            return;
+        }
+        // Inset pill by 1 col left and right so active highlight floats inside sidebar.
+        let pill = Rect::new(area.x + 1, *y, area.width.saturating_sub(2), 1);
+        let target = HomeHitTarget::SidebarScope(scope);
+        let active = ws.scope == scope;
+        let hovered = ws.hitmap.is_hovered(target);
+        let bg = if active {
+            t.active_pill_bg
+        } else if hovered {
+            t.pressed_bg
+        } else {
+            t.chrome
+        };
+        let dot = if active { "● " } else { "  " };
+        let dot_fg = if active { t.focus_ring } else { t.muted };
+        let cnt_str = count.unwrap_or_default();
+        let cnt_w = cnt_str.chars().count() as u16;
+        let cols = Layout::horizontal([
+            C::Min(4),
+            C::Length(if cnt_str.is_empty() { 0 } else { cnt_w + 2 }),
+        ])
+        .split(pill);
+        f.render_widget(Block::default().style(Style::default().bg(bg)), pill);
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(dot, Style::default().fg(dot_fg).bg(bg)),
+                Span::styled(
+                    truncate_text(label, usize::from(cols[0].width.saturating_sub(3))),
+                    Style::default()
+                        .fg(if active { t.text } else { t.sub })
+                        .bg(bg)
+                        .add_modifier(if active {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
                 ),
-                Style::default()
-                    .fg(if active { t.text } else { t.sub })
-                    .bg(bg)
-                    .add_modifier(if active {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
-            ),
-            Span::styled(count, Style::default().fg(t.muted).bg(bg)),
-        ]);
-        (line, bg)
+            ])),
+            cols[0],
+        );
+        if !cnt_str.is_empty() {
+            f.render_widget(
+                Paragraph::new(Line::styled(
+                    format!("{cnt_str} "),
+                    Style::default().fg(t.muted).bg(bg),
+                ))
+                .alignment(Alignment::Right),
+                cols[1],
+            );
+        }
+        ws.hitmap.push(pill, target);
+        *y += 1;
     };
-    let (l1, b1) = smart_row(
+
+    item_row(f, ws, &mut y, "Home", None, WorkspaceScope::Home);
+    item_row(
+        f,
+        ws,
+        &mut y,
         "All Files",
-        state.file_rows.len().to_string(),
-        ws.scope == WorkspaceScope::AllFiles,
+        Some(state.file_rows.len().to_string()),
+        WorkspaceScope::AllFiles,
     );
-    put(f, &mut y, l1, b1);
-    let (l2, b2) = smart_row(
+    item_row(
+        f,
+        ws,
+        &mut y,
         "Recent",
-        state.file_rows.len().min(24).to_string(),
-        ws.scope == WorkspaceScope::Recent,
+        Some(state.file_rows.len().min(24).to_string()),
+        WorkspaceScope::Recent,
     );
-    put(f, &mut y, l2, b2);
     let skip_lbl = if skipped_n > 0 {
         format!("⚠ {skipped_n}")
     } else {
         "0".to_owned()
     };
-    let (l3, b3) = smart_row("Skipped", skip_lbl, ws.scope == WorkspaceScope::Skipped);
-    put(f, &mut y, l3, b3);
+    item_row(
+        f,
+        ws,
+        &mut y,
+        "Skipped",
+        Some(skip_lbl),
+        WorkspaceScope::Skipped,
+    );
     y = y.saturating_add(1);
 
-    put(
+    // FOLDERS section with right-aligned clickable `+`.
+    render_section_hdr(
         f,
+        area,
+        max_y,
         &mut y,
-        Line::styled(
-            " FOLDERS",
-            Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
-        ),
-        t.chrome,
+        "FOLDERS",
+        HomeHitTarget::SidebarAddFolder,
+        ws,
+        t,
     );
-    for b in &state.bindings {
-        let active = ws.scope == WorkspaceScope::Folder(b.binding.binding_id);
-        let bg = if active { t.active_pill_bg } else { t.chrome };
-        let name = crate::display_binding_root(b.binding.local_root.as_deref());
-        let dot = if active { "● " } else { "  " };
-        put(
+    for b in state.bindings.iter().skip(ws.sidebar_scroll) {
+        let leaf = leaf_folder_name(b.binding.local_root.as_deref());
+        item_row(
             f,
+            ws,
             &mut y,
-            Line::styled(
-                format!(" {dot}{}", truncate_text(&name, w)),
-                Style::default()
-                    .fg(if active { t.text } else { t.sub })
-                    .bg(bg),
-            ),
-            bg,
+            &leaf,
+            Some(b.synced_count.to_string()),
+            WorkspaceScope::Folder(b.binding.binding_id),
         );
     }
     y = y.saturating_add(1);
 
-    put(
+    render_section_hdr(
         f,
+        area,
+        max_y,
         &mut y,
-        Line::styled(
-            " CHANNELS",
-            Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
-        ),
-        t.chrome,
+        "CHANNELS",
+        HomeHitTarget::SidebarAddChannel,
+        ws,
+        t,
     );
     let mut channels: BTreeMap<ChannelId, (String, usize)> = BTreeMap::new();
     for b in &state.bindings {
@@ -263,27 +327,17 @@ fn render_sidebar(
             .or_insert_with(|| (b.channel_title.clone(), 1));
     }
     for (cid, (title, n)) in channels {
-        let active = ws.scope == WorkspaceScope::Channel(cid);
-        let bg = if active { t.active_pill_bg } else { t.chrome };
-        let dot = if active { "● " } else { "  " };
-        let txt = format!(
-            " {dot}# {} ({n})",
-            truncate_text(&title, w.saturating_sub(6))
-        );
-        put(
+        item_row(
             f,
+            ws,
             &mut y,
-            Line::styled(
-                txt,
-                Style::default()
-                    .fg(if active { t.text } else { t.sub })
-                    .bg(bg),
-            ),
-            bg,
+            &format!("# {title}"),
+            Some(n.to_string()),
+            WorkspaceScope::Channel(cid),
         );
     }
 
-    // Bottom brand + single unified connection pill stacked cleanly so 18/24-col sidebars never clip.
+    // Bottom brand + single unified connection pill stacked cleanly for 18/24-col sidebars.
     let (status_lbl, s_color) = match state.connection_status() {
         ConnectionStatus::Connecting => ("Connecting…", t.muted),
         ConnectionStatus::Syncing { .. } => ("Syncing", t.accent),
@@ -308,17 +362,150 @@ fn render_sidebar(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_section_hdr(
+    f: &mut Frame<'_>,
+    area: Rect,
+    max_y: u16,
+    y: &mut u16,
+    title: &str,
+    plus_target: HomeHitTarget,
+    ws: &mut WorkspaceState,
+    t: &ThemeTokens,
+) {
+    if *y >= max_y {
+        return;
+    }
+    let row = Rect::new(area.x + 1, *y, area.width.saturating_sub(2), 1);
+    let cols = Layout::horizontal([C::Min(6), C::Length(3)]).split(row);
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            format!(" {title}"),
+            Style::default()
+                .fg(t.muted)
+                .bg(t.chrome)
+                .add_modifier(Modifier::BOLD),
+        )),
+        cols[0],
+    );
+    let plus_fg = if ws.hitmap.is_hovered(plus_target) {
+        t.accent
+    } else {
+        t.muted
+    };
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            " + ",
+            Style::default().fg(plus_fg).bg(t.chrome),
+        ))
+        .alignment(Alignment::Center),
+        cols[1],
+    );
+    ws.hitmap.push(cols[1], plus_target);
+    *y += 1;
+}
+
 fn render_toolbar(
     f: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
-    ws: &WorkspaceState,
+    ws: &mut WorkspaceState,
     show_traffic_lights: bool,
     t: &ThemeTokens,
 ) {
     f.render_widget(Block::default().style(Style::default().bg(t.chrome)), area);
-    let cols = Layout::horizontal([C::Min(14), C::Length(34)]).split(area);
+    // Reserve 1-col right margin inside toolbar so rightmost ` ⚙ ` pill NEVER clips.
+    let inner = Rect::new(area.x, area.y, area.width.saturating_sub(1), 1);
+    let active_n = state.active_transfers.len();
+    let xfer_w = if active_n > 0 { 7_u16 } else { 0 };
+    let search_w = if inner.width >= 92 {
+        30
+    } else if inner.width >= 72 {
+        20
+    } else if inner.width >= 54 {
+        11
+    } else {
+        0
+    };
+    let traffic_w = if show_traffic_lights { 7_u16 } else { 0 };
+    let cols = Layout::horizontal([
+        C::Length(traffic_w),
+        C::Length(3), // ‹
+        C::Length(3), // ›
+        C::Min(6),    // Title
+        C::Length(search_w),
+        C::Length(u16::from(search_w > 0)),
+        C::Length(xfer_w),
+        C::Length(u16::from(xfer_w > 0)),
+        C::Length(8), //  + Sync
+        C::Length(1),
+        C::Length(3), //  ◨
+        C::Length(1),
+        C::Length(3), //  ⚙
+    ])
+    .split(inner);
+
+    if show_traffic_lights {
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::raw(" "),
+                Span::styled("●", Style::default().fg(TRAFFIC_RED).bg(t.chrome)),
+                Span::raw(" "),
+                Span::styled("●", Style::default().fg(TRAFFIC_AMBER).bg(t.chrome)),
+                Span::raw(" "),
+                Span::styled("●", Style::default().fg(TRAFFIC_GREEN).bg(t.chrome)),
+            ])),
+            cols[0],
+        );
+        ws.hitmap.push(
+            Rect::new(cols[0].x, cols[0].y, 3, 1),
+            HomeHitTarget::QuitDot,
+        );
+    }
+
+    let back_bg = if ws.hitmap.is_hovered(HomeHitTarget::NavBack) {
+        t.keycap_bg
+    } else {
+        t.chrome
+    };
+    let fwd_bg = if ws.hitmap.is_hovered(HomeHitTarget::NavForward) {
+        t.keycap_bg
+    } else {
+        t.chrome
+    };
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            " ‹ ",
+            Style::default()
+                .fg(if ws.can_go_back() {
+                    t.text
+                } else {
+                    t.disabled_fg
+                })
+                .bg(back_bg),
+        ))
+        .alignment(Alignment::Center),
+        cols[1],
+    );
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            " › ",
+            Style::default()
+                .fg(if ws.can_go_forward() {
+                    t.text
+                } else {
+                    t.disabled_fg
+                })
+                .bg(fwd_bg),
+        ))
+        .alignment(Alignment::Center),
+        cols[2],
+    );
+    ws.hitmap.push(cols[1], HomeHitTarget::NavBack);
+    ws.hitmap.push(cols[2], HomeHitTarget::NavForward);
+
     let title = match ws.scope {
+        WorkspaceScope::Home => "Home".to_owned(),
         WorkspaceScope::AllFiles => "All Files".to_owned(),
         WorkspaceScope::Recent => "Recent".to_owned(),
         WorkspaceScope::Skipped => "Skipped".to_owned(),
@@ -328,7 +515,7 @@ fn render_toolbar(
             .find(|b| b.binding.binding_id == bid)
             .map_or_else(
                 || "Folder".to_owned(),
-                |b| crate::display_binding_root(b.binding.local_root.as_deref()),
+                |b| leaf_folder_name(b.binding.local_root.as_deref()),
             ),
         WorkspaceScope::Channel(cid) => state
             .bindings
@@ -339,44 +526,102 @@ fn render_toolbar(
                 |b| format!("# {}", b.channel_title),
             ),
     };
-    let mut left = Vec::new();
-    if show_traffic_lights {
-        left.extend([
-            Span::raw(" "),
-            Span::styled("●", Style::default().fg(TRAFFIC_RED)),
-            Span::raw(" "),
-            Span::styled("●", Style::default().fg(TRAFFIC_AMBER)),
-            Span::raw(" "),
-            Span::styled("●", Style::default().fg(TRAFFIC_GREEN)),
-            Span::raw("  "),
-        ]);
-    }
-    left.push(Span::styled(" ‹ ›  ", t.muted_style()));
-    left.push(Span::styled(
-        title,
-        Style::default()
-            .fg(t.text)
-            .bg(t.chrome)
-            .add_modifier(Modifier::BOLD),
-    ));
     f.render_widget(
-        Paragraph::new(Line::from(left)).style(Style::default().bg(t.chrome)),
-        cols[0],
+        Paragraph::new(Line::styled(
+            truncate_text(&title, usize::from(cols[3].width)),
+            Style::default()
+                .fg(t.text)
+                .bg(t.chrome)
+                .add_modifier(Modifier::BOLD),
+        )),
+        cols[3],
     );
-    let n = state.active_transfers.len();
-    let xfer = if n > 0 {
-        format!("[↑ {n}] ")
+
+    if search_w > 0 {
+        let lbl = if search_w >= 28 {
+            " ⌕ Search files…   Ctrl+K "
+        } else if search_w >= 18 {
+            " ⌕ Search…   Ctrl+K"
+        } else {
+            " ⌕ Search…"
+        };
+        let fg = if ws.hitmap.is_hovered(HomeHitTarget::SearchPill) {
+            t.text
+        } else {
+            t.muted
+        };
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                truncate_text(lbl, usize::from(cols[4].width)),
+                Style::default().fg(fg).bg(t.input_bg),
+            )),
+            cols[4],
+        );
+        ws.hitmap.push(cols[4], HomeHitTarget::SearchPill);
+    }
+
+    if active_n > 0 {
+        let bg = if ws.overlay == WorkspaceOverlay::Transfers
+            || ws.hitmap.is_hovered(HomeHitTarget::TransfersBtn)
+        {
+            t.active_pill_bg
+        } else {
+            t.keycap_bg
+        };
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                format!(" ↑ {active_n} "),
+                Style::default().fg(t.accent).bg(bg),
+            ))
+            .alignment(Alignment::Center),
+            cols[6],
+        );
+        ws.hitmap.push(cols[6], HomeHitTarget::TransfersBtn);
+    }
+
+    let add_bg = if ws.hitmap.is_hovered(HomeHitTarget::AddSyncBtn) {
+        t.focus_ring
     } else {
-        "[↑] ".to_owned()
+        t.btn_bg
     };
     f.render_widget(
         Paragraph::new(Line::styled(
-            format!("{xfer}[+ Sync]  [⌕]  [◨]  [⚙] "),
-            Style::default().fg(t.sub).bg(t.chrome),
+            " + Sync ",
+            Style::default()
+                .fg(t.btn_fg)
+                .bg(add_bg)
+                .add_modifier(Modifier::BOLD),
         ))
-        .alignment(Alignment::Right),
-        cols[1],
+        .alignment(Alignment::Center),
+        cols[8],
     );
+    ws.hitmap.push(cols[8], HomeHitTarget::AddSyncBtn);
+
+    let insp_bg = if ws.inspector_open || ws.overlay == WorkspaceOverlay::InspectorSheet {
+        t.active_pill_bg
+    } else if ws.hitmap.is_hovered(HomeHitTarget::InspectorBtn) {
+        t.keycap_bg
+    } else {
+        t.chrome
+    };
+    f.render_widget(
+        Paragraph::new(Line::styled(" ◨ ", Style::default().fg(t.text).bg(insp_bg)))
+            .alignment(Alignment::Center),
+        cols[10],
+    );
+    ws.hitmap.push(cols[10], HomeHitTarget::InspectorBtn);
+
+    let set_bg = if ws.hitmap.is_hovered(HomeHitTarget::SettingsBtn) {
+        t.keycap_bg
+    } else {
+        t.chrome
+    };
+    f.render_widget(
+        Paragraph::new(Line::styled(" ⚙ ", Style::default().fg(t.text).bg(set_bg)))
+            .alignment(Alignment::Center),
+        cols[12],
+    );
+    ws.hitmap.push(cols[12], HomeHitTarget::SettingsBtn);
 }
 
 fn render_file_stage(
@@ -392,7 +637,18 @@ fn render_file_stage(
     ws.table_state.focus.set(focused);
     let sel_styles = t.file_row_styles(focused, true, false);
     let widths = file_table_widths(area.width, channel_mode);
-    let header = file_table_header(area.width, channel_mode, t);
+    let hovered_col = match ws.hitmap.hovered {
+        Some(HomeHitTarget::SortHeader(c)) => Some(c),
+        _ => None,
+    };
+    let header = file_table_header(
+        area.width,
+        channel_mode,
+        ws.sort_col,
+        ws.sort_desc,
+        hovered_col,
+        t,
+    );
     let adapter = FileTableAdapter {
         rows,
         stage_width: area.width,
@@ -402,8 +658,7 @@ fn render_file_stage(
         now_unix,
         theme: t,
     };
-    // GOTCHA: pass matching `focus_style` so `rat-ftable` never calls `revert_style` and flips
-    // `#0066CC`/`#FFFFFF` into unreadable white-on-white.
+    // GOTCHA: pass matching `focus_style` so `rat-ftable` never calls `revert_style`.
     let tbl = Table::default()
         .data(adapter)
         .header(header)
@@ -413,6 +668,16 @@ fn render_file_stage(
         .select_row_style(Some(sel_styles.base))
         .focus_style(Some(sel_styles.base));
     f.render_stateful_widget(tbl, area, &mut ws.table_state);
+    for (kind, rect) in file_table_column_rects(area, channel_mode) {
+        let kind: FileSortColumn = kind;
+        ws.hitmap.push(rect, HomeHitTarget::SortHeader(kind));
+    }
+    for (i, r) in ws.table_state.row_areas.iter().enumerate() {
+        ws.hitmap.push(
+            *r,
+            HomeHitTarget::FileRow(ws.table_state.vscroll.offset() + i),
+        );
+    }
 }
 
 fn render_inspector_pane(
@@ -420,13 +685,14 @@ fn render_inspector_pane(
     area: Rect,
     state: &AppState,
     selected: Option<&FileRow>,
-    tech_open: bool,
+    ws: &mut WorkspaceState,
     t: &ThemeTokens,
 ) {
+    let close_rect = Rect::new(area.right().saturating_sub(3), area.y, 3, 1);
     let mut lines = Vec::new();
     if let Some(r) = selected {
         lines.push(Line::styled(
-            r.name.clone(),
+            truncate_text(&r.name, usize::from(area.width.saturating_sub(4))),
             Style::default().fg(t.text).add_modifier(Modifier::BOLD),
         ));
         lines.push(Line::styled(
@@ -477,12 +743,13 @@ fn render_inspector_pane(
             ));
             lines.push(Line::styled(format!("    {mode} · {del}"), t.muted_style()));
         }
-        lines.push(Line::styled(
-            "+ Link another channel…",
-            Style::default().fg(t.accent),
-        ));
         lines.push(Line::raw(""));
-        if tech_open {
+        let tech_y = area.y.saturating_add(lines.len() as u16);
+        ws.hitmap.push(
+            Rect::new(area.x, tech_y, area.width, 1),
+            HomeHitTarget::InspectorTechToggle,
+        );
+        if ws.technical_expanded {
             lines.push(Line::styled("▾ Technical Info", Style::default().fg(t.sub)));
             if let Some(sha) = &r.sha256 {
                 lines.push(Line::styled(
@@ -497,9 +764,18 @@ fn render_inspector_pane(
         lines.push(Line::styled("Select a file to inspect", t.muted_style()));
     }
     f.render_widget(Paragraph::new(lines), area);
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            " × ",
+            Style::default().fg(t.muted).bg(t.surface),
+        ))
+        .alignment(Alignment::Center),
+        close_rect,
+    );
+    ws.hitmap.push(close_rect, HomeHitTarget::InspectorClose);
 }
 
-fn render_empty_state(f: &mut Frame<'_>, area: Rect, t: &ThemeTokens) {
+fn render_empty_state(f: &mut Frame<'_>, area: Rect, ws: &mut WorkspaceState, t: &ThemeTokens) {
     let mid_y = area.y + area.height / 2;
     let lines = vec![
         Line::styled(
@@ -511,13 +787,6 @@ fn render_empty_state(f: &mut Frame<'_>, area: Rect, t: &ThemeTokens) {
             t.muted_style(),
         ),
         Line::raw(""),
-        Line::styled(
-            "  + Add Your First Folder  ",
-            Style::default()
-                .bg(t.btn_bg)
-                .fg(t.btn_fg)
-                .add_modifier(Modifier::BOLD),
-        ),
     ];
     f.render_widget(
         Paragraph::new(lines).alignment(Alignment::Center),
@@ -525,9 +794,28 @@ fn render_empty_state(f: &mut Frame<'_>, area: Rect, t: &ThemeTokens) {
             area.x,
             mid_y.saturating_sub(2),
             area.width,
-            5.min(area.height),
+            3.min(area.height),
         ),
     );
+    let btn_w = 25_u16.min(area.width);
+    let btn = Rect::new(
+        area.x + (area.width.saturating_sub(btn_w)) / 2,
+        mid_y.saturating_add(1),
+        btn_w,
+        1,
+    );
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            "  + Add Your First Folder  ",
+            Style::default()
+                .bg(t.btn_bg)
+                .fg(t.btn_fg)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .alignment(Alignment::Center),
+        btn,
+    );
+    ws.hitmap.push(btn, HomeHitTarget::OverviewAddFolder);
 }
 
 fn render_footer(

@@ -2,10 +2,10 @@
 //! FLOW: `settings_macos::render` -> 22-col category rail | Inset card for active tab.
 //! INVARIANT: Numeric `channel_id`, DB/log paths, and Loro revisions appear ONLY in `Technical Info`.
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use indicatif::HumanBytes;
 use ratatui::Frame;
-use ratatui::layout::{Constraint as C, Layout, Rect};
+use ratatui::layout::{Constraint as C, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, BorderType, Paragraph};
@@ -119,12 +119,61 @@ pub fn handle_key(key: KeyEvent, state: &AppState, tab: &mut MacSettingsTab) -> 
     }
 }
 
+#[derive(Debug, Default)]
+pub struct MacSettingsHits {
+    pub back: Rect,
+    pub tabs: [(Rect, MacSettingsTab); 6],
+    pub action_row: Rect,
+}
+
+pub fn handle_mouse(
+    mouse: MouseEvent,
+    state: &AppState,
+    tab: &mut MacSettingsTab,
+    hits: &MacSettingsHits,
+) -> Option<Action> {
+    if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+        return None;
+    }
+    let pos = Position::new(mouse.column, mouse.row);
+    if hits.back.contains(pos) {
+        return Some(Action::Back);
+    }
+    for (rect, target) in hits.tabs {
+        if rect.contains(pos) {
+            *tab = target;
+            return None;
+        }
+    }
+    if hits.action_row.contains(pos) {
+        return match *tab {
+            MacSettingsTab::General => {
+                let mut next = state.preferences.clone();
+                next.start_at_login = !next.start_at_login;
+                Some(Action::UpdatePreferences(Box::new(next)))
+            }
+            MacSettingsTab::StorageAndLimits => Some(Action::ClearCache),
+            MacSettingsTab::SyncRules => {
+                let mut next = state.preferences.clone();
+                next.default_delete_policy = match next.default_delete_policy {
+                    DeletePolicy::KeepRemote => DeletePolicy::Mirror,
+                    DeletePolicy::Mirror => DeletePolicy::KeepRemote,
+                };
+                Some(Action::UpdatePreferences(Box::new(next)))
+            }
+            _ => None,
+        };
+    }
+    None
+}
+
 pub fn render(
     f: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
     tab: MacSettingsTab,
     tech: &TechnicalPaths,
+    hits: &mut MacSettingsHits,
     t: &ThemeTokens,
 ) {
     f.render_widget(Block::default().style(Style::default().bg(t.surface)), area);
@@ -145,12 +194,14 @@ pub fn render(
     }
 
     // Left category rail
+    let back_rect = Rect::new(cols[0].x, cols[0].y, cols[0].width, 1);
+    hits.back = back_rect;
     f.render_widget(
         Paragraph::new(Line::styled(
             " ← Back  Settings",
             Style::default().fg(t.muted),
         )),
-        Rect::new(cols[0].x, cols[0].y, cols[0].width, 1),
+        back_rect,
     );
     for (i, &c) in ALL_TABS.iter().enumerate() {
         let y = cols[0].y.saturating_add(2 + i as u16);
@@ -159,6 +210,8 @@ pub fn render(
         }
         let active = c == tab;
         let bg = if active { t.active_pill_bg } else { t.chrome };
+        let tab_rect = Rect::new(cols[0].x + 1, y, cols[0].width.saturating_sub(2), 1);
+        hits.tabs[i] = (tab_rect, c);
         let line = Line::styled(
             format!(
                 " {} {}",
@@ -176,7 +229,7 @@ pub fn render(
         );
         f.render_widget(
             Paragraph::new(line).style(Style::default().bg(bg)),
-            Rect::new(cols[0].x, y, cols[0].width, 1),
+            tab_rect,
         );
     }
 
@@ -194,6 +247,7 @@ pub fn render(
         .title(format!(" {} ", tab.label(state.bindings.len())));
     let inner = block.inner(card_area);
     f.render_widget(block, card_area);
+    hits.action_row = Rect::new(inner.x, inner.y.saturating_add(1), inner.width, 1);
 
     let lines = tab_lines(state, tab, tech, t, usize::from(inner.width));
     f.render_widget(Paragraph::new(lines), inner);

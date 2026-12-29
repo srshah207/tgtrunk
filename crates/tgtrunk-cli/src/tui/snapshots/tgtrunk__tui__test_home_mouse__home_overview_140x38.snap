@@ -1,0 +1,42 @@
+---
+source: crates/tgtrunk-cli/src/tui/test_home_mouse.rs
+expression: out
+---
+ ● ● ●                  │ ‹  › Home                                                          ⌕ Search files…   Ctrl+K       + Sync   ◨   ⚙  
+                        │───────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ● Home                 │                                                                                                                   
+   All Files         1  │  ╭──────────────────────────────────╮  ╭─────────────────────────────────╮  ╭──────────────────────────────────╮  
+   Recent            1  │  │ SYNCED STORAGE                   │  │ SYNCED FOLDERS                  │  │ TELEGRAM CHANNELS                │  
+   Skipped           0  │  │ 218.40 MiB                       │  │ 1 Folder Active                 │  │ 1 Private Channel                │  
+                        │  │ 1 file · All up to date          │  │ ● Automatic background sync     │  │ # Shubham-Telegram               │  
+  FOLDERS            +  │  ╰──────────────────────────────────╯  ╰─────────────────────────────────╯  ╰──────────────────────────────────╯  
+   Amazon_SDE_Test…  1  │                                                                                                                   
+                        │  YOUR SYNCED FOLDERS                                                                               + Add Folder   
+  CHANNELS           +  │  ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────╮  
+   # Shubham-Teleg…  1  │  │ ▸ Amazon_SDE_Test_Series_GFG  →  # Shubham-Telegram (Root)                        Open     Sync    Settings │  
+                        │  │   D:\Courses-Telegram\Amazon_SDE_Test_Series_GFG  ·  1 item  ·  Keep on both · Keep in Telegram             │  
+                        │  ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────╯  
+                        │                                                                                                                   
+                        │  RECENT FILES                                                                                        View All →   
+                        │   Name ▴                                                                      Modified          Size      Status  
+                        │   ▸ Amazon_SDE_GFG_01_TestSeries_Complete.zip                                   3d ago    218.40 MiB           ✓  
+                        │                                                                                                                   
+                        │                                                                                                                   
+                        │                                                                                                                   
+                        │                                                                                                                   
+                        │                                                                                                                   
+                        │                                                                                                                   
+                        │                                                                                                                   
+                        │                                                                                                                   
+                        │                                                                                                                   
+                        │                                                                                                                   
+                        │                                                                                                                   
+                        │                                                                                                                   
+                        │                                                                                                                   
+                        │                                                                                                                   
+                        │                                                                                                                   
+                        │                                                                                                                   
+                        │                                                                                                                   
+                        │                                                                                                                   
+ ☁  TgTrunk             │───────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ● Synced               │ 1 folder · 1 item · 218.40 MiB

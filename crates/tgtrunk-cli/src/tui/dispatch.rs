@@ -78,42 +78,7 @@ pub fn handle_key_event(
                 views.spotlight_sel = 0;
             }
             KeyCode::Enter => {
-                let hits = super::spotlight::search(state, &views.spotlight_query);
-                if let Some(hit) = hits.get(views.spotlight_sel) {
-                    views.spotlight_open = false;
-                    views.spotlight_query.clear();
-                    return match hit.kind {
-                        super::spotlight::SpotlightHitKind::File(i) => {
-                            views.workspace.selected_row = i;
-                            state.file_rows.get(i).map(|r| {
-                                Action::OpenExternal(crate::display_path(
-                                    &r.local_root.join(r.rel_path.as_str()),
-                                ))
-                            })
-                        }
-                        super::spotlight::SpotlightHitKind::Folder(i) => {
-                            if let Some(b) = state.bindings.get(i) {
-                                views.workspace.scope =
-                                    super::workspace::WorkspaceScope::Folder(b.binding.binding_id);
-                            }
-                            Some(Action::Navigate(ActiveScreen::Files))
-                        }
-                        super::spotlight::SpotlightHitKind::Channel(cid) => {
-                            views.workspace.scope = super::workspace::WorkspaceScope::Channel(cid);
-                            Some(Action::Navigate(ActiveScreen::Files))
-                        }
-                        super::spotlight::SpotlightHitKind::Command("add_folder") => {
-                            Some(Action::Navigate(ActiveScreen::AddFolder))
-                        }
-                        super::spotlight::SpotlightHitKind::Command("settings") => {
-                            Some(Action::Navigate(ActiveScreen::Settings))
-                        }
-                        super::spotlight::SpotlightHitKind::Command("sync_now") => {
-                            Some(Action::TriggerSyncAll)
-                        }
-                        super::spotlight::SpotlightHitKind::Command(_) => None,
-                    };
-                }
+                return execute_spotlight_hit(views.spotlight_sel, state, views);
             }
             _ => {}
         }
@@ -151,13 +116,7 @@ pub fn handle_key_event(
             handle_onboarding_event_live(&Event::Key(key), &clip, state, views, ctx)
         }
         ActiveScreen::Files if key.code == KeyCode::Char(' ') => {
-            let rows = views.workspace.filtered_files(state);
-            if let Some(row) = rows.get(views.workspace.selected_row) {
-                views.quick_look = Some((
-                    views.workspace.selected_row,
-                    super::quick_look::load_preview_content(row),
-                ));
-            }
+            open_quick_look_selected(state, views);
             None
         }
         ActiveScreen::Files if key.code == KeyCode::Char('/') => {
@@ -183,6 +142,147 @@ pub fn handle_key_event(
         ActiveScreen::Settings => {
             super::settings_macos::handle_key(key, state, &mut views.mac_settings_tab)
         }
+    }
+}
+
+pub(super) fn open_quick_look_selected(state: &AppState, views: &mut UiViews) {
+    let rows = views.workspace.filtered_files(state);
+    if let Some(row) = rows.get(views.workspace.selected_row) {
+        views.quick_look = Some((
+            views.workspace.selected_row,
+            super::quick_look::load_preview_content(row),
+        ));
+    }
+}
+
+pub(super) fn execute_spotlight_hit(
+    selected: usize,
+    state: &mut AppState,
+    views: &mut UiViews,
+) -> Option<Action> {
+    let hits = super::spotlight::search(state, &views.spotlight_query);
+    let hit = hits.get(selected)?;
+    views.spotlight_open = false;
+    views.spotlight_query.clear();
+    match hit.kind {
+        super::spotlight::SpotlightHitKind::File(i) => {
+            views.workspace.selected_row = i;
+            state
+                .file_rows
+                .get(i)
+                .map(super::home_events::open_or_fetch_row)
+        }
+        super::spotlight::SpotlightHitKind::Folder(i) => {
+            if let Some(b) = state.bindings.get(i) {
+                views
+                    .workspace
+                    .push_scope(super::workspace::WorkspaceScope::Folder(
+                        b.binding.binding_id,
+                    ));
+            }
+            Some(Action::Navigate(ActiveScreen::Files))
+        }
+        super::spotlight::SpotlightHitKind::Channel(cid) => {
+            views
+                .workspace
+                .push_scope(super::workspace::WorkspaceScope::Channel(cid));
+            Some(Action::Navigate(ActiveScreen::Files))
+        }
+        super::spotlight::SpotlightHitKind::Command("add_folder") => {
+            Some(Action::Navigate(ActiveScreen::AddFolder))
+        }
+        super::spotlight::SpotlightHitKind::Command("create_channel") => {
+            Some(Action::OpenCreateChannel)
+        }
+        super::spotlight::SpotlightHitKind::Command("settings") => Some(Action::OpenSettings(
+            super::state::SettingsCategory::Updates,
+        )),
+        super::spotlight::SpotlightHitKind::Command("sync_now") => Some(Action::TriggerSyncAll),
+        super::spotlight::SpotlightHitKind::Command("toggle_inspector") => {
+            views.workspace.inspector_open = !views.workspace.inspector_open;
+            Some(Action::Navigate(ActiveScreen::Files))
+        }
+        super::spotlight::SpotlightHitKind::Command(_) => None,
+    }
+}
+
+pub(super) fn handle_mouse_event_live(
+    mouse: crossterm::event::MouseEvent,
+    hits: &super::state::HitRegistry,
+    state: &mut AppState,
+    views: &mut UiViews,
+) -> Option<Action> {
+    // Route topmost overlay first so backdrop clicks never leak to underlying panes.
+    if let Some((idx, _)) = &views.quick_look {
+        let idx = *idx;
+        return match super::quick_look::handle_mouse(mouse, &views.quick_look_hits) {
+            super::quick_look::QuickLookMouseOutcome::Close => {
+                views.quick_look = None;
+                None
+            }
+            super::quick_look::QuickLookMouseOutcome::Open => {
+                let rows = views.workspace.filtered_files(state);
+                views.quick_look = None;
+                rows.get(idx).map(super::home_events::open_or_fetch_row)
+            }
+            super::quick_look::QuickLookMouseOutcome::Reveal => {
+                let rows = views.workspace.filtered_files(state);
+                rows.get(idx).map(|r| {
+                    Action::RevealExternal(crate::display_path(
+                        &r.local_root.join(r.rel_path.as_str()),
+                    ))
+                })
+            }
+            super::quick_look::QuickLookMouseOutcome::None => None,
+        };
+    }
+    if views.spotlight_open {
+        return match super::spotlight::handle_mouse(
+            mouse,
+            &views.spotlight_hits,
+            views.spotlight_sel,
+        ) {
+            super::spotlight::SpotlightMouseOutcome::Close => {
+                views.spotlight_open = false;
+                views.spotlight_query.clear();
+                None
+            }
+            super::spotlight::SpotlightMouseOutcome::Select(i) => {
+                views.spotlight_sel = i;
+                None
+            }
+            super::spotlight::SpotlightMouseOutcome::OpenSelected(i) => {
+                execute_spotlight_hit(i, state, views)
+            }
+            super::spotlight::SpotlightMouseOutcome::QuickLookSelected(i) => {
+                let sp_hits = super::spotlight::search(state, &views.spotlight_query);
+                if let Some(h) = sp_hits.get(i)
+                    && let super::spotlight::SpotlightHitKind::File(fi) = h.kind
+                {
+                    views.spotlight_open = false;
+                    views.spotlight_query.clear();
+                    views.workspace.selected_row = fi;
+                    open_quick_look_selected(state, views);
+                }
+                None
+            }
+            super::spotlight::SpotlightMouseOutcome::None => None,
+        };
+    }
+    match state.screen {
+        ActiveScreen::Files => {
+            if views.workspace.toasts.handle_mouse(mouse) {
+                return None;
+            }
+            super::workspace::handle_mouse(mouse, state, &mut views.workspace)
+        }
+        ActiveScreen::Settings => super::settings_macos::handle_mouse(
+            mouse,
+            state,
+            &mut views.mac_settings_tab,
+            &views.mac_settings_hits,
+        ),
+        _ => super::runtime::handle_pointer_click(mouse, hits),
     }
 }
 

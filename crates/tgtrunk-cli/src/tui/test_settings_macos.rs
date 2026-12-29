@@ -86,8 +86,9 @@ fn mac_settings_tabs_isolate_numeric_ids_to_technical_info_and_persist_login() {
         MacSettingsTab::Appearance,
         MacSettingsTab::StorageAndLimits,
     ] {
+        let mut hits = settings_macos::MacSettingsHits::default();
         let mut term = Terminal::new(TestBackend::new(100, 26)).expect("term");
-        term.draw(|f| settings_macos::render(f, f.area(), &s, tab, &tech, &t))
+        term.draw(|f| settings_macos::render(f, f.area(), &s, tab, &tech, &mut hits, &t))
             .expect("draw");
         let txt: String = term
             .backend()
@@ -98,9 +99,18 @@ fn mac_settings_tabs_isolate_numeric_ids_to_technical_info_and_persist_login() {
             .collect();
         assert!(!txt.contains("-100999888"), "numeric id leaked in {tab:?}");
     }
+    let mut hits = settings_macos::MacSettingsHits::default();
     let mut term = Terminal::new(TestBackend::new(100, 26)).expect("term");
     term.draw(|f| {
-        settings_macos::render(f, f.area(), &s, MacSettingsTab::TechnicalInfo, &tech, &t)
+        settings_macos::render(
+            f,
+            f.area(),
+            &s,
+            MacSettingsTab::TechnicalInfo,
+            &tech,
+            &mut hits,
+            &t,
+        )
     })
     .expect("draw");
     let tech_txt: String = term
@@ -132,6 +142,7 @@ fn quick_look_cloud_and_spotlight_search_return_clean_results() {
         quick_look::load_preview_content(&s.file_rows[0]),
         QuickLookContent::CloudOnly
     );
+    let mut ql_hits = quick_look::QuickLookHits::default();
     let mut term = Terminal::new(TestBackend::new(100, 28)).expect("term");
     term.draw(|f| {
         quick_look::render(
@@ -141,6 +152,7 @@ fn quick_look_cloud_and_spotlight_search_return_clean_results() {
             &QuickLookContent::CloudOnly,
             0,
             1,
+            &mut ql_hits,
             &t,
         )
     })
@@ -159,9 +171,10 @@ fn quick_look_cloud_and_spotlight_search_return_clean_results() {
         hits.iter()
             .any(|h| h.group == "CHANNELS" && h.label == "# Work Vault")
     );
+    let mut sp_hits = spotlight::SpotlightHits::default();
     let mut term2 = Terminal::new(TestBackend::new(100, 28)).expect("term");
     term2
-        .draw(|f| spotlight::render(f, f.area(), "work", &hits, 0, &t))
+        .draw(|f| spotlight::render(f, f.area(), "work", &hits, 0, &mut sp_hits, &t))
         .expect("draw");
     let sp: String = term2
         .backend()

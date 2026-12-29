@@ -16,6 +16,9 @@ pub mod first_sync;
 mod first_sync_overlays;
 mod first_sync_render;
 pub mod folders;
+pub mod home_events;
+pub mod home_hitmap;
+pub mod home_overview;
 pub mod mac_primitives;
 mod messages;
 pub mod onboarding;
@@ -34,6 +37,8 @@ pub mod state;
 mod test_first_sync;
 #[cfg(test)]
 mod test_helpers;
+#[cfg(test)]
+mod test_home_mouse;
 #[cfg(test)]
 mod test_onboarding;
 #[cfg(test)]
@@ -93,7 +98,7 @@ use self::messages::apply_runtime_msg;
 use self::onboarding::{AuthSubStep, OnboardingState};
 use self::onboarding_port::RenderClock;
 pub use self::preview::run_tui_preview_onboarding;
-use self::runtime::{LiveContext, UiViews, handle_pointer_click, render_screen};
+use self::runtime::{LiveContext, UiViews, render_screen};
 use self::settings::TechnicalPaths;
 use self::state::{ActiveScreen, AppState, HitRegistry, UpdateViewState};
 use self::theme::{ThemeTokens, detect_term_profile};
@@ -312,6 +317,7 @@ pub async fn run_tui_live(
     let clip = rat_widget::text::clipboard::global_clipboard();
     let (_guard, mut terminal) =
         TerminalGuard::enter().context("failed to initialize terminal dashboard")?;
+    rat_event::util::set_double_click_timeout(400);
     let mut hits = HitRegistry::default();
     let mut status_tick = time::interval(STATUS_REFRESH_INTERVAL);
     status_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -379,12 +385,28 @@ pub async fn run_tui_live(
                                 }
                             }
                             Event::Mouse(m) => {
-                                let consumed = state.screen == ActiveScreen::Files
-                                    && views.workspace.toasts.handle_mouse(m);
-                                if !consumed
-                                    && let Some(act) = handle_pointer_click(m, &hits)
-                                {
+                                let prev_hover = (
+                                    views.workspace.hitmap.hovered,
+                                    views.workspace.hovered_row,
+                                    views.spotlight_sel,
+                                );
+                                if let Some(act) = dispatch::handle_mouse_event_live(
+                                    m,
+                                    &hits,
+                                    &mut state,
+                                    &mut views,
+                                ) {
                                     dispatch_action(act, &mut state, &mut views, &mut ctx).await;
+                                } else if matches!(m.kind, crossterm::event::MouseEventKind::Moved)
+                                    && prev_hover
+                                        == (
+                                            views.workspace.hitmap.hovered,
+                                            views.workspace.hovered_row,
+                                            views.spotlight_sel,
+                                        )
+                                {
+                                    // Coalesce idle pointer motion that did not change hover state.
+                                    continue;
                                 }
                             }
                             Event::Paste(text) => state.search_query.push_str(text.trim()),

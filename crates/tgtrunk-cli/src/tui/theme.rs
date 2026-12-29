@@ -228,20 +228,18 @@ impl ThemeTokens {
     /// Returns WCAG AA selection/hover/normal styles for every file-table column.
     pub fn file_row_styles(&self, focused: bool, selected: bool, hovered: bool) -> FileRowStyles {
         if selected && focused {
-            let bg = self.btn_bg;
-            let on_blue = matches!(bg, Color::Rgb(0x00, 0x66, 0xCC));
-            let base_fg = self.btn_fg;
-            let meta_fg = if on_blue {
-                rgb(0xE5, 0xF0, 0xFF)
+            // GOTCHA: Never use `Cinema`/`Ink` white `btn_bg` for dark-mode row selection;
+            // keep crisp Apple Blue (`#0066CC`) on every theme so rows never wash out to white.
+            let apple_blue = adapt_for_profile(rgb(0x00, 0x66, 0xCC), self.color_profile);
+            let bg = if self.is_light {
+                self.btn_bg
             } else {
-                base_fg
+                apple_blue
             };
+            let base_fg = adapt_for_profile(rgb(0xFF, 0xFF, 0xFF), self.color_profile);
+            let meta_fg = adapt_for_profile(rgb(0xE5, 0xF0, 0xFF), self.color_profile);
             // `#C4F9D8` hits 4.74:1 on `#0066CC` (whereas `#A6F4C5` is 4.34:1).
-            let ok_fg = if on_blue {
-                rgb(0xC4, 0xF9, 0xD8)
-            } else {
-                base_fg
-            };
+            let ok_fg = adapt_for_profile(rgb(0xC4, 0xF9, 0xD8), self.color_profile);
             let base = Style::default().bg(bg).fg(base_fg);
             return FileRowStyles {
                 base,

@@ -1,0 +1,28 @@
+---
+source: crates/tgtrunk-cli/src/tui/test_home_mouse.rs
+expression: out
+---
+ ● ● ●            │ ‹  › Home                       ⌕ Search…   + Sync   ◨   ⚙  
+                  │─────────────────────────────────────────────────────────────
+ ● Home           │                                                             
+   All Files   1  │ ╭────────────────╮  ╭─────────────────╮  ╭────────────────╮ 
+   Recent      1  │ │ STORAGE        │  │ FOLDERS         │  │ CHANNELS       │ 
+   Skipped     0  │ │ 218.40 MiB     │  │ 1 Folder Active │  │ 1 Private Cha… │ 
+                  │ ╰────────────────╯  ╰─────────────────╯  ╰────────────────╯ 
+  FOLDERS      +  │                                                             
+   Amazon_SD…  1  │ YOUR SYNCED FOLDERS                           + Add Folder  
+                  │ ╭─────────────────────────────────────────────────────────╮ 
+  CHANNELS     +  │ │ ▸ Amazon_SDE_Test_Series_…    Open     Sync    Settings │ 
+   # Shubham…  1  │ │   D:\Courses-Telegram\Amazon_SDE_Test_Series_GFG  ·  1 …│ 
+                  │ ╰─────────────────────────────────────────────────────────╯ 
+                  │                                                             
+                  │ RECENT FILES                                    View All →  
+                  │  Name ▴                                     Size     Status 
+                  │  ▸ Amazon_SDE_GFG_01_TestSeries_Co…   218.40 MiB          ✓ 
+                  │                                                             
+                  │                                                             
+                  │                                                             
+                  │                                                             
+                  │                                                             
+ ☁  TgTrunk       │─────────────────────────────────────────────────────────────
+ ● Synced         │ 1 folder · 1 item · 218.40 MiB

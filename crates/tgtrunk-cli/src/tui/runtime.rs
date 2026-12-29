@@ -25,10 +25,10 @@ use super::files::{self, FilesViewState};
 use super::folders::{self, FoldersViewState};
 use super::onboarding::{self, OnboardingChannel, OnboardingState};
 use super::onboarding_port::RenderClock;
-use super::quick_look::{self, QuickLookContent};
+use super::quick_look::{self, QuickLookContent, QuickLookHits};
 use super::settings::{SettingsViewState, TechnicalPaths};
-use super::settings_macos::{self, MacSettingsTab};
-use super::spotlight;
+use super::settings_macos::{self, MacSettingsHits, MacSettingsTab};
+use super::spotlight::{self, SpotlightHits};
 use super::state::{ActiveScreen, AppState, FileRow, FileStatusKind};
 use super::theme::{ThemeTokens, detect_term_profile};
 use super::workspace::{self, WorkspaceState};
@@ -42,10 +42,13 @@ pub struct UiViews {
     pub activity: activity::ActivityViewState,
     pub settings: SettingsViewState,
     pub mac_settings_tab: MacSettingsTab,
+    pub mac_settings_hits: MacSettingsHits,
     pub quick_look: Option<(usize, QuickLookContent)>,
+    pub quick_look_hits: QuickLookHits,
     pub spotlight_open: bool,
     pub spotlight_query: String,
     pub spotlight_sel: usize,
+    pub spotlight_hits: SpotlightHits,
 }
 
 impl UiViews {
@@ -61,10 +64,13 @@ impl UiViews {
             activity: activity::ActivityViewState::new(),
             settings: settings_view,
             mac_settings_tab: MacSettingsTab::General,
+            mac_settings_hits: MacSettingsHits::default(),
             quick_look: None,
+            quick_look_hits: QuickLookHits::default(),
             spotlight_open: false,
             spotlight_query: String::new(),
             spotlight_sel: 0,
+            spotlight_hits: SpotlightHits::default(),
         }
     }
 }
@@ -312,6 +318,7 @@ pub fn render_screen(
     clock: RenderClock,
 ) {
     let area = frame.area();
+    hits.clear();
     match state.screen {
         ActiveScreen::Onboarding => {
             onboarding::render(frame, area, &mut views.onboarding, theme, clock);
@@ -336,6 +343,7 @@ pub fn render_screen(
                 state,
                 views.mac_settings_tab,
                 &views.settings.tech,
+                &mut views.mac_settings_hits,
                 theme,
             );
         }
@@ -344,7 +352,16 @@ pub fn render_screen(
         && let Some(row) = views.workspace.filtered_files(state).get(idx)
     {
         let total = views.workspace.filtered_files(state).len();
-        quick_look::render(frame, area, row, content, idx, total, theme);
+        quick_look::render(
+            frame,
+            area,
+            row,
+            content,
+            idx,
+            total,
+            &mut views.quick_look_hits,
+            theme,
+        );
     }
     if views.spotlight_open {
         let sp_hits = spotlight::search(state, &views.spotlight_query);
@@ -354,6 +371,7 @@ pub fn render_screen(
             &views.spotlight_query,
             &sp_hits,
             views.spotlight_sel.min(sp_hits.len().saturating_sub(1)),
+            &mut views.spotlight_hits,
             theme,
         );
     }

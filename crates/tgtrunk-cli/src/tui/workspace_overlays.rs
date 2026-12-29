@@ -1,25 +1,39 @@
-//! GOAL: Floating macOS overlays for Home Workspace (Transfers, Context Menu, Shortcuts, Inspector Sheet).
+//! GOAL: Floating macOS overlays for Home Workspace (Transfers, Context Menu, Shortcuts, Inspector, Confirm).
 //! FLOW: `workspace_render` dispatches active `WorkspaceOverlay` -> `mac_primitives::render_mac_sheet_frame`.
-//! INVARIANT: Every overlay keeps `Clear` + `DIM` backdrop + rounded border + monochrome glyphs only.
+//! INVARIANT: Every overlay pushes `Backdrop` first and target hit rects last so clicks dismiss or act cleanly.
 
 use indicatif::HumanBytes;
 use ratatui::Frame;
-use ratatui::layout::{Constraint as C, Flex, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint as C, Flex, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use tgtrunk_model::BindingId;
 
+use super::home_hitmap::{HomeHitMap, HomeHitTarget};
 use super::mac_primitives::render_mac_sheet_frame;
 use super::state::{AppState, FileRow, FileStatusKind};
 use super::theme::ThemeTokens;
 use super::widgets::{render_progress_track, truncate_text};
 
+pub const CONTEXT_MENU_ITEMS: [&str; 7] = [
+    "Quick Look            Space",
+    "Open Locally          Enter",
+    "Reveal in Explorer    Ctrl+O",
+    "Sync Now              R",
+    "Copy Path             Ctrl+C",
+    "Settings…",
+    "Remove from Sync…     Del",
+];
+
 pub fn render_transfers_popover(
     f: &mut Frame<'_>,
     bounds: Rect,
     state: &AppState,
+    hitmap: &mut HomeHitMap,
     t: &ThemeTokens,
 ) {
+    hitmap.push(bounds, HomeHitTarget::Backdrop);
     let w = bounds.width.saturating_sub(4).clamp(36, 52);
     let h = bounds.height.saturating_sub(4).clamp(10, 16);
     let rect = Rect::new(
@@ -28,6 +42,7 @@ pub fn render_transfers_popover(
         w,
         h,
     );
+    hitmap.modal_area = rect;
     let inner = render_mac_sheet_frame(f, rect, bounds, t, "Transfers   [Pause All] [Clear]");
     let mut lines = vec![Line::styled(
         format!("ACTIVE ({})", state.active_transfers.len()),
@@ -73,45 +88,67 @@ pub fn render_transfers_popover(
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-pub fn render_context_menu(f: &mut Frame<'_>, bounds: Rect, sel: usize, t: &ThemeTokens) {
-    let items = [
-        "Quick Look          Space",
-        "Open Locally        Enter",
-        "Reveal in File Explorer",
-        "Sync Now            R",
-        "Free Up Local Space",
-        "Link to Another Channel…",
-        "Copy Path           Ctrl+C",
-        "Remove from Sync…   Del",
-    ];
+pub fn render_context_menu(
+    f: &mut Frame<'_>,
+    bounds: Rect,
+    sel: usize,
+    anchor: Option<(u16, u16)>,
+    hitmap: &mut HomeHitMap,
+    t: &ThemeTokens,
+) {
+    hitmap.push(bounds, HomeHitTarget::Backdrop);
     let w = 34_u16.min(bounds.width.saturating_sub(4));
-    let h = (items.len() as u16 + 4).min(bounds.height.saturating_sub(2));
-    let rect = centered(bounds, w, h);
+    let h = (CONTEXT_MENU_ITEMS.len() as u16 + 3).min(bounds.height.saturating_sub(2));
+    let rect = match anchor {
+        Some((ax, ay)) => Rect::new(
+            ax.min(bounds.right().saturating_sub(w + 1)),
+            ay.min(bounds.bottom().saturating_sub(h + 1)),
+            w,
+            h,
+        ),
+        None => centered(bounds, w, h),
+    };
+    hitmap.modal_area = rect;
     let inner = render_mac_sheet_frame(f, rect, bounds, t, "Actions");
-    let lines: Vec<Line<'_>> = items
-        .iter()
-        .enumerate()
-        .map(|(i, lbl)| {
-            let is_sel = i == sel;
-            let danger = i == items.len() - 1;
-            let fg = if danger {
-                t.danger
-            } else if is_sel {
-                t.text
-            } else {
-                t.sub
-            };
-            let bg = if is_sel { t.active_pill_bg } else { t.surface };
-            Line::styled(format!(" {lbl}"), Style::default().fg(fg).bg(bg))
-        })
-        .collect();
-    f.render_widget(Paragraph::new(lines), inner);
+    for (i, lbl) in CONTEXT_MENU_ITEMS.iter().enumerate() {
+        let y = inner.y.saturating_add(i as u16);
+        if y >= inner.bottom() {
+            break;
+        }
+        let row_rect = Rect::new(inner.x, y, inner.width, 1);
+        let is_sel = i == sel || hitmap.is_hovered(HomeHitTarget::ContextMenuItem(i));
+        let danger = i == CONTEXT_MENU_ITEMS.len() - 1;
+        let fg = if danger {
+            t.danger
+        } else if is_sel {
+            t.text
+        } else {
+            t.sub
+        };
+        let bg = if is_sel { t.active_pill_bg } else { t.surface };
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                format!(" {lbl}"),
+                Style::default().fg(fg).bg(bg),
+            ))
+            .style(Style::default().bg(bg)),
+            row_rect,
+        );
+        hitmap.push(row_rect, HomeHitTarget::ContextMenuItem(i));
+    }
 }
 
-pub fn render_shortcuts_hud(f: &mut Frame<'_>, bounds: Rect, t: &ThemeTokens) {
+pub fn render_shortcuts_hud(
+    f: &mut Frame<'_>,
+    bounds: Rect,
+    hitmap: &mut HomeHitMap,
+    t: &ThemeTokens,
+) {
+    hitmap.push(bounds, HomeHitTarget::Backdrop);
     let w = bounds.width.saturating_sub(6).clamp(40, 62);
     let h = 11_u16.min(bounds.height.saturating_sub(2));
     let rect = centered(bounds, w, h);
+    hitmap.modal_area = rect;
     let inner = render_mac_sheet_frame(f, rect, bounds, t, "Keyboard Shortcuts");
     let lines = vec![
         Line::styled(
@@ -141,14 +178,16 @@ pub fn render_shortcuts_hud(f: &mut Frame<'_>, bounds: Rect, t: &ThemeTokens) {
 pub fn render_inspector_sheet(
     f: &mut Frame<'_>,
     bounds: Rect,
-    _state: &AppState,
     selected: Option<&FileRow>,
     tech_open: bool,
+    hitmap: &mut HomeHitMap,
     t: &ThemeTokens,
 ) {
+    hitmap.push(bounds, HomeHitTarget::Backdrop);
     let w = bounds.width.saturating_sub(6).clamp(36, 52);
     let h = 14_u16.min(bounds.height.saturating_sub(2));
     let rect = centered(bounds, w, h);
+    hitmap.modal_area = rect;
     let title = selected.map_or("Inspector", |r| r.name.as_str());
     let inner = render_mac_sheet_frame(f, rect, bounds, t, title);
     let mut lines = Vec::new();
@@ -169,6 +208,67 @@ pub fn render_inspector_sheet(
         }
     }
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+pub fn render_confirm_remove(
+    f: &mut Frame<'_>,
+    bounds: Rect,
+    binding_id: BindingId,
+    state: &AppState,
+    hitmap: &mut HomeHitMap,
+    t: &ThemeTokens,
+) {
+    hitmap.push(bounds, HomeHitTarget::Backdrop);
+    let w = bounds.width.saturating_sub(6).clamp(40, 56);
+    let h = 9_u16.min(bounds.height.saturating_sub(2));
+    let rect = centered(bounds, w, h);
+    hitmap.modal_area = rect;
+    let inner = render_mac_sheet_frame(f, rect, bounds, t, "Remove Folder from Sync?");
+    let label = state
+        .bindings
+        .iter()
+        .find(|b| b.binding.binding_id == binding_id)
+        .map_or("this folder".to_owned(), |b| {
+            crate::display_binding_root(b.binding.local_root.as_deref())
+        });
+    let rows = Layout::vertical([C::Min(2), C::Length(1)]).split(inner);
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::styled(
+                truncate_text(
+                    &format!("Stop syncing {label}?"),
+                    usize::from(rows[0].width),
+                ),
+                t.text_style(),
+            ),
+            Line::styled("Files stay safe on disk and in Telegram.", t.muted_style()),
+        ]),
+        rows[0],
+    );
+    let btns = Layout::horizontal([C::Fill(1), C::Length(10), C::Length(12)])
+        .spacing(1)
+        .split(rows[1]);
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            " Cancel ",
+            Style::default()
+                .fg(t.text)
+                .bg(t.btn_bg)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .alignment(Alignment::Center),
+        btns[1],
+    );
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            " Remove ",
+            Style::default().fg(t.danger).bg(t.keycap_bg),
+        ))
+        .alignment(Alignment::Center),
+        btns[2],
+    );
+    hitmap.push(btns[1], HomeHitTarget::ConfirmRemoveCancel);
+    hitmap.push(btns[2], HomeHitTarget::ConfirmRemoveConfirm(binding_id));
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {

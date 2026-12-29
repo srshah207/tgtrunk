@@ -235,8 +235,13 @@ fn workspace_inspector_transfers_context_menu_and_shortcuts_work() {
     );
     assert_eq!(ws.overlay, WorkspaceOverlay::ContextMenu);
     let menu = render_ws(120, 32, &state, &mut ws);
-    assert!(menu.contains("Quick Look") && menu.contains("Reveal in File Explorer"));
+    assert!(menu.contains("Quick Look") && menu.contains("Reveal in Explorer"));
 
+    let _ = workspace::handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &state,
+        &mut ws,
+    );
     let _ = workspace::handle_key(
         KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
         &state,
@@ -269,6 +274,7 @@ fn selected_file_row_has_wcag_aa_contrast_in_every_column() {
     let mut state = sample_app();
     state.file_rows[0].size = 229_008_998; // ~218.40 MiB
     let mut ws = WorkspaceState::new();
+    ws.scope = WorkspaceScope::AllFiles;
     let t = theme();
     let mut term = Terminal::new(TestBackend::new(120, 32)).expect("term");
     term.draw(|f| workspace::render(f, f.area(), &state, &mut ws, &t, 1_000 + 3 * 86_400))
@@ -313,7 +319,7 @@ fn selected_file_row_has_wcag_aa_contrast_in_every_column() {
         }
     }
 
-    // Ink+Mono theme (user's saved local.db preset) must also keep Name legible on selected row.
+    // Ink+Mono theme (user's saved local.db preset) must use Apple Blue #0066CC, NEVER stark white.
     ws.file_list_focused = true;
     let ink = ThemeTokens::from_preferences(
         &UiPreferences {
@@ -328,7 +334,7 @@ fn selected_file_row_has_wcag_aa_contrast_in_every_column() {
     let buf = term.backend().buffer();
     for x in 25..120 {
         let cell = &buf[(x, row_y)];
-        assert_eq!(cell.bg, ink.btn_bg);
+        assert_eq!(cell.bg, Color::Rgb(0x00, 0x66, 0xCC));
         if !cell.symbol().trim().is_empty() {
             assert!(wcag_contrast_ratio(cell.fg, cell.bg) >= 4.5);
         }
@@ -344,6 +350,7 @@ fn table_header_and_row_columns_share_exact_x_bounds() {
     let mut state = sample_app();
     state.file_rows[0].size = 229_008_998;
     let mut ws = WorkspaceState::new();
+    ws.scope = WorkspaceScope::AllFiles;
     let out = render_ws(120, 32, &state, &mut ws);
     let lines: Vec<&str> = out.lines().collect();
     let hdr_idx = lines
@@ -392,6 +399,7 @@ fn workspace_surfaces_use_graphite_with_single_vertical_hairline() {
 
     let state = sample_app();
     let mut ws = WorkspaceState::new();
+    ws.scope = WorkspaceScope::AllFiles;
     let t = theme();
     let mut term = Terminal::new(TestBackend::new(120, 32)).expect("term");
     term.draw(|f| workspace::render(f, f.area(), &state, &mut ws, &t, 1_100))
@@ -399,7 +407,7 @@ fn workspace_surfaces_use_graphite_with_single_vertical_hairline() {
     let buf = term.backend().buffer();
     assert_eq!(buf[(2, 1)].bg, Color::Rgb(0x1B, 0x1B, 0x1E));
     assert_eq!(buf[(2, 18)].bg, Color::Rgb(0x1B, 0x1B, 0x1E));
-    assert_eq!(buf[(2, 2)].bg, Color::Rgb(0x1E, 0x2E, 0x42));
+    assert_eq!(buf[(2, 3)].bg, Color::Rgb(0x1E, 0x2E, 0x42));
     assert_eq!(buf[(30, 10)].bg, Color::Rgb(0x23, 0x23, 0x26));
     for y in 0..32 {
         assert_eq!(buf[(24, y)].symbol(), "│");
@@ -420,9 +428,10 @@ fn workspace_topbar_and_sidebar_visible_at_row_zero() {
         row0.contains("● ● ●"),
         "row 0 missing traffic lights: {row0:?}"
     );
-    for tok in ["[+ Sync]", "[⌕]", "[◨]", "[⚙]"] {
+    for tok in ["+ Sync", "◨", "⚙"] {
         assert!(row0.contains(tok), "row 0 missing {tok}: {row0:?}");
     }
+    assert!(!row0.contains("[⚙") && !row0.contains("[◨]"));
 }
 
 #[test]

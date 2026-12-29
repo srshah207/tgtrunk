@@ -54,9 +54,9 @@ tui-input.workspace = true
 tui-qrcode.workspace = true
 tui-skeleton.workspace = true
 tui-tree-widget.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
 tgtrunk-ipc = { path = "../tgtrunk-ipc", features = ["test-support"] }
 insta.workspace = true
-zip.workspace = true

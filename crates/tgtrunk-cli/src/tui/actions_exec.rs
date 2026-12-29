@@ -41,6 +41,16 @@ pub async fn dispatch_action(
                 state.screen = ActiveScreen::Settings;
             }
             state.settings_category = cat;
+            views.mac_settings_tab = match cat {
+                SettingsCategory::Account => super::settings_macos::MacSettingsTab::Account,
+                SettingsCategory::SyncDefaults => super::settings_macos::MacSettingsTab::SyncRules,
+                SettingsCategory::Appearance => super::settings_macos::MacSettingsTab::Appearance,
+                SettingsCategory::Storage => {
+                    super::settings_macos::MacSettingsTab::StorageAndLimits
+                }
+                SettingsCategory::Technical => super::settings_macos::MacSettingsTab::TechnicalInfo,
+                SettingsCategory::Updates => super::settings_macos::MacSettingsTab::General,
+            };
             views.settings.selected_row = 0;
             if cat == SettingsCategory::Storage {
                 ctx.schedule_cache_size_refresh();
@@ -172,14 +182,91 @@ pub async fn dispatch_action(
                 let _ = tx.blocking_send(RuntimeMsg::CacheCleared(res));
             });
         }
-        Action::OpenExternal(target) => {
-            if let Err(err) = crate::open_external(&target) {
-                state.record_warning(format!("Could not open {target}: {err}"), now_unix());
+        Action::OpenSpotlight => {
+            views.spotlight_open = true;
+            views.spotlight_sel = 0;
+        }
+        Action::OpenQuickLook => super::dispatch::open_quick_look_selected(state, views),
+        Action::OpenCreateChannel => {
+            ctx.sync_channel_lists(views);
+            views.add_folder.creating_channel = true;
+            state.previous_screen = state.screen;
+            state.screen = ActiveScreen::AddFolder;
+        }
+        Action::OpenSyncSettings(_bid) => {
+            state.previous_screen = state.screen;
+            state.screen = ActiveScreen::Settings;
+            views.mac_settings_tab = super::settings_macos::MacSettingsTab::SyncRules;
+        }
+        Action::CopyPath(path) => {
+            use rat_widget::text::clipboard::Clipboard;
+            let clip = rat_widget::text::clipboard::global_clipboard();
+            match clip.set_string(&path) {
+                Ok(()) => {
+                    views.workspace.toasts.push(
+                        "Copied path to clipboard",
+                        super::toast::ToastTone::Ok,
+                        std::time::Instant::now(),
+                    );
+                }
+                Err(e) => {
+                    state.record_warning(format!("Copy failed: {e}"), now_unix());
+                }
             }
+        }
+        Action::RevealExternal(target) => {
+            let tx = ctx.msg_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(err) = reveal_in_explorer(&target) {
+                    let _ = tx
+                        .blocking_send(RuntimeMsg::TaskErr(format!("Couldn't reveal file: {err}")));
+                }
+            });
+        }
+        Action::OpenExternal(target) => {
+            let tx = ctx.msg_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(err) = crate::open_external(&target) {
+                    let _ =
+                        tx.blocking_send(RuntimeMsg::TaskErr(format!("Couldn't open file: {err}")));
+                }
+            });
         }
         Action::SignOut => handle_sign_out(state, views, ctx).await,
         Action::Notice(msg) => state.record_notice(msg, now_unix()),
         Action::Warning(msg) => state.record_warning(msg, now_unix()),
+    }
+}
+
+fn reveal_in_explorer(target: &str) -> std::io::Result<()> {
+    let path = std::path::Path::new(target);
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-R", target])
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dir = path.parent().unwrap_or(path);
+        open::that_detached(dir).map_err(std::io::Error::other)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        // M4+: mobile file reveal handled by native container.
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "reveal unavailable on this OS",
+        ))
     }
 }
 

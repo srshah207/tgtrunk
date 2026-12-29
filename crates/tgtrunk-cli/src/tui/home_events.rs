@@ -1,0 +1,354 @@
+//! GOAL: Complete keyboard + mouse routing for Home Workspace via `HomeHitMap` and `MouseFlags`.
+//! FLOW: `MouseEvent` / `KeyEvent` -> Hit-test `ws.hitmap` -> Mutate `WorkspaceState` or emit `Action`.
+//! INVARIANT: Every button/pill/row/header shares exact hitboxes with render; zero duplicate rect math.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+use super::actions::Action;
+use super::home_hitmap::HomeHitTarget;
+use super::state::{ActiveScreen, AppState, FileRow, FileStatusKind, SettingsCategory};
+use super::workspace::{WorkspaceOverlay, WorkspaceScope, WorkspaceState};
+use super::workspace_overlays::CONTEXT_MENU_ITEMS;
+
+pub fn handle_key(key: KeyEvent, state: &AppState, ws: &mut WorkspaceState) -> Option<Action> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ws.overlay == WorkspaceOverlay::ContextMenu {
+        return handle_context_menu_key(key, state, ws);
+    }
+    match key.code {
+        KeyCode::Esc if ws.overlay != WorkspaceOverlay::None => {
+            ws.overlay = WorkspaceOverlay::None;
+            None
+        }
+        KeyCode::Char('b') if ctrl => {
+            ws.sidebar_open = !ws.sidebar_open;
+            None
+        }
+        KeyCode::Char('i') if ctrl => {
+            toggle_inspector(ws);
+            None
+        }
+        KeyCode::Char('t') if ctrl => {
+            ws.overlay = if ws.overlay == WorkspaceOverlay::Transfers {
+                WorkspaceOverlay::None
+            } else {
+                WorkspaceOverlay::Transfers
+            };
+            None
+        }
+        KeyCode::Char(',') if ctrl => Some(Action::OpenSettings(SettingsCategory::Updates)),
+        KeyCode::Char('m') | KeyCode::Char('.') if !ctrl => {
+            ws.menu_idx = 0;
+            ws.menu_anchor = None;
+            ws.menu_target_row = Some(ws.selected_row);
+            ws.menu_target_binding = None;
+            ws.overlay = WorkspaceOverlay::ContextMenu;
+            None
+        }
+        KeyCode::Char('?') if !ctrl => {
+            ws.overlay = if ws.overlay == WorkspaceOverlay::Shortcuts {
+                WorkspaceOverlay::None
+            } else {
+                WorkspaceOverlay::Shortcuts
+            };
+            None
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') if !ctrl => Some(Action::TriggerSyncAll),
+        KeyCode::Char('a') if !ctrl => Some(Action::Navigate(ActiveScreen::AddFolder)),
+        KeyCode::Char('o') if ctrl => {
+            let rows = ws.filtered_files(state);
+            rows.get(ws.selected_row)
+                .map(|r| Action::RevealExternal(full_row_path(r)))
+        }
+        KeyCode::Down | KeyCode::Char('j') if !ctrl => {
+            let len = ws.filtered_files(state).len();
+            if len > 0 {
+                ws.selected_row = (ws.selected_row + 1).min(len - 1);
+            }
+            None
+        }
+        KeyCode::Up | KeyCode::Char('k') if !ctrl => {
+            ws.selected_row = ws.selected_row.saturating_sub(1);
+            None
+        }
+        KeyCode::Enter if !ctrl => {
+            let rows = ws.filtered_files(state);
+            rows.get(ws.selected_row).map(open_or_fetch_row)
+        }
+        _ => None,
+    }
+}
+
+pub fn handle_mouse(
+    mouse: MouseEvent,
+    state: &AppState,
+    ws: &mut WorkspaceState,
+) -> Option<Action> {
+    let target = ws.hitmap.hit_test(mouse.column, mouse.row);
+    match mouse.kind {
+        MouseEventKind::Moved => {
+            ws.hitmap.hovered = target;
+            ws.hovered_row = match target {
+                Some(HomeHitTarget::FileRow(idx)) => Some(idx),
+                _ => None,
+            };
+            None
+        }
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            handle_scroll(mouse, state, ws);
+            None
+        }
+        MouseEventKind::Down(MouseButton::Right) => {
+            handle_right_click(mouse, target, ws);
+            None
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            if let Some(HomeHitTarget::FileRow(idx)) = target
+                && let Some(rect) = ws.hitmap.rect_of(HomeHitTarget::FileRow(idx))
+                && ws.row_click.doubleclick(rect, &mouse)
+            {
+                let rows = ws.filtered_files(state);
+                return rows.get(idx).map(open_or_fetch_row);
+            }
+            None
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if let Some(HomeHitTarget::FileRow(idx)) = target
+                && let Some(rect) = ws.hitmap.rect_of(HomeHitTarget::FileRow(idx))
+            {
+                if ws.selected_row != idx {
+                    ws.row_click.clear_doubleclick();
+                    ws.selected_row = idx;
+                }
+                ws.file_list_focused = true;
+                let _ = ws.row_click.doubleclick(rect, &mouse);
+                return None;
+            }
+            ws.row_click.clear_doubleclick();
+            handle_left_click(target?, state, ws)
+        }
+        _ => None,
+    }
+}
+
+fn handle_left_click(
+    target: HomeHitTarget,
+    state: &AppState,
+    ws: &mut WorkspaceState,
+) -> Option<Action> {
+    match target {
+        HomeHitTarget::QuitDot => Some(Action::Quit),
+        HomeHitTarget::NavBack => {
+            ws.go_back();
+            None
+        }
+        HomeHitTarget::NavForward => {
+            ws.go_forward();
+            None
+        }
+        HomeHitTarget::SearchPill => Some(Action::OpenSpotlight),
+        HomeHitTarget::AddSyncBtn
+        | HomeHitTarget::SidebarAddFolder
+        | HomeHitTarget::OverviewAddFolder => Some(Action::Navigate(ActiveScreen::AddFolder)),
+        HomeHitTarget::SidebarAddChannel => Some(Action::OpenCreateChannel),
+        HomeHitTarget::TransfersBtn => {
+            ws.overlay = if ws.overlay == WorkspaceOverlay::Transfers {
+                WorkspaceOverlay::None
+            } else {
+                WorkspaceOverlay::Transfers
+            };
+            None
+        }
+        HomeHitTarget::InspectorBtn => {
+            toggle_inspector(ws);
+            None
+        }
+        HomeHitTarget::SettingsBtn => Some(Action::OpenSettings(SettingsCategory::Updates)),
+        HomeHitTarget::SidebarScope(scope) => {
+            ws.overlay = WorkspaceOverlay::None;
+            ws.push_scope(scope);
+            None
+        }
+        HomeHitTarget::OverviewViewAll => {
+            ws.push_scope(WorkspaceScope::AllFiles);
+            None
+        }
+        HomeHitTarget::FolderCard(bid) => {
+            ws.push_scope(WorkspaceScope::Folder(bid));
+            None
+        }
+        HomeHitTarget::FolderOpen(bid) => state
+            .bindings
+            .iter()
+            .find(|b| b.binding.binding_id == bid)
+            .map(|b| {
+                Action::OpenExternal(crate::display_binding_root(b.binding.local_root.as_deref()))
+            }),
+        HomeHitTarget::FolderSync(bid) => Some(Action::TriggerSyncBinding(bid)),
+        HomeHitTarget::FolderSettings(bid) => Some(Action::OpenSyncSettings(bid)),
+        HomeHitTarget::SortHeader(col) => {
+            ws.toggle_sort(col);
+            None
+        }
+        HomeHitTarget::FileRow(_) => None,
+        HomeHitTarget::OfflineRetry => Some(Action::TriggerSyncAll),
+        HomeHitTarget::InspectorClose => {
+            ws.inspector_open = false;
+            if ws.overlay == WorkspaceOverlay::InspectorSheet {
+                ws.overlay = WorkspaceOverlay::None;
+            }
+            None
+        }
+        HomeHitTarget::InspectorTechToggle => {
+            ws.technical_expanded = !ws.technical_expanded;
+            None
+        }
+        HomeHitTarget::Backdrop => {
+            ws.overlay = WorkspaceOverlay::None;
+            None
+        }
+        HomeHitTarget::ContextMenuItem(idx) => {
+            ws.overlay = WorkspaceOverlay::None;
+            execute_context_item(idx, state, ws)
+        }
+        HomeHitTarget::ConfirmRemoveCancel => {
+            ws.overlay = WorkspaceOverlay::None;
+            None
+        }
+        HomeHitTarget::ConfirmRemoveConfirm(bid) => {
+            ws.overlay = WorkspaceOverlay::None;
+            Some(Action::ConfirmRemoveBinding(bid))
+        }
+    }
+}
+
+fn handle_right_click(mouse: MouseEvent, target: Option<HomeHitTarget>, ws: &mut WorkspaceState) {
+    match target {
+        Some(HomeHitTarget::FileRow(idx)) => {
+            ws.selected_row = idx;
+            ws.menu_idx = 0;
+            ws.menu_anchor = Some((mouse.column, mouse.row));
+            ws.menu_target_row = Some(idx);
+            ws.menu_target_binding = None;
+            ws.overlay = WorkspaceOverlay::ContextMenu;
+        }
+        Some(HomeHitTarget::SidebarScope(WorkspaceScope::Folder(bid)))
+        | Some(HomeHitTarget::FolderCard(bid)) => {
+            ws.menu_idx = 0;
+            ws.menu_anchor = Some((mouse.column, mouse.row));
+            ws.menu_target_row = None;
+            ws.menu_target_binding = Some(bid);
+            ws.overlay = WorkspaceOverlay::ContextMenu;
+        }
+        _ => {}
+    }
+}
+
+fn handle_scroll(mouse: MouseEvent, state: &AppState, ws: &mut WorkspaceState) {
+    let pos = (mouse.column, mouse.row).into();
+    let down = matches!(mouse.kind, MouseEventKind::ScrollDown);
+    if ws.hitmap.sidebar_area.contains(pos) {
+        if down {
+            ws.sidebar_scroll = ws.sidebar_scroll.saturating_add(1);
+        } else {
+            ws.sidebar_scroll = ws.sidebar_scroll.saturating_sub(1);
+        }
+    } else if ws.scope == WorkspaceScope::Home {
+        if down {
+            ws.overview_scroll = ws.overview_scroll.saturating_add(2).min(20);
+        } else {
+            ws.overview_scroll = ws.overview_scroll.saturating_sub(2);
+        }
+    } else {
+        let len = ws.filtered_files(state).len();
+        if len > 0 {
+            if down {
+                ws.selected_row = (ws.selected_row + 1).min(len - 1);
+            } else {
+                ws.selected_row = ws.selected_row.saturating_sub(1);
+            }
+        }
+    }
+}
+
+fn handle_context_menu_key(
+    key: KeyEvent,
+    state: &AppState,
+    ws: &mut WorkspaceState,
+) -> Option<Action> {
+    let n = CONTEXT_MENU_ITEMS.len();
+    match key.code {
+        KeyCode::Esc => {
+            ws.overlay = WorkspaceOverlay::None;
+            None
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            ws.menu_idx = (ws.menu_idx + 1) % n;
+            None
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            ws.menu_idx = (ws.menu_idx + n - 1) % n;
+            None
+        }
+        KeyCode::Enter => {
+            let idx = ws.menu_idx;
+            ws.overlay = WorkspaceOverlay::None;
+            execute_context_item(idx, state, ws)
+        }
+        _ => None,
+    }
+}
+
+fn execute_context_item(idx: usize, state: &AppState, ws: &mut WorkspaceState) -> Option<Action> {
+    let rows = ws.filtered_files(state);
+    let row = ws
+        .menu_target_row
+        .or(Some(ws.selected_row))
+        .and_then(|i| rows.get(i));
+    let bid = ws.menu_target_binding.or_else(|| row.map(|r| r.binding_id));
+    match idx {
+        0 => Some(Action::OpenQuickLook),
+        1 => row.map(open_or_fetch_row),
+        2 => row.map(|r| Action::RevealExternal(full_row_path(r))),
+        3 => bid
+            .map(Action::TriggerSyncBinding)
+            .or(Some(Action::TriggerSyncAll)),
+        4 => row.map(|r| Action::CopyPath(full_row_path(r))),
+        5 => bid.map(Action::OpenSyncSettings),
+        6 => {
+            if let Some(target_bid) = bid {
+                ws.overlay = WorkspaceOverlay::ConfirmRemove(target_bid);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn toggle_inspector(ws: &mut WorkspaceState) {
+    // Narrow stages show the Inspector as a floating sheet instead of squeezing the file table.
+    if ws.last_stage_width > 0 && ws.last_stage_width < 82 {
+        ws.overlay = if ws.overlay == WorkspaceOverlay::InspectorSheet {
+            WorkspaceOverlay::None
+        } else {
+            WorkspaceOverlay::InspectorSheet
+        };
+    } else {
+        ws.inspector_open = !ws.inspector_open;
+    }
+}
+
+fn full_row_path(row: &FileRow) -> String {
+    crate::display_path(&row.local_root.join(row.rel_path.as_str()))
+}
+
+pub fn open_or_fetch_row(row: &FileRow) -> Action {
+    if row.status == FileStatusKind::Cloud {
+        Action::FetchNode {
+            binding_id: row.binding_id,
+            node_id: row.node_id,
+        }
+    } else {
+        Action::OpenExternal(full_row_path(row))
+    }
+}
