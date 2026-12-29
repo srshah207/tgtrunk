@@ -90,6 +90,8 @@ pub trait MetadataStore: Send + Sync {
     fn export_snapshot(&self) -> Result<Vec<u8>, TgTrunkError>;
     fn export_delta_since(&self, vv_bytes: &[u8]) -> Result<Vec<u8>, TgTrunkError>;
     fn version_vector(&self) -> Vec<u8>;
+    fn vv_strictly_dominates(&self, newer_vv: &[u8], older_vv: &[u8])
+    -> Result<bool, TgTrunkError>;
     fn import_bytes(&self, bytes: &[u8]) -> Result<(), TgTrunkError>;
     fn upsert_dir(&self, rel_path: &RelPath) -> Result<NodeId, TgTrunkError>;
     fn upsert_file(&self, entry: &FileEntry) -> Result<NodeId, TgTrunkError>;

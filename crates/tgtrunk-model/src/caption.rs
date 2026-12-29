@@ -1,5 +1,7 @@
 //! Versioned human-readable Telegram caption codecs (`CaptionV1`, `SnapshotCaptionV1`).
 
+use serde::{Deserialize, Serialize};
+
 use crate::types::{DeviceId, MessageId, NodeId, RelPath, Sha256Hex};
 
 /// Telegram's non-Premium caption length cap (UTF-8 characters).
@@ -20,6 +22,11 @@ pub struct CaptionV1 {
 const CAPTION_HEADER: &str = "tgtrunk: 1";
 const SNAPSHOT_HEADER: &str = "tgtrunk-snapshot: 1";
 const PATH_LINE_PREFIX: &str = "\npath: ";
+
+/// Kind discriminator embedded in immutable epoch snapshot JSON captions.
+pub const IMMUTABLE_SNAPSHOT_KIND: &str = "snapshot";
+const IMMUTABLE_SNAPSHOT_PREFIX: &str = "snapshot-";
+const IMMUTABLE_SNAPSHOT_SUFFIX: &str = ".loro";
 
 fn parse_versioned_kv<'a>(
     raw: &'a str,
@@ -127,6 +134,58 @@ impl SnapshotCaptionV1 {
     }
 }
 
+/// JSON caption for conflict-free immutable `snapshot-<epoch>-<dev8>.loro` messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImmutableSnapshotCaption {
+    pub v: u32,
+    pub kind: String,
+    pub base_max_msg_id: MessageId,
+    pub vv_sha256: Sha256Hex,
+    #[serde(rename = "device")]
+    pub device_id: DeviceId,
+    #[serde(rename = "created")]
+    pub created_unix: i64,
+}
+
+impl ImmutableSnapshotCaption {
+    /// Encodes as compact JSON within Telegram's 1,024-char caption cap.
+    pub fn encode(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Parses only `{ "v": 1, "kind": "snapshot", ... }`; rejects other versions/kinds.
+    pub fn decode(raw: &str) -> Option<Self> {
+        let parsed: Self = serde_json::from_str(raw.trim()).ok()?;
+        (parsed.v == 1 && parsed.kind == IMMUTABLE_SNAPSHOT_KIND).then_some(parsed)
+    }
+}
+
+/// Formats an immutable snapshot filename using epoch seconds and 8-char device prefix.
+pub fn format_immutable_snapshot_name(epoch_unix: i64, device_id: DeviceId) -> String {
+    let dev = device_id.to_string();
+    format!(
+        "{IMMUTABLE_SNAPSHOT_PREFIX}{epoch_unix}-{}{IMMUTABLE_SNAPSHOT_SUFFIX}",
+        &dev[..8]
+    )
+}
+
+/// Returns `true` for `snapshot-<digits>-<hex>.loro` (excludes legacy `snapshot.loro`).
+pub fn is_immutable_snapshot_filename(name: &str) -> bool {
+    let Some(mid) = name
+        .strip_prefix(IMMUTABLE_SNAPSHOT_PREFIX)
+        .and_then(|s| s.strip_suffix(IMMUTABLE_SNAPSHOT_SUFFIX))
+    else {
+        return false;
+    };
+    let Some((epoch, dev)) = mid.split_once('-') else {
+        return false;
+    };
+    !epoch.is_empty()
+        && epoch.bytes().all(|b| b.is_ascii_digit())
+        && dev.len() >= 8
+        && dev.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[cfg(test)]
 mod tests {
     use uuid::Uuid;
@@ -201,5 +260,36 @@ mod tests {
         let encoded = caption.encode();
         assert!(encoded.starts_with("tgtrunk-snapshot: 1\n"));
         assert_eq!(SnapshotCaptionV1::decode(&encoded), Some(caption));
+    }
+
+    #[test]
+    fn immutable_snapshot_caption_round_trips_and_validates_filename() {
+        let dev = DeviceId::from_uuid(Uuid::from_u128(0xdead_beef));
+        let vv_sha = Sha256Hex::parse(&"f".repeat(64)).expect("sha");
+        let cap = ImmutableSnapshotCaption {
+            v: 1,
+            kind: IMMUTABLE_SNAPSHOT_KIND.to_owned(),
+            base_max_msg_id: MessageId::new(42),
+            vv_sha256: vv_sha,
+            device_id: dev,
+            created_unix: 1_766_780_500,
+        };
+        let encoded = cap.encode().expect("encode json");
+        assert!(encoded.chars().count() <= CAPTION_MAX_CHARS);
+        assert_eq!(ImmutableSnapshotCaption::decode(&encoded), Some(cap));
+        assert_eq!(
+            ImmutableSnapshotCaption::decode(r#"{"v":2,"kind":"snapshot"}"#),
+            None
+        );
+        assert_eq!(
+            ImmutableSnapshotCaption::decode(r#"{"v":1,"kind":"delta"}"#),
+            None
+        );
+        assert_eq!(ImmutableSnapshotCaption::decode("not json"), None);
+
+        let name = format_immutable_snapshot_name(1_766_780_500, dev);
+        assert!(is_immutable_snapshot_filename(&name));
+        assert!(!is_immutable_snapshot_filename("snapshot.loro"));
+        assert!(!is_immutable_snapshot_filename("delta-12345678-1.loro"));
     }
 }

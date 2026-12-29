@@ -80,6 +80,16 @@ impl MetadataStore for LoroMetadataStore {
             .unwrap_or_default()
     }
 
+    fn vv_strictly_dominates(
+        &self,
+        newer_vv: &[u8],
+        older_vv: &[u8],
+    ) -> Result<bool, TgTrunkError> {
+        let newer = VersionVector::decode(newer_vv).map_err(meta_err)?;
+        let older = VersionVector::decode(older_vv).map_err(meta_err)?;
+        Ok(newer.partial_cmp(&older) == Some(std::cmp::Ordering::Greater))
+    }
+
     fn import_bytes(&self, bytes: &[u8]) -> Result<(), TgTrunkError> {
         let mut state = self.lock_state()?;
         state.doc.import(bytes).map_err(meta_err)?;

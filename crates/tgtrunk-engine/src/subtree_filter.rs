@@ -99,6 +99,14 @@ impl<M: MetadataStore + ?Sized> MetadataStore for SubtreeMetadataStore<M> {
         self.inner.version_vector()
     }
 
+    fn vv_strictly_dominates(
+        &self,
+        newer_vv: &[u8],
+        older_vv: &[u8],
+    ) -> Result<bool, TgTrunkError> {
+        self.inner.vv_strictly_dominates(newer_vv, older_vv)
+    }
+
     fn import_bytes(&self, bytes: &[u8]) -> Result<(), TgTrunkError> {
         self.inner.import_bytes(bytes)
     }
@@ -302,6 +310,13 @@ mod tests {
             }
             fn version_vector(&self) -> Vec<u8> {
                 Vec::new()
+            }
+            fn vv_strictly_dominates(
+                &self,
+                _newer_vv: &[u8],
+                _older_vv: &[u8],
+            ) -> Result<bool, TgTrunkError> {
+                Ok(false)
             }
             fn import_bytes(&self, _bytes: &[u8]) -> Result<(), TgTrunkError> {
                 Ok(())

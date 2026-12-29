@@ -9,9 +9,10 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use tgtrunk_model::{
     AppState, CaptionV1, ChannelId, Clock, DeletePolicy, DeviceId, FileEntry, FileSystem,
-    LocalStore, MessageId, MetadataStore, NodeId, QueueJobId, QueueJobKind, RelPath, RemoteMessage,
-    RemoteUpdate, Sha256Hex, SnapshotCaptionV1, SyncEvent, SyncMode, SyncSide, TgTrunkError,
-    TransferProgress, Transport, TreeSnapshot,
+    IMMUTABLE_SNAPSHOT_KIND, ImmutableSnapshotCaption, LocalStore, MessageId, MetadataStore,
+    NodeId, QueueJobId, QueueJobKind, RelPath, RemoteMessage, RemoteUpdate, Sha256Hex, SyncEvent,
+    SyncMode, SyncSide, TgTrunkError, TransferProgress, Transport, TreeSnapshot,
+    format_immutable_snapshot_name,
 };
 use tgtrunk_sync::{
     LocalFileInput, LocalState, MAX_FILE_BYTES_FREE, MAX_FILE_BYTES_PREMIUM, PlanOptions,
@@ -22,10 +23,12 @@ use tokio::task::JoinSet;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
+use crate::snapshot_protocol::{
+    classify_snapshot_message, hash_version_vector, plan_recovery_messages,
+};
 use crate::subtree_filter::SubtreeFilter;
 
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-const SNAPSHOT_FILE_NAME: &str = "snapshot.loro";
 pub(crate) const SNAPSHOT_HEADER: &str = "tgtrunk-snapshot: 1";
 const DELTA_HEADER: &str = "tgtrunk-delta: 1";
 const DELTA_HEADER_LINE: &str = "tgtrunk-delta: 1\n";
@@ -115,6 +118,7 @@ pub(crate) struct ChannelRuntimeState {
     pub(crate) index_unavailable: bool,
     pub(crate) meta_unsent: bool,
     pub(crate) cached_snapshot: Option<CachedSnapshot>,
+    pub(crate) imported_snapshot_ids: HashSet<MessageId>,
     pub(crate) dirty_uploads_since_checkpoint: usize,
     pub(crate) checkpoint_dirty: bool,
     pub(crate) last_checkpoint_flush_request: Option<Instant>,
@@ -128,6 +132,7 @@ impl ChannelRuntimeState {
             index_unavailable: false,
             meta_unsent: false,
             cached_snapshot: None,
+            imported_snapshot_ids: HashSet::new(),
             dirty_uploads_since_checkpoint: 0,
             checkpoint_dirty: false,
             last_checkpoint_flush_request: None,
@@ -1160,105 +1165,117 @@ where
         state: &AppState,
     ) -> Result<ReplayOutcome, TgTrunkError> {
         let pinned = self.transport.get_pinned_message(channel_id).await?;
-        let (pinned_msg_id, last_snapshot_edit_date, replay_after_msg_id) = match pinned {
-            None => {
-                self.channel_runtime.lock_state()?.cached_snapshot = None;
-                if state.checkpoint_msg_id.is_some() {
-                    return Ok(ReplayOutcome::IndexUnavailable {
-                        reason: "pinned snapshot.loro is missing from channel; deletes paused"
-                            .to_owned(),
-                    });
+        let (cache_hit, cached_high_water) = match pinned.as_ref() {
+            Some(msg) => match msg.remote_file_id.as_deref() {
+                Some(remote_file_id) => {
+                    let rt = self.channel_runtime.lock_state()?;
+                    (
+                        rt.cached_snapshot
+                            .as_ref()
+                            .is_some_and(|cached| cached.matches(msg, remote_file_id)),
+                        rt.replayed_high_water,
+                    )
                 }
-                (None, 0, MessageId::new(0))
-            }
-            Some(msg) => {
-                let raw_caption = msg.caption.as_deref().unwrap_or("");
-                let looks_like_snapshot = raw_caption.starts_with(SNAPSHOT_HEADER);
-                let Some(snap_caption) = SnapshotCaptionV1::decode(raw_caption) else {
-                    if state.checkpoint_msg_id.is_some() || looks_like_snapshot {
+                None => {
+                    if classify_snapshot_message(msg).is_some() || state.checkpoint_msg_id.is_some()
+                    {
                         return Ok(ReplayOutcome::IndexUnavailable {
-                            reason: "pinned snapshot.loro caption is invalid; deletes paused"
+                            reason: "pinned snapshot has no downloadable file_id; deletes paused"
                                 .to_owned(),
                         });
                     }
-                    // Ignore an unrelated pinned message only on an uninitialized channel.
-                    return self
-                        .replay_deltas_after(channel_id, None, 0, MessageId::new(0))
-                        .await;
-                };
-                let Some(remote_file_id) = msg.remote_file_id.as_deref() else {
-                    return Ok(ReplayOutcome::IndexUnavailable {
-                        reason: "pinned snapshot.loro has no downloadable file_id; deletes paused"
-                            .to_owned(),
-                    });
-                };
-                // Skip re-downloading unchanged snapshots; write_snapshot_checkpoint leaves cache stale for 1x read-back.
-                let cache_hit = self
-                    .channel_runtime
-                    .lock_state()?
-                    .cached_snapshot
-                    .as_ref()
-                    .is_some_and(|cached| cached.matches(&msg, remote_file_id));
-                if !cache_hit {
-                    let bytes = match read_and_remove_staged(
-                        self.transport.as_ref(),
-                        remote_file_id,
-                    )
-                    .await
-                    {
-                        Ok(bytes) => bytes,
-                        Err(err) => {
-                            return Ok(ReplayOutcome::IndexUnavailable {
-                                reason: format!(
-                                    "failed to download pinned snapshot.loro ({err}); deletes paused"
-                                ),
-                            });
-                        }
-                    };
-                    if let Err(err) = self.meta.import_bytes(&bytes) {
-                        return Ok(ReplayOutcome::IndexUnavailable {
-                            reason: format!(
-                                "failed to decode pinned snapshot.loro ({err}); deletes paused"
-                            ),
-                        });
-                    }
-                    self.channel_runtime.lock_state()?.cached_snapshot = Some(CachedSnapshot {
-                        msg_id: msg.msg_id,
-                        remote_file_id: remote_file_id.to_owned(),
-                        edit_date: msg.edit_date,
-                    });
+                    (false, MessageId::new(0))
                 }
-                (
-                    Some(msg.msg_id),
-                    msg.edit_date,
-                    snap_caption.checkpoint_msg_id,
-                )
-            }
+            },
+            None => (false, MessageId::new(0)),
         };
 
-        self.replay_deltas_after(
-            channel_id,
-            pinned_msg_id,
-            last_snapshot_edit_date,
-            replay_after_msg_id,
-        )
-        .await
-    }
+        if cache_hit {
+            let newer = self
+                .transport
+                .list_messages_after(channel_id, cached_high_water)
+                .await?;
+            let has_new_meta = newer
+                .iter()
+                .any(|m| is_delta_message(m) || classify_snapshot_message(m).is_some());
+            if !has_new_meta {
+                return Ok(ReplayOutcome::Ready {
+                    pinned_msg_id: pinned.as_ref().map(|m| m.msg_id),
+                    last_snapshot_edit_date: pinned.as_ref().map_or(0, |m| m.edit_date),
+                    replayed_high_water: cached_high_water,
+                });
+            }
+        }
 
-    async fn replay_deltas_after(
-        &self,
-        channel_id: ChannelId,
-        pinned_msg_id: Option<MessageId>,
-        last_snapshot_edit_date: i64,
-        after_msg_id: MessageId,
-    ) -> Result<ReplayOutcome, TgTrunkError> {
-        let mut high_water = after_msg_id;
-        let messages = self
+        if pinned.is_none() && state.checkpoint_msg_id.is_some() {
+            self.channel_runtime.lock_state()?.cached_snapshot = None;
+            return Ok(ReplayOutcome::IndexUnavailable {
+                reason: "pinned snapshot.loro is missing from channel; deletes paused".to_owned(),
+            });
+        }
+        if let Some(msg) = pinned.as_ref() {
+            let raw_caption = msg.caption.as_deref().unwrap_or("");
+            let looks_like_snapshot = raw_caption.starts_with(SNAPSHOT_HEADER)
+                || raw_caption.trim_start().starts_with('{');
+            if classify_snapshot_message(msg).is_none()
+                && (state.checkpoint_msg_id.is_some() || looks_like_snapshot)
+            {
+                return Ok(ReplayOutcome::IndexUnavailable {
+                    reason: "pinned snapshot.loro caption is invalid; deletes paused".to_owned(),
+                });
+            }
+        }
+
+        let history = self
             .transport
-            .list_messages_after(channel_id, after_msg_id)
+            .list_messages_after(channel_id, MessageId::new(0))
             .await?;
-        for msg in messages {
-            if !is_delta_message(&msg) {
+        let (selected_snaps, replay_after) = plan_recovery_messages(pinned.as_ref(), &history);
+
+        let mut high_water = replay_after;
+        for (msg, desc) in &selected_snaps {
+            if msg.msg_id > high_water {
+                high_water = msg.msg_id;
+            }
+            let already_imported = desc.is_immutable
+                && self
+                    .channel_runtime
+                    .lock_state()?
+                    .imported_snapshot_ids
+                    .contains(&msg.msg_id);
+            if already_imported {
+                continue;
+            }
+            let Some(remote_file_id) = msg.remote_file_id.as_deref() else {
+                return Ok(ReplayOutcome::IndexUnavailable {
+                    reason: "snapshot message has no downloadable file_id; deletes paused"
+                        .to_owned(),
+                });
+            };
+            let bytes = match read_and_remove_staged(self.transport.as_ref(), remote_file_id).await
+            {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    return Ok(ReplayOutcome::IndexUnavailable {
+                        reason: format!("failed to download snapshot ({err}); deletes paused"),
+                    });
+                }
+            };
+            if let Err(err) = self.meta.import_bytes(&bytes) {
+                return Ok(ReplayOutcome::IndexUnavailable {
+                    reason: format!("failed to decode snapshot ({err}); deletes paused"),
+                });
+            }
+            if desc.is_immutable {
+                self.channel_runtime
+                    .lock_state()?
+                    .imported_snapshot_ids
+                    .insert(msg.msg_id);
+            }
+        }
+
+        for msg in &history {
+            if msg.msg_id <= replay_after || !is_delta_message(msg) {
                 continue;
             }
             let Some(remote_file_id) = msg.remote_file_id.as_deref() else {
@@ -1273,9 +1290,23 @@ where
                 high_water = msg.msg_id;
             }
         }
+
+        let cache_msg = pinned
+            .as_ref()
+            .filter(|m| classify_snapshot_message(m).is_some())
+            .or_else(|| selected_snaps.first().map(|(m, _)| *m));
+        if let Some(msg) = cache_msg
+            && let Some(remote_file_id) = msg.remote_file_id.as_deref()
+        {
+            self.channel_runtime.lock_state()?.cached_snapshot = Some(CachedSnapshot {
+                msg_id: msg.msg_id,
+                remote_file_id: remote_file_id.to_owned(),
+                edit_date: msg.edit_date,
+            });
+        }
         Ok(ReplayOutcome::Ready {
-            pinned_msg_id,
-            last_snapshot_edit_date,
+            pinned_msg_id: cache_msg.map(|m| m.msg_id),
+            last_snapshot_edit_date: cache_msg.map_or(0, |m| m.edit_date),
             replayed_high_water: high_water,
         })
     }
@@ -2289,42 +2320,34 @@ where
         replayed_high_water: MessageId,
     ) -> Result<(), TgTrunkError> {
         let snapshot_bytes = self.meta.export_snapshot()?;
-        // Use the pre-mutation replayed high-water mark so concurrent peer deltas stay > checkpoint.
-        let caption = SnapshotCaptionV1 {
-            checkpoint_msg_id: replayed_high_water,
+        let vv = self.meta.version_vector();
+        let now = self.clock.now_unix();
+        // Publish immutable epoch snapshots instead of editing in place so concurrent peers never lose ops.
+        let file_name = format_immutable_snapshot_name(now, state.device_id);
+        let caption = ImmutableSnapshotCaption {
+            v: 1,
+            kind: IMMUTABLE_SNAPSHOT_KIND.to_owned(),
+            base_max_msg_id: replayed_high_water,
+            vv_sha256: hash_version_vector(&vv),
             device_id: state.device_id,
-            created_unix: self.clock.now_unix(),
+            created_unix: now,
         }
-        .encode();
-        let snap_msg = match *pinned_msg_id {
-            Some(existing_id) => {
-                self.transport
-                    .edit_message_media_bytes(
-                        channel_id,
-                        existing_id,
-                        &snapshot_bytes,
-                        SNAPSHOT_FILE_NAME,
-                        &caption,
-                    )
-                    .await?
-            }
-            None => {
-                let uploaded = self
-                    .transport
-                    .upload_bytes(channel_id, &snapshot_bytes, SNAPSHOT_FILE_NAME, &caption)
-                    .await?;
-                self.transport
-                    .pin_message(channel_id, uploaded.msg_id)
-                    .await?;
-                uploaded
-            }
-        };
+        .encode()
+        .map_err(|err| TgTrunkError::Metadata(format!("snapshot caption encode failed: {err}")))?;
+        let snap_msg = self
+            .transport
+            .upload_bytes(channel_id, &snapshot_bytes, &file_name, &caption)
+            .await?;
+        // Pin strictly as an advisory fast-path read hint; recovery merges latest 3 snapshots.
+        self.transport
+            .pin_message(channel_id, snap_msg.msg_id)
+            .await?;
 
         *pinned_msg_id = Some(snap_msg.msg_id);
         *last_snapshot_edit_date = snap_msg.edit_date;
         state.checkpoint_msg_id = Some(snap_msg.msg_id);
         state.last_snapshot_edit_date = snap_msg.edit_date;
-        state.last_loro_vv = Some(self.meta.version_vector());
+        state.last_loro_vv = Some(vv);
 
         {
             let mut channel = self.channel_runtime.lock_state()?;

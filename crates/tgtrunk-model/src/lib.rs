@@ -7,7 +7,10 @@ pub mod mount_types;
 pub mod ports;
 pub mod types;
 
-pub use caption::{CAPTION_MAX_CHARS, CaptionV1, SnapshotCaptionV1};
+pub use caption::{
+    CAPTION_MAX_CHARS, CaptionV1, IMMUTABLE_SNAPSHOT_KIND, ImmutableSnapshotCaption,
+    SnapshotCaptionV1, format_immutable_snapshot_name, is_immutable_snapshot_filename,
+};
 pub use daemon_types::{
     BindingDraft, CachedFileEntry, CachedFilePage, DaemonAuthStep, DaemonCommand, DaemonEvent,
     DaemonHandshake, DaemonHealth, DaemonProtocolVersion, DaemonResponse, DaemonStatus,

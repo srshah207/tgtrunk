@@ -10,6 +10,8 @@ publish = false
 workspace = true
 
 [dependencies]
+hex.workspace = true
+sha2.workspace = true
 tgtrunk-model = { path = "../tgtrunk-model" }
 tgtrunk-sync = { path = "../tgtrunk-sync" }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }

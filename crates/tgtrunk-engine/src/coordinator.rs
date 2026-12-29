@@ -9,7 +9,7 @@ use tgtrunk_model::{
     AccountInfo, AppState, BindingEvent, BindingId, BindingStatus, ChannelId, ChannelRecord, Clock,
     DeletePolicy, DeviceId, DryRunPreview, FileEntry, FileSystem, LocalStore, MessageId,
     MetadataStore, NodeId, QueueJob, QueueJobId, QueueJobKind, RelPath, ScanResult, Sha256Hex,
-    SnapshotCaptionV1, SyncBinding, SyncEvent, SyncMode, TgTrunkError, Transport, WorkspaceStore,
+    SyncBinding, SyncEvent, SyncMode, TgTrunkError, Transport, WorkspaceStore,
     strip_verbatim_prefix,
 };
 use tgtrunk_sync::{
@@ -26,6 +26,7 @@ use crate::engine::{
     TgTrunkEngine, empty_sha256, is_delta_message, read_and_remove_staged, recv_fs_event,
     sleep_until_opt,
 };
+use crate::snapshot_protocol::{classify_snapshot_message, plan_recovery_messages};
 use crate::subtree_filter::{SubtreeFilter, SubtreeMetadataStore};
 
 const COORDINATOR_EVENT_CAPACITY: usize = 512;
@@ -907,8 +908,11 @@ where
                         .transport
                         .list_messages_after(channel_id, high_water)
                         .await?;
-                    // Reuse clean cached session bytes so preview avoids re-downloading snapshot.loro.
-                    if !newer.iter().any(is_delta_message) {
+                    // Reuse clean cached session bytes so preview avoids re-downloading snapshots.
+                    if !newer
+                        .iter()
+                        .any(|m| is_delta_message(m) || classify_snapshot_message(m).is_some())
+                    {
                         ephemeral.import_bytes(&session.meta.export_snapshot()?)?;
                         return Ok(ephemeral);
                     }
@@ -921,46 +925,39 @@ where
             .get_channel(channel_id)?
             .and_then(|c| c.checkpoint_msg_id)
             .is_some();
-        let after_msg_id = match pinned {
-            None => {
-                if had_checkpoint {
-                    return Err(TgTrunkError::IndexUnavailable(
-                        "pinned snapshot.loro is missing from channel".to_owned(),
-                    ));
-                }
-                MessageId::new(0)
+        if pinned.is_none() && had_checkpoint {
+            return Err(TgTrunkError::IndexUnavailable(
+                "pinned snapshot.loro is missing from channel".to_owned(),
+            ));
+        }
+        if let Some(msg) = pinned.as_ref() {
+            let raw_caption = msg.caption.as_deref().unwrap_or("");
+            let looks_like_snapshot = raw_caption.starts_with(SNAPSHOT_HEADER)
+                || raw_caption.trim_start().starts_with('{');
+            if classify_snapshot_message(msg).is_none() && (had_checkpoint || looks_like_snapshot) {
+                return Err(TgTrunkError::IndexUnavailable(
+                    "pinned snapshot.loro caption is invalid".to_owned(),
+                ));
             }
-            Some(msg) => {
-                let raw_caption = msg.caption.as_deref().unwrap_or("");
-                let looks_like_snapshot = raw_caption.starts_with(SNAPSHOT_HEADER);
-                match SnapshotCaptionV1::decode(raw_caption) {
-                    Some(snap_caption) => {
-                        let Some(remote_file_id) = msg.remote_file_id.as_deref() else {
-                            return Err(TgTrunkError::IndexUnavailable(
-                                "pinned snapshot.loro has no downloadable file_id".to_owned(),
-                            ));
-                        };
-                        let bytes =
-                            read_and_remove_staged(self.transport.as_ref(), remote_file_id).await?;
-                        ephemeral.import_bytes(&bytes)?;
-                        snap_caption.checkpoint_msg_id
-                    }
-                    None if had_checkpoint || looks_like_snapshot => {
-                        return Err(TgTrunkError::IndexUnavailable(
-                            "pinned snapshot.loro caption is invalid".to_owned(),
-                        ));
-                    }
-                    None => MessageId::new(0),
-                }
-            }
-        };
+        }
 
-        for msg in self
+        let history = self
             .transport
-            .list_messages_after(channel_id, after_msg_id)
-            .await?
-        {
-            if !is_delta_message(&msg) {
+            .list_messages_after(channel_id, MessageId::new(0))
+            .await?;
+        let (selected_snaps, after_msg_id) = plan_recovery_messages(pinned.as_ref(), &history);
+        for (msg, _) in selected_snaps {
+            let Some(remote_file_id) = msg.remote_file_id.as_deref() else {
+                return Err(TgTrunkError::IndexUnavailable(
+                    "snapshot message has no downloadable file_id".to_owned(),
+                ));
+            };
+            let bytes = read_and_remove_staged(self.transport.as_ref(), remote_file_id).await?;
+            ephemeral.import_bytes(&bytes)?;
+        }
+
+        for msg in history {
+            if msg.msg_id <= after_msg_id || !is_delta_message(&msg) {
                 continue;
             }
             let Some(remote_file_id) = msg.remote_file_id.as_deref() else {

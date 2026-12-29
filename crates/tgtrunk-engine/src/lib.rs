@@ -3,6 +3,7 @@
 mod coordinator;
 mod engine;
 pub mod mount_state;
+pub mod snapshot_protocol;
 mod subtree_filter;
 
 pub use coordinator::MultiBindingCoordinator;
