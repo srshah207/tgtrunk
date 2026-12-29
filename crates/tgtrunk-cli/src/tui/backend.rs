@@ -66,6 +66,10 @@ pub enum RuntimeMsg {
         generation: u64,
         preview: DryRunPreview,
     },
+    FolderPicked {
+        target_onboarding: bool,
+        result: super::folder_picker_port::FolderPickResult,
+    },
     TaskOk(String),
     TaskErr(String),
     UpdateChecked(Result<Option<AvailableRelease>, String>),

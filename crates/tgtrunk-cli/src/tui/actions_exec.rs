@@ -182,6 +182,11 @@ pub async fn dispatch_action(
                 let _ = tx.blocking_send(RuntimeMsg::CacheCleared(res));
             });
         }
+        Action::OpenAddSyncSheet => {
+            ctx.sync_channel_lists(views);
+            views.workspace.open_add_sync_sheet(state);
+            state.screen = ActiveScreen::Files;
+        }
         Action::OpenSpotlight => {
             views.spotlight_open = true;
             views.spotlight_sel = 0;
@@ -189,14 +194,45 @@ pub async fn dispatch_action(
         Action::OpenQuickLook => super::dispatch::open_quick_look_selected(state, views),
         Action::OpenCreateChannel => {
             ctx.sync_channel_lists(views);
-            views.add_folder.creating_channel = true;
-            state.previous_screen = state.screen;
-            state.screen = ActiveScreen::AddFolder;
+            views.workspace.open_create_channel_sheet(state);
+            state.screen = ActiveScreen::Files;
         }
         Action::OpenSyncSettings(_bid) => {
             state.previous_screen = state.screen;
             state.screen = ActiveScreen::Settings;
             views.mac_settings_tab = super::settings_macos::MacSettingsTab::SyncRules;
+        }
+        Action::PickFolderForSheet => {
+            spawn_native_folder_pick(
+                false,
+                views.workspace.add_sync.resolved_folder_path(),
+                views,
+                ctx,
+            );
+        }
+        Action::PickFolderForOnboarding => {
+            let start = std::path::PathBuf::from(views.onboarding.folder_input.text().trim());
+            spawn_native_folder_pick(true, start, views, ctx);
+        }
+        Action::PreviewAddSyncChanged => {
+            super::dispatch::trigger_add_sync_preview(views, ctx);
+        }
+        Action::CreateChannelFromSheet(title) => {
+            if let Some(tr) = &ctx.transport {
+                backend::spawn_create_channel(
+                    Arc::clone(tr),
+                    title,
+                    ActiveScreen::Files,
+                    false,
+                    ctx.msg_tx.clone(),
+                );
+            } else {
+                views.workspace.add_sync.creating_channel = false;
+                views.workspace.add_sync.error = Some("Telegram not connected yet".to_owned());
+            }
+        }
+        Action::CommitAddSync => {
+            super::dispatch::commit_add_sync_sheet(state, views, ctx);
         }
         Action::CopyPath(path) => {
             use rat_widget::text::clipboard::Clipboard;
@@ -236,6 +272,25 @@ pub async fn dispatch_action(
         Action::Notice(msg) => state.record_notice(msg, now_unix()),
         Action::Warning(msg) => state.record_warning(msg, now_unix()),
     }
+}
+
+fn spawn_native_folder_pick(
+    target_onboarding: bool,
+    start_dir: std::path::PathBuf,
+    views: &mut UiViews,
+    ctx: &LiveContext,
+) {
+    use super::folder_picker_port::{FolderPickerPort, NativeFolderPicker};
+    views.workspace.add_sync.picking_folder = true;
+    let tx = ctx.msg_tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let start = start_dir.is_dir().then_some(start_dir.as_path());
+        let result = NativeFolderPicker.pick_folder(start);
+        let _ = tx.blocking_send(RuntimeMsg::FolderPicked {
+            target_onboarding,
+            result,
+        });
+    });
 }
 
 fn reveal_in_explorer(target: &str) -> std::io::Result<()> {

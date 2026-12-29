@@ -166,6 +166,10 @@ impl LiveContext {
             .collect();
         views.onboarding.set_channels(chs);
         views.add_folder.channels = self.channels.clone();
+        views
+            .workspace
+            .add_sync
+            .sync_channels(self.channels.clone());
     }
 }
 

@@ -20,7 +20,7 @@ use super::actions::Action;
 use super::home_hitmap::HomeHitTarget;
 use super::quick_look::{self, QuickLookContent};
 use super::spotlight;
-use super::state::{ActiveScreen, AppState, FileRow, FileStatusKind};
+use super::state::{AppState, FileRow, FileStatusKind};
 use super::theme::{ThemeTokens, wcag_contrast_ratio};
 use super::workspace::{self, WorkspaceOverlay, WorkspaceScope, WorkspaceState};
 
@@ -139,7 +139,7 @@ fn mouse_click_every_toolbar_and_sidebar_target_changes_state() {
         .expect("add sync");
     assert!(matches!(
         click_rect(r, MouseButton::Left, &state, &mut ws),
-        Some(Action::Navigate(ActiveScreen::AddFolder))
+        Some(Action::OpenAddSyncSheet)
     ));
 
     let r = ws
@@ -250,12 +250,12 @@ fn selected_row_uses_apple_blue_not_white_and_graphite_surfaces_accurate() {
     term.draw(|f| workspace::render(f, f.area(), &state, &mut ws, &t, 1_000 + 3 * 86_400))
         .expect("draw");
     let buf = term.backend().buffer();
-    assert_eq!(buf[(2, 1)].bg, Color::Rgb(0x1B, 0x1B, 0x1E));
-    assert_eq!(buf[(30, 12)].bg, Color::Rgb(0x23, 0x23, 0x26));
+    assert_eq!(buf[(2, 1)].bg, Color::Rgb(0x1C, 0x1C, 0x1E));
+    assert_eq!(buf[(30, 12)].bg, Color::Rgb(0x24, 0x24, 0x26));
     let r = ws.hitmap.rect_of(HomeHitTarget::FileRow(0)).expect("row 0");
     for x in r.left()..r.right() {
         let cell = &buf[(x, r.y)];
-        assert_eq!(cell.bg, Color::Rgb(0x00, 0x66, 0xCC));
+        assert_eq!(cell.bg, Color::Rgb(0x00, 0x71, 0xE3));
         if !cell.symbol().trim().is_empty() {
             assert!(wcag_contrast_ratio(cell.fg, cell.bg) >= 4.5);
         }

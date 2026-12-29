@@ -1,0 +1,32 @@
+---
+source: crates/tgtrunk-cli/src/tui/test_sequoia_add_sync.rs
+expression: out
+---
+ ● ● ●                  │ ‹  › All Files                                     ⌕ Search…   Ctrl+K   + Sync   ◨   ⚙  
+                        │─────────────────────────────────────────────────────────────────────────────────────────
+   Home                 │ Name ▴                                                Modified          Size      Status
+ ● All Files         1  │ ▸ Amazon_TestSeries.zip                                 3d ago    218.40 MiB  ↗ Opening…
+   Recent            1  │                                                                                         
+   Skipped           0  │                                                                                         
+                        │                                                                                         
+  FOLDERS            +  │                                                                                         
+   Amazon_SDE        1  │                                                                                         
+                        │                                                                                         
+  CHANNELS           +  │                                                                                         
+   # Shubham-Teleg…  1  │                                                                                         
+                        │                                                                                         
+                        │                                                                                         
+                        │                                                                                         
+                        │                                                                                         
+                        │                                                                                         
+                        │                                                                                         
+                        │                                                                                         
+                        │                                                                                         
+                        │                                                                                         
+                        │                                                                                         
+                        │                                                                                         
+                        │                                            ╭──────────────────────────────────────────╮ 
+                        │                                            │ ● Opened "Amazon_TestSeries.zip" in File…│ 
+                        │                                            ╰──────────────────────────────────────────╯ 
+ ☁  TgTrunk             │─────────────────────────────────────────────────────────────────────────────────────────
+ ● Synced               │ 1 folder · 1 item · 218.40 MiB

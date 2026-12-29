@@ -1,5 +1,5 @@
 //! GOAL: In-stack macOS `ToastStack` built on `rat-widget` `Shadow` (zero banned toaster crates).
-//! FLOW: `push` -> Top-right floating pills (max 3) -> Auto-dismiss 4s (paused on hover) / click dismiss.
+//! FLOW: `push` -> Bottom-right floating pills (max 3) -> Auto-dismiss 2.5s/4s (paused on hover) / click dismiss.
 //! INVARIANT: Never blocks underlying input outside its visible pill rectangles; max 3 rendered at once.
 
 use std::collections::VecDeque;
@@ -19,6 +19,7 @@ use super::widgets::truncate_text;
 
 pub const MAX_VISIBLE_TOASTS: usize = 3;
 pub const TOAST_TTL: Duration = Duration::from_secs(4);
+pub const TOAST_OK_TTL: Duration = Duration::from_millis(2500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastTone {
@@ -32,6 +33,7 @@ pub struct ToastItem {
     pub message: String,
     pub tone: ToastTone,
     pub created_at: Instant,
+    pub ttl: Duration,
     pub area: Rect,
 }
 
@@ -43,10 +45,26 @@ pub struct ToastStack {
 
 impl ToastStack {
     pub fn push(&mut self, message: impl Into<String>, tone: ToastTone, now: Instant) {
+        let ttl = if tone == ToastTone::Ok {
+            TOAST_OK_TTL
+        } else {
+            TOAST_TTL
+        };
+        self.push_with_ttl(message, tone, now, ttl);
+    }
+
+    pub fn push_with_ttl(
+        &mut self,
+        message: impl Into<String>,
+        tone: ToastTone,
+        now: Instant,
+        ttl: Duration,
+    ) {
         self.items.push_front(ToastItem {
             message: message.into(),
             tone,
             created_at: now,
+            ttl,
             area: Rect::default(),
         });
         while self.items.len() > MAX_VISIBLE_TOASTS * 2 {
@@ -59,13 +77,18 @@ impl ToastStack {
         self.items.len().min(MAX_VISIBLE_TOASTS)
     }
 
+    #[cfg(test)]
+    pub fn latest_message(&self) -> Option<&str> {
+        self.items.front().map(|t| t.message.as_str())
+    }
+
     /// Prunes expired toasts unless pointer is hovering over the stack.
     pub fn prune_expired(&mut self, now: Instant) {
         if self.hovered {
             return;
         }
         self.items
-            .retain(|t| now.saturating_duration_since(t.created_at) < TOAST_TTL);
+            .retain(|t| now.saturating_duration_since(t.created_at) < t.ttl);
     }
 
     /// Handles hover tracking and left-click dismissal; returns `true` if event was consumed.
@@ -95,10 +118,12 @@ impl ToastStack {
         let show_shadow = bounds.width >= 90
             && !matches!(t.color_profile, TermProfile::NoColor | TermProfile::NoTty);
         for (i, item) in self.items.iter_mut().take(MAX_VISIBLE_TOASTS).enumerate() {
-            let y = bounds.y.saturating_add(2 + (i as u16) * 3);
-            if y.saturating_add(3) > bounds.bottom() {
+            // WHY: bottom-right avoids covering the toolbar or row 0's inline `↗ Opening…` status.
+            let bottom_offset = 5u16.saturating_add((i as u16) * 3);
+            if bounds.height < bottom_offset + 1 {
                 break;
             }
+            let y = bounds.bottom().saturating_sub(bottom_offset);
             let rect = Rect::new(x, y, pill_w, 3);
             item.area = rect;
             let dot_color = match item.tone {
@@ -118,19 +143,19 @@ impl ToastStack {
             }
             let block = Block::bordered()
                 .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(t.border_strong).bg(t.surface))
-                .style(Style::default().bg(t.surface));
+                .border_style(Style::default().fg(t.border_strong).bg(t.sheet_bg))
+                .style(Style::default().bg(t.sheet_bg));
             let inner = block.inner(rect);
             f.render_widget(block, rect);
             let msg = truncate_text(&item.message, usize::from(inner.width.saturating_sub(3)));
             f.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled(" ● ", Style::default().fg(dot_color).bg(t.surface)),
+                    Span::styled(" ● ", Style::default().fg(dot_color).bg(t.sheet_bg)),
                     Span::styled(
                         msg,
                         Style::default()
                             .fg(t.text)
-                            .bg(t.surface)
+                            .bg(t.sheet_bg)
                             .add_modifier(Modifier::BOLD),
                     ),
                 ])),

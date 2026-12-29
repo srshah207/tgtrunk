@@ -70,6 +70,7 @@ rat-widget = "4.1.0"
 ratatui = "0.30"
 ratatui-explorer = "0.3.0"
 relative-path = { version = "1.9", features = ["serde"] }
+rfd = { version = "0.18.0", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }
 rusqlite_migration = "2.9"
 self_update = { version = "1.4.0", default-features = false, features = ["archive-zip", "compression-zip-deflate", "github", "reqwest", "rustls"] }

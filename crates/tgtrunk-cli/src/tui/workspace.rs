@@ -2,7 +2,8 @@
 //! FLOW: Events mutate `WorkspaceState` via `home_events`; `workspace_render` paints state + `hitmap`.
 //! INVARIANT: Zero boolean soup; mutually exclusive popovers/sheets live in `WorkspaceOverlay`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyEvent, MouseEvent};
 use rat_event::util::MouseFlags;
@@ -10,16 +11,23 @@ use rat_widget::table::TableState;
 use rat_widget::table::selection::RowSelection;
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use tgtrunk_model::{BindingId, ChannelId};
+use tachyonfx::{CellFilter, EffectManager, Interpolation, Motion, fx};
+use tgtrunk_model::{BindingId, ChannelId, DeletePolicy};
+use throbber_widgets_tui::ThrobberState;
 
 use super::actions::Action;
+use super::add_sync_sheet::AddSyncSheetState;
 use super::file_table::FileSortColumn;
+use super::folder_picker_port::os_file_manager_name;
 use super::home_events;
 use super::home_hitmap::HomeHitMap;
 use super::state::{AppState, FileRow, FileStatusKind};
 use super::theme::ThemeTokens;
-use super::toast::ToastStack;
+use super::toast::{ToastStack, ToastTone};
 use super::workspace_render;
+
+pub const MIN_OPENING_FEEDBACK: Duration = Duration::from_millis(500);
+const OPEN_SHEEN_MS: u32 = 180;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkspaceScope {
@@ -41,6 +49,7 @@ pub enum WorkspaceOverlay {
     Shortcuts,
     InspectorSheet,
     ConfirmRemove(BindingId),
+    AddSync,
 }
 
 #[derive(Debug)]
@@ -55,6 +64,12 @@ pub struct WorkspaceState {
     pub inspector_open: bool,
     pub file_list_focused: bool,
     pub hovered_row: Option<usize>,
+    pub pressed_row: Option<usize>,
+    pub opening_file: Option<(PathBuf, Instant)>,
+    pub effects: EffectManager<&'static str>,
+    pub throbber: ThrobberState,
+    pub last_frame_at: Instant,
+    pub add_sync: AddSyncSheetState,
     pub last_stage_width: u16,
     pub technical_expanded: bool,
     pub selected_row: usize,
@@ -89,6 +104,12 @@ impl WorkspaceState {
             inspector_open: false,
             file_list_focused: true,
             hovered_row: None,
+            pressed_row: None,
+            opening_file: None,
+            effects: EffectManager::default(),
+            throbber: ThrobberState::default(),
+            last_frame_at: Instant::now(),
+            add_sync: AddSyncSheetState::new(DeletePolicy::KeepRemote),
             last_stage_width: 0,
             technical_expanded: false,
             selected_row: 0,
@@ -103,6 +124,72 @@ impl WorkspaceState {
             row_click: MouseFlags::default(),
             toasts: ToastStack::default(),
         }
+    }
+
+    /// Triggers the 3 simultaneous Apple feedback signals when opening a file or folder.
+    pub fn trigger_open_feedback(
+        &mut self,
+        path: PathBuf,
+        display_name: &str,
+        row_rect: Option<Rect>,
+        now: Instant,
+    ) {
+        self.opening_file = Some((path, now));
+        if let Some(rect) = row_rect {
+            self.effects.add_unique_effect(
+                "row_open_sheen",
+                fx::sweep_in(
+                    Motion::LeftToRight,
+                    6,
+                    0,
+                    ratatui::style::Color::Rgb(0x40, 0x9C, 0xFF),
+                    (OPEN_SHEEN_MS, Interpolation::QuadOut),
+                )
+                .with_filter(CellFilter::Area(rect)),
+            );
+        }
+        self.toasts.push(
+            format!("Opened \"{display_name}\" in {}", os_file_manager_name()),
+            ToastTone::Ok,
+            now,
+        );
+    }
+
+    pub fn active_opening_path(&self, now: Instant) -> Option<&Path> {
+        let (path, started) = self.opening_file.as_ref()?;
+        (now.saturating_duration_since(*started) < MIN_OPENING_FEEDBACK).then_some(path.as_path())
+    }
+
+    pub fn prune_opening_feedback(&mut self, now: Instant) {
+        if let Some((_, started)) = &self.opening_file
+            && now.saturating_duration_since(*started) >= MIN_OPENING_FEEDBACK
+        {
+            self.opening_file = None;
+        }
+    }
+
+    pub fn is_animating(&self, now: Instant) -> bool {
+        self.effects.is_running()
+            || self.active_opening_path(now).is_some()
+            || self.add_sync.picking_folder
+    }
+
+    pub fn tick_animations(&mut self, now: Instant) {
+        self.prune_opening_feedback(now);
+        self.throbber.calc_next();
+        self.toasts.prune_expired(now);
+    }
+
+    pub fn open_add_sync_sheet(&mut self, state: &AppState) {
+        self.add_sync.delete_policy = state.preferences.default_delete_policy;
+        self.add_sync.error = None;
+        self.add_sync.sub_overlay = super::add_sync_sheet::AddSyncSubOverlay::None;
+        self.overlay = WorkspaceOverlay::AddSync;
+    }
+
+    pub fn open_create_channel_sheet(&mut self, state: &AppState) {
+        self.open_add_sync_sheet(state);
+        self.add_sync.open_create_channel();
     }
 
     pub fn push_scope(&mut self, next: WorkspaceScope) {

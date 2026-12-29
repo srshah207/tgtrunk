@@ -1,6 +1,6 @@
 //! GOAL: Shared macOS-style input and modal primitives eliminating corner bleed and duplicated chrome.
 //! FLOW: Widgets call `render_mac_input` / `render_mac_sheet_frame` -> Theme tokens applied uniformly.
-//! INVARIANT: Border corner cells ALWAYS keep `t.surface` bg; only `block.inner()` uses `t.input_bg`.
+//! INVARIANT: Border corner cells ALWAYS keep `parent_bg` (surface or sheet_bg); only inner uses `t.input_bg`.
 
 use rat_widget::shadow::{Shadow, ShadowDirection};
 use rat_widget::text_input::{TextInput, TextInputState};
@@ -14,7 +14,7 @@ use termprofile::TermProfile;
 use super::theme::ThemeTokens;
 use super::widgets::truncate_text;
 
-/// Renders a rounded macOS input box with zero `#18181B` corner bleed, 1-col inner padding, and placeholder.
+/// Renders a rounded macOS input box on `t.surface` with zero corner bleed and calm placeholder.
 pub fn render_mac_input(
     f: &mut Frame<'_>,
     area: Rect,
@@ -22,6 +22,21 @@ pub fn render_mac_input(
     masked: bool,
     invalid: bool,
     placeholder: &str,
+    t: &ThemeTokens,
+) {
+    render_mac_input_on(f, area, state, masked, invalid, placeholder, t.surface, t);
+}
+
+/// Renders a rounded macOS input box whose border corners match `parent_bg` (e.g. `t.sheet_bg`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_mac_input_on(
+    f: &mut Frame<'_>,
+    area: Rect,
+    state: &mut TextInputState,
+    masked: bool,
+    invalid: bool,
+    placeholder: &str,
+    parent_bg: ratatui::style::Color,
     t: &ThemeTokens,
 ) {
     let focused = state.focus.get();
@@ -35,8 +50,8 @@ pub fn render_mac_input(
     // GOTCHA: Painting `Block::style` with `input_bg` bleeds dark rectangles into rounded corners.
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border).bg(t.surface))
-        .style(Style::default().bg(t.surface));
+        .border_style(Style::default().fg(border).bg(parent_bg))
+        .style(Style::default().bg(parent_bg));
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -120,26 +135,30 @@ pub fn render_mac_sheet_frame(
     }
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(t.focus_ring).bg(t.surface))
-        .style(Style::default().bg(t.surface).fg(t.text))
+        .border_style(Style::default().fg(t.hairline).bg(t.sheet_bg))
+        .style(Style::default().bg(t.sheet_bg).fg(t.text))
         .padding(Padding::horizontal(1));
     let inner = block.inner(sheet);
     f.render_widget(block, sheet);
     let chrome = Layout::vertical([C::Length(1), C::Length(1), C::Min(2)]).split(inner);
     f.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("● ● ●  ", Style::default().fg(t.muted)),
+            Span::styled("● ● ●  ", Style::default().fg(t.muted).bg(t.sheet_bg)),
             Span::styled(
                 truncate_text(title, usize::from(chrome[0].width.saturating_sub(8))),
-                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(t.text)
+                    .bg(t.sheet_bg)
+                    .add_modifier(Modifier::BOLD),
             ),
-        ])),
+        ]))
+        .style(Style::default().bg(t.sheet_bg)),
         chrome[0],
     );
     f.render_widget(
         Paragraph::new(Line::styled(
             "─".repeat(usize::from(chrome[1].width)),
-            Style::default().fg(t.divider),
+            Style::default().fg(t.divider).bg(t.sheet_bg),
         )),
         chrome[1],
     );

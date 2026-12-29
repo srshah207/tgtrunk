@@ -5,6 +5,9 @@ mod actions_exec;
 pub mod activity;
 pub mod add_folder;
 mod add_folder_render;
+mod add_sync_events;
+mod add_sync_render;
+pub mod add_sync_sheet;
 mod backend;
 mod backend_tasks;
 pub mod brand;
@@ -15,6 +18,7 @@ pub mod files;
 pub mod first_sync;
 mod first_sync_overlays;
 mod first_sync_render;
+pub mod folder_picker_port;
 pub mod folders;
 pub mod home_events;
 pub mod home_hitmap;
@@ -49,6 +53,8 @@ mod test_review_fixes;
 mod test_runtime;
 #[cfg(test)]
 mod test_screens_late;
+#[cfg(test)]
+mod test_sequoia_add_sync;
 #[cfg(test)]
 mod test_settings;
 #[cfg(test)]
@@ -352,11 +358,13 @@ pub async fn run_tui_live(
             () = cancel.cancelled() => break,
             Some(msg) = msg_rx.recv() => apply_runtime_msg(msg, &mut state, &mut views, &mut ctx),
             _ = status_tick.tick() => {
+                views.workspace.prune_opening_feedback(Instant::now());
                 views.workspace.toasts.prune_expired(Instant::now());
                 dispatch_action(Action::Tick, &mut state, &mut views, &mut ctx).await;
             }
-            _ = spinner_tick.tick(), if views.onboarding.is_animating() => {
+            _ = spinner_tick.tick(), if views.onboarding.is_animating() || views.workspace.is_animating(Instant::now()) => {
                 views.onboarding.tick_throbber();
+                views.workspace.tick_animations(Instant::now());
             }
             event_res = next_terminal_event(&mut event_stream) => match event_res {
                 Some(Ok(ev)) => {

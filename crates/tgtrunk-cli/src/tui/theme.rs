@@ -20,6 +20,7 @@ pub struct ThemeTokens {
     pub chrome: Color,
     pub base: Color,
     pub surface: Color,
+    pub sheet_bg: Color,
     pub input_bg: Color,
     pub raised: Color,
     pub hover_bg: Color,
@@ -58,6 +59,7 @@ struct BaseRgbSpec {
     chrome: Color,
     base: Color,
     surface: Color,
+    sheet_bg: Color,
     input_bg: Color,
     raised: Color,
     hover_bg: Color,
@@ -87,36 +89,37 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb(r, g, b)
 }
 
-// Apple Dark Desktop stepped surfaces (`#141416` canvas / `#232326` card / `#18181B` recessed input).
+// Apple macOS Sequoia Dark palette (`#1C1C1E` chrome / `#242426` stage / `#2C2C2E` sheet / `#1A1A1C` input).
 const GRAPHITE: BaseRgbSpec = BaseRgbSpec {
     name: "Graphite",
     is_light: false,
-    chrome: rgb(0x1B, 0x1B, 0x1E),
-    base: rgb(0x14, 0x14, 0x16),
-    surface: rgb(0x23, 0x23, 0x26),
-    input_bg: rgb(0x18, 0x18, 0x1B),
-    raised: rgb(0x36, 0x36, 0x3A),
-    hover_bg: rgb(0x48, 0x48, 0x4E),
-    pressed_bg: rgb(0x2A, 0x2A, 0x2E),
-    divider: rgb(0x32, 0x32, 0x36),
-    shadow_bg: rgb(0x0B, 0x0B, 0x0D),
-    keycap_bg: rgb(0x2C, 0x2C, 0x30),
-    active_pill_bg: rgb(0x1E, 0x2E, 0x42),
-    disabled_bg: rgb(0x2E, 0x2E, 0x32),
-    disabled_fg: rgb(0x6E, 0x6E, 0x73),
-    hairline: rgb(0x3A, 0x3A, 0x3E),
-    border_strong: rgb(0x48, 0x48, 0x4E),
+    chrome: rgb(0x1C, 0x1C, 0x1E),
+    base: rgb(0x16, 0x16, 0x18),
+    surface: rgb(0x24, 0x24, 0x26),
+    sheet_bg: rgb(0x2C, 0x2C, 0x2E),
+    input_bg: rgb(0x1A, 0x1A, 0x1C),
+    raised: rgb(0x35, 0x35, 0x3A),
+    hover_bg: rgb(0x35, 0x35, 0x3A),
+    pressed_bg: rgb(0x2C, 0x2C, 0x2E),
+    divider: rgb(0x3A, 0x3A, 0x3C),
+    shadow_bg: rgb(0x0E, 0x0E, 0x10),
+    keycap_bg: rgb(0x35, 0x35, 0x3A),
+    active_pill_bg: rgb(0x1B, 0x2D, 0x44),
+    disabled_bg: rgb(0x32, 0x32, 0x36),
+    disabled_fg: rgb(0x8E, 0x8E, 0x93),
+    hairline: rgb(0x3A, 0x3A, 0x3C),
+    border_strong: rgb(0x4A, 0x4A, 0x50),
     text: rgb(0xF5, 0xF5, 0xF7),
     sub: rgb(0xC7, 0xC7, 0xCC),
-    muted: rgb(0xAE, 0xAE, 0xB2),
-    placeholder: rgb(0x5C, 0x5C, 0x62),
-    btn_bg: rgb(0x00, 0x66, 0xCC),
+    muted: rgb(0xA1, 0xA1, 0xA6),
+    placeholder: rgb(0x6E, 0x6E, 0x73),
+    btn_bg: rgb(0x00, 0x71, 0xE3),
     btn_fg: rgb(0xFF, 0xFF, 0xFF),
     ok: rgb(0x30, 0xD1, 0x58),
     warn: rgb(0xFF, 0x9F, 0x0A),
-    danger: rgb(0xFF, 0x78, 0x7A),
+    danger: rgb(0xFF, 0x78, 0x72),
     focus_ring: rgb(0x0A, 0x84, 0xFF),
-    accent_hover: rgb(0x66, 0xB2, 0xFF),
+    accent_hover: rgb(0x40, 0x9C, 0xFF),
 };
 
 const CINEMA: BaseRgbSpec = BaseRgbSpec {
@@ -125,6 +128,7 @@ const CINEMA: BaseRgbSpec = BaseRgbSpec {
     chrome: rgb(0x0A, 0x0A, 0x0A),
     base: rgb(0x10, 0x10, 0x10),
     surface: rgb(0x16, 0x16, 0x16),
+    sheet_bg: rgb(0x21, 0x21, 0x24),
     input_bg: rgb(0x0D, 0x0D, 0x0F),
     raised: rgb(0x21, 0x21, 0x21),
     hover_bg: rgb(0x30, 0x30, 0x33),
@@ -156,6 +160,7 @@ const INK: BaseRgbSpec = BaseRgbSpec {
     chrome: rgb(0x07, 0x08, 0x0D),
     base: rgb(0x0B, 0x0D, 0x14),
     surface: rgb(0x11, 0x14, 0x1C),
+    sheet_bg: rgb(0x1A, 0x1E, 0x28),
     input_bg: rgb(0x09, 0x0B, 0x11),
     raised: rgb(0x1A, 0x1E, 0x28),
     hover_bg: rgb(0x27, 0x2C, 0x38),
@@ -181,17 +186,18 @@ const INK: BaseRgbSpec = BaseRgbSpec {
     accent_hover: rgb(0x66, 0xB2, 0xFF),
 };
 
-// Apple Light WCAG-fixed palette (`#FFFFFF`/`#F5F5F7`/`#F2F2F7`).
+// Apple macOS Sequoia Light palette (`#F5F5F7` sidebar / `#FFFFFF` canvas / `#F2F2F7` cards).
 const PAPER: BaseRgbSpec = BaseRgbSpec {
     name: "Paper",
     is_light: true,
     chrome: rgb(0xF5, 0xF5, 0xF7),
     base: rgb(0xFF, 0xFF, 0xFF),
-    surface: rgb(0xF2, 0xF2, 0xF7),
+    surface: rgb(0xFF, 0xFF, 0xFF),
+    sheet_bg: rgb(0xF2, 0xF2, 0xF7),
     input_bg: rgb(0xFF, 0xFF, 0xFF),
     raised: rgb(0xE5, 0xE5, 0xEA),
-    hover_bg: rgb(0xD8, 0xD8, 0xDF),
-    pressed_bg: rgb(0xC9, 0xC9, 0xD2),
+    hover_bg: rgb(0xE5, 0xE5, 0xEA),
+    pressed_bg: rgb(0xF2, 0xF2, 0xF7),
     divider: rgb(0xD1, 0xD1, 0xD6),
     shadow_bg: rgb(0xC8, 0xC8, 0xCE),
     keycap_bg: rgb(0xE5, 0xE5, 0xEA),
@@ -202,15 +208,15 @@ const PAPER: BaseRgbSpec = BaseRgbSpec {
     border_strong: rgb(0xAE, 0xAE, 0xB2),
     text: rgb(0x1D, 0x1D, 0x1F),
     sub: rgb(0x48, 0x48, 0x4A),
-    muted: rgb(0x5E, 0x5E, 0x63),
-    placeholder: rgb(0x8E, 0x8E, 0x93),
-    btn_bg: rgb(0x00, 0x66, 0xCC),
+    muted: rgb(0x55, 0x55, 0x59),
+    placeholder: rgb(0x63, 0x63, 0x66),
+    btn_bg: rgb(0x00, 0x71, 0xE3),
     btn_fg: rgb(0xFF, 0xFF, 0xFF),
     ok: rgb(0x16, 0x65, 0x34),
     warn: rgb(0x7A, 0x4F, 0x00),
     danger: rgb(0xB8, 0x10, 0x18),
-    focus_ring: rgb(0x00, 0x66, 0xCC),
-    accent_hover: rgb(0x00, 0x49, 0x99),
+    focus_ring: rgb(0x00, 0x71, 0xE3),
+    accent_hover: rgb(0x00, 0x5B, 0xB5),
 };
 
 /// Explicit per-cell styles for `FileTableAdapter`, avoiding `rat-ftable` `revert_style` flips.
@@ -225,33 +231,54 @@ pub struct FileRowStyles {
 }
 
 impl ThemeTokens {
-    /// Returns WCAG AA selection/hover/normal styles for every file-table column.
+    /// Returns WCAG AA selection/pressed/hover/normal styles for every file-table column.
     pub fn file_row_styles(&self, focused: bool, selected: bool, hovered: bool) -> FileRowStyles {
+        self.file_row_styles_ext(focused, selected, hovered, false)
+    }
+
+    pub fn file_row_styles_ext(
+        &self,
+        focused: bool,
+        selected: bool,
+        hovered: bool,
+        pressed: bool,
+    ) -> FileRowStyles {
+        if pressed {
+            // Immediate frame-1 tactile press tint (`#005BB5`).
+            let bg = adapt_for_profile(rgb(0x00, 0x5B, 0xB5), self.color_profile);
+            let fg = adapt_for_profile(rgb(0xFF, 0xFF, 0xFF), self.color_profile);
+            let base = Style::default().bg(bg).fg(fg);
+            return FileRowStyles {
+                base,
+                name: base.add_modifier(Modifier::BOLD),
+                meta: base,
+                status_ok: base,
+                status_accent: base,
+                status_warn: base.add_modifier(Modifier::BOLD),
+            };
+        }
         if selected && focused {
             // GOTCHA: Never use `Cinema`/`Ink` white `btn_bg` for dark-mode row selection;
-            // keep crisp Apple Blue (`#0066CC`) on every theme so rows never wash out to white.
-            let apple_blue = adapt_for_profile(rgb(0x00, 0x66, 0xCC), self.color_profile);
+            // keep crisp Apple Blue (`#0071E3`) with `#FFFFFF` (4.70:1 WCAG AA) on every column.
+            let apple_blue = adapt_for_profile(rgb(0x00, 0x71, 0xE3), self.color_profile);
             let bg = if self.is_light {
                 self.btn_bg
             } else {
                 apple_blue
             };
-            let base_fg = adapt_for_profile(rgb(0xFF, 0xFF, 0xFF), self.color_profile);
-            let meta_fg = adapt_for_profile(rgb(0xE5, 0xF0, 0xFF), self.color_profile);
-            // `#C4F9D8` hits 4.74:1 on `#0066CC` (whereas `#A6F4C5` is 4.34:1).
-            let ok_fg = adapt_for_profile(rgb(0xC4, 0xF9, 0xD8), self.color_profile);
-            let base = Style::default().bg(bg).fg(base_fg);
+            let fg = adapt_for_profile(rgb(0xFF, 0xFF, 0xFF), self.color_profile);
+            let base = Style::default().bg(bg).fg(fg);
             return FileRowStyles {
                 base,
                 name: base.add_modifier(Modifier::BOLD),
-                meta: Style::default().bg(bg).fg(meta_fg),
-                status_ok: Style::default().bg(bg).fg(ok_fg),
+                meta: base,
+                status_ok: base,
                 status_accent: base,
                 status_warn: base.add_modifier(Modifier::BOLD),
             };
         }
         if selected {
-            let bg = self.keycap_bg;
+            let bg = self.sheet_bg;
             let base = Style::default().bg(bg).fg(self.text);
             return FileRowStyles {
                 base,
@@ -262,11 +289,7 @@ impl ThemeTokens {
                 status_warn: Style::default().bg(bg).fg(self.warn),
             };
         }
-        let bg = if hovered {
-            self.pressed_bg
-        } else {
-            self.surface
-        };
+        let bg = if hovered { self.hover_bg } else { self.surface };
         let base = Style::default().bg(bg).fg(self.text);
         FileRowStyles {
             base,
@@ -286,6 +309,7 @@ impl ThemeTokens {
         let chrome = adapt(raw.chrome);
         let base = adapt(raw.base);
         let surface = adapt(raw.surface);
+        let sheet_bg = adapt(raw.sheet_bg);
         let input_bg = adapt(raw.input_bg);
         let raised = adapt(raw.raised);
         let hover_bg = adapt(raw.hover_bg);
@@ -342,6 +366,7 @@ impl ThemeTokens {
             chrome,
             base,
             surface,
+            sheet_bg,
             input_bg,
             raised,
             hover_bg,

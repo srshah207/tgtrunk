@@ -2,11 +2,13 @@
 //! FLOW: `MouseEvent` / `KeyEvent` -> Hit-test `ws.hitmap` -> Mutate `WorkspaceState` or emit `Action`.
 //! INVARIANT: Every button/pill/row/header shares exact hitboxes with render; zero duplicate rect math.
 
+use std::time::Instant;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use super::actions::Action;
 use super::home_hitmap::HomeHitTarget;
-use super::state::{ActiveScreen, AppState, FileRow, FileStatusKind, SettingsCategory};
+use super::state::{AppState, FileRow, FileStatusKind, SettingsCategory};
 use super::workspace::{WorkspaceOverlay, WorkspaceScope, WorkspaceState};
 use super::workspace_overlays::CONTEXT_MENU_ITEMS;
 
@@ -54,7 +56,7 @@ pub fn handle_key(key: KeyEvent, state: &AppState, ws: &mut WorkspaceState) -> O
             None
         }
         KeyCode::Char('r') | KeyCode::Char('R') if !ctrl => Some(Action::TriggerSyncAll),
-        KeyCode::Char('a') if !ctrl => Some(Action::Navigate(ActiveScreen::AddFolder)),
+        KeyCode::Char('a') if !ctrl => Some(Action::OpenAddSyncSheet),
         KeyCode::Char('o') if ctrl => {
             let rows = ws.filtered_files(state);
             rows.get(ws.selected_row)
@@ -73,7 +75,9 @@ pub fn handle_key(key: KeyEvent, state: &AppState, ws: &mut WorkspaceState) -> O
         }
         KeyCode::Enter if !ctrl => {
             let rows = ws.filtered_files(state);
-            rows.get(ws.selected_row).map(open_or_fetch_row)
+            let row = rows.get(ws.selected_row)?;
+            let rect = ws.hitmap.rect_of(HomeHitTarget::FileRow(ws.selected_row));
+            Some(open_or_fetch_row_with_feedback(row, rect, ws))
         }
         _ => None,
     }
@@ -103,12 +107,15 @@ pub fn handle_mouse(
             None
         }
         MouseEventKind::Up(MouseButton::Left) => {
+            ws.pressed_row = None;
             if let Some(HomeHitTarget::FileRow(idx)) = target
                 && let Some(rect) = ws.hitmap.rect_of(HomeHitTarget::FileRow(idx))
                 && ws.row_click.doubleclick(rect, &mouse)
             {
                 let rows = ws.filtered_files(state);
-                return rows.get(idx).map(open_or_fetch_row);
+                return rows
+                    .get(idx)
+                    .map(|r| open_or_fetch_row_with_feedback(r, Some(rect), ws));
             }
             None
         }
@@ -116,6 +123,7 @@ pub fn handle_mouse(
             if let Some(HomeHitTarget::FileRow(idx)) = target
                 && let Some(rect) = ws.hitmap.rect_of(HomeHitTarget::FileRow(idx))
             {
+                ws.pressed_row = Some(idx);
                 if ws.selected_row != idx {
                     ws.row_click.clear_doubleclick();
                     ws.selected_row = idx;
@@ -124,6 +132,7 @@ pub fn handle_mouse(
                 let _ = ws.row_click.doubleclick(rect, &mouse);
                 return None;
             }
+            ws.pressed_row = None;
             ws.row_click.clear_doubleclick();
             handle_left_click(target?, state, ws)
         }
@@ -149,7 +158,7 @@ fn handle_left_click(
         HomeHitTarget::SearchPill => Some(Action::OpenSpotlight),
         HomeHitTarget::AddSyncBtn
         | HomeHitTarget::SidebarAddFolder
-        | HomeHitTarget::OverviewAddFolder => Some(Action::Navigate(ActiveScreen::AddFolder)),
+        | HomeHitTarget::OverviewAddFolder => Some(Action::OpenAddSyncSheet),
         HomeHitTarget::SidebarAddChannel => Some(Action::OpenCreateChannel),
         HomeHitTarget::TransfersBtn => {
             ws.overlay = if ws.overlay == WorkspaceOverlay::Transfers {
@@ -182,7 +191,16 @@ fn handle_left_click(
             .iter()
             .find(|b| b.binding.binding_id == bid)
             .map(|b| {
-                Action::OpenExternal(crate::display_binding_root(b.binding.local_root.as_deref()))
+                let shown = crate::display_binding_root(b.binding.local_root.as_deref());
+                let leaf = super::workspace::leaf_folder_name(b.binding.local_root.as_deref());
+                let rect = ws.hitmap.rect_of(HomeHitTarget::FolderCard(bid));
+                ws.trigger_open_feedback(
+                    b.binding.local_root.clone().unwrap_or_default(),
+                    &leaf,
+                    rect,
+                    Instant::now(),
+                );
+                Action::OpenExternal(shown)
             }),
         HomeHitTarget::FolderSync(bid) => Some(Action::TriggerSyncBinding(bid)),
         HomeHitTarget::FolderSettings(bid) => Some(Action::OpenSyncSettings(bid)),
@@ -351,4 +369,20 @@ pub fn open_or_fetch_row(row: &FileRow) -> Action {
     } else {
         Action::OpenExternal(full_row_path(row))
     }
+}
+
+pub fn open_or_fetch_row_with_feedback(
+    row: &FileRow,
+    row_rect: Option<ratatui::layout::Rect>,
+    ws: &mut WorkspaceState,
+) -> Action {
+    if row.status != FileStatusKind::Cloud {
+        ws.trigger_open_feedback(
+            row.local_root.join(row.rel_path.as_str()),
+            &row.name,
+            row_rect,
+            Instant::now(),
+        );
+    }
+    open_or_fetch_row(row)
 }

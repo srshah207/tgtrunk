@@ -154,6 +154,20 @@ pub fn render(
         WorkspaceOverlay::ConfirmRemove(bid) => {
             workspace_overlays::render_confirm_remove(f, area, bid, state, &mut ws.hitmap, t)
         }
+        WorkspaceOverlay::AddSync => {
+            super::add_sync_render::render(f, area, state, &mut ws.add_sync, t)
+        }
+    }
+    if ws.effects.is_running() {
+        let now = std::time::Instant::now();
+        let delta = tachyonfx::Duration::from_millis(
+            u32::try_from(now.saturating_duration_since(ws.last_frame_at).as_millis())
+                .unwrap_or(16),
+        );
+        ws.last_frame_at = now;
+        ws.effects.process_effects(delta, f.buffer_mut(), area);
+    } else {
+        ws.last_frame_at = std::time::Instant::now();
     }
     ws.toasts.render(f, area, t);
 }
@@ -649,12 +663,17 @@ fn render_file_stage(
         hovered_col,
         t,
     );
+    let open_path = ws
+        .active_opening_path(std::time::Instant::now())
+        .map(std::path::Path::to_path_buf);
     let adapter = FileTableAdapter {
         rows,
         stage_width: area.width,
         channel_mode,
         focused,
         hovered_row: ws.hovered_row,
+        pressed_row: ws.pressed_row,
+        opening_path: open_path.as_deref(),
         now_unix,
         theme: t,
     };

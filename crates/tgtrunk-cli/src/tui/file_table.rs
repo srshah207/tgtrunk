@@ -2,6 +2,8 @@
 //! FLOW: Shared `file_table_widths` + `file_table_header` + `FileTableAdapter` -> Exact alignment.
 //! INVARIANT: Zero cloning per frame; explicit WCAG AA selection styles (never `revert_style` flips).
 
+use std::path::Path;
+
 use indicatif::HumanBytes;
 use rat_widget::table::TableData;
 use rat_widget::table::textdata::{Cell, Row};
@@ -154,6 +156,8 @@ pub struct FileTableAdapter<'a> {
     pub channel_mode: bool,
     pub focused: bool,
     pub hovered_row: Option<usize>,
+    pub pressed_row: Option<usize>,
+    pub opening_path: Option<&'a Path>,
     pub now_unix: i64,
     pub theme: &'a ThemeTokens,
 }
@@ -179,12 +183,16 @@ impl<'a> TableData<'a> for FileTableAdapter<'a> {
             return;
         };
         let compact = self.stage_width < COMPACT_STAGE_THRESHOLD;
-        let styles = self.theme.file_row_styles(
+        let styles = self.theme.file_row_styles_ext(
             self.focused,
             ctx.selected_row,
             self.hovered_row == Some(row),
+            self.pressed_row == Some(row),
         );
         buf.set_style(area, styles.base);
+        let is_opening = self
+            .opening_path
+            .is_some_and(|p| p == item.local_root.join(item.rel_path.as_str()).as_path());
 
         let max_w = usize::from(area.width);
         let logical_col = if compact && column >= 1 {
@@ -216,6 +224,7 @@ impl<'a> TableData<'a> for FileTableAdapter<'a> {
                 styles.meta,
             ),
             2 => (format!("{}", HumanBytes(item.size)), styles.meta),
+            _ if is_opening => ("↗ Opening…".to_owned(), styles.status_accent),
             _ => match item.status {
                 FileStatusKind::Synced => ("✓".to_owned(), styles.status_ok),
                 FileStatusKind::Transferring(p) => (format!("↑ {p}%"), styles.status_accent),

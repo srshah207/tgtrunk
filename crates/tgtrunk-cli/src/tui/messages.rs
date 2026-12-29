@@ -55,6 +55,17 @@ pub fn apply_runtime_msg(
             });
             let _ = ensure_channel_row(&ctx.ws, channel.id, &channel.title, now_unix());
             ctx.sync_channel_lists(views);
+            // Auto-select newly created channel inside elevated Add Sync Folder sheet.
+            views.workspace.add_sync.creating_channel = false;
+            views.workspace.add_sync.selected_channel = Some(channel.id);
+            views.workspace.add_sync.error = None;
+            if views.workspace.add_sync.sub_overlay
+                == super::add_sync_sheet::AddSyncSubOverlay::CreateChannel
+            {
+                views.workspace.add_sync.sub_overlay =
+                    super::add_sync_sheet::AddSyncSubOverlay::None;
+                views.workspace.add_sync.focus = super::add_sync_sheet::AddSyncFocus::ChannelList;
+            }
             views.onboarding.overlay = if views.onboarding.overlay
                 == super::first_sync::Step3Overlay::CreateChannelSheet
             {
@@ -112,12 +123,42 @@ pub fn apply_runtime_msg(
             }
             views.onboarding.preview_status =
                 super::onboarding_port::PreviewStatus::Ready(preview.clone());
+            views.workspace.add_sync.preview =
+                super::add_sync_sheet::AddSyncPreview::Ready(preview.clone());
             views.add_folder.preview = DryRunCounts {
                 upload: preview.uploads,
                 download: preview.downloads,
                 skipped_over_limit: preview.skipped_too_large.len() + preview.skipped_os.len(),
                 cloud: preview.cloud_only,
             };
+        }
+        RuntimeMsg::FolderPicked {
+            target_onboarding,
+            result,
+        } => {
+            use super::folder_picker_port::FolderPickResult;
+            views.workspace.add_sync.picking_folder = false;
+            match result {
+                FolderPickResult::Selected(path) => {
+                    let display = crate::display_path(&path);
+                    if target_onboarding {
+                        views.onboarding.folder_input.set_text(display);
+                        views.onboarding.overlay = super::first_sync::Step3Overlay::None;
+                    } else {
+                        views.workspace.add_sync.folder_path = display;
+                        views.workspace.add_sync.error = None;
+                        super::dispatch::trigger_add_sync_preview(views, ctx);
+                    }
+                }
+                FolderPickResult::UnavailableFallbackToTui => {
+                    if target_onboarding {
+                        views.onboarding.open_folder_picker(&ctx.theme);
+                    } else {
+                        views.workspace.add_sync.open_fallback_explorer(&ctx.theme);
+                    }
+                }
+                FolderPickResult::Cancelled => {}
+            }
         }
         RuntimeMsg::TaskOk(m) | RuntimeMsg::Notice(m) => {
             views
@@ -128,6 +169,8 @@ pub fn apply_runtime_msg(
             ctx.schedule_reload();
         }
         RuntimeMsg::TaskErr(m) => {
+            views.workspace.opening_file = None;
+            views.workspace.add_sync.creating_channel = false;
             views
                 .workspace
                 .toasts
@@ -136,6 +179,14 @@ pub fn apply_runtime_msg(
             ctx.schedule_reload();
         }
         RuntimeMsg::Warning(m) => {
+            views.workspace.add_sync.creating_channel = false;
+            if m.starts_with("Could not create channel") {
+                views.workspace.add_sync.error = Some(m.clone());
+            } else if m.starts_with("Preview failed") {
+                views.workspace.add_sync.preview =
+                    super::add_sync_sheet::AddSyncPreview::Error(m.clone());
+                views.workspace.add_sync.error = Some(m.clone());
+            }
             views
                 .workspace
                 .toasts

@@ -29,6 +29,12 @@ pub fn handle_key_event(
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         return Some(Action::Quit);
     }
+    if state.screen == ActiveScreen::Files
+        && views.workspace.overlay == super::workspace::WorkspaceOverlay::AddSync
+    {
+        return super::add_sync_events::handle_key(key, &mut views.workspace.add_sync)
+            .and_then(map_add_sync_intent);
+    }
     if views.quick_look.is_some() {
         match key.code {
             KeyCode::Esc | KeyCode::Char(' ') => views.quick_look = None,
@@ -188,9 +194,7 @@ pub(super) fn execute_spotlight_hit(
                 .push_scope(super::workspace::WorkspaceScope::Channel(cid));
             Some(Action::Navigate(ActiveScreen::Files))
         }
-        super::spotlight::SpotlightHitKind::Command("add_folder") => {
-            Some(Action::Navigate(ActiveScreen::AddFolder))
-        }
+        super::spotlight::SpotlightHitKind::Command("add_folder") => Some(Action::OpenAddSyncSheet),
         super::spotlight::SpotlightHitKind::Command("create_channel") => {
             Some(Action::OpenCreateChannel)
         }
@@ -270,6 +274,12 @@ pub(super) fn handle_mouse_event_live(
         };
     }
     match state.screen {
+        ActiveScreen::Files
+            if views.workspace.overlay == super::workspace::WorkspaceOverlay::AddSync =>
+        {
+            super::add_sync_events::handle_mouse(mouse, &mut views.workspace.add_sync)
+                .and_then(map_add_sync_intent)
+        }
         ActiveScreen::Files => {
             if views.workspace.toasts.handle_mouse(mouse) {
                 return None;
@@ -394,10 +404,7 @@ fn apply_onboarding_intent(
             });
             None
         }
-        OnboardingIntent::OpenFolderPicker => {
-            views.onboarding.open_folder_picker(&ctx.theme);
-            None
-        }
+        OnboardingIntent::OpenFolderPicker => Some(Action::PickFolderForOnboarding),
         OnboardingIntent::CreateChannel { title } => {
             if let Some(tr) = &ctx.transport {
                 views.onboarding.set_busy("Creating private channel…");
@@ -747,5 +754,99 @@ pub(super) fn submit_add_folder(state: &mut AppState, views: &mut UiViews, ctx: 
         );
     } else {
         views.add_folder.error = Some("Telegram not connected yet".to_owned());
+    }
+}
+
+fn map_add_sync_intent(intent: super::add_sync_events::AddSyncIntent) -> Option<Action> {
+    use super::add_sync_events::AddSyncIntent;
+    match intent {
+        AddSyncIntent::Close => None,
+        AddSyncIntent::PickFolder => Some(Action::PickFolderForSheet),
+        AddSyncIntent::PreviewChanged => Some(Action::PreviewAddSyncChanged),
+        AddSyncIntent::CreateChannel(title) => Some(Action::CreateChannelFromSheet(title)),
+        AddSyncIntent::Commit => Some(Action::CommitAddSync),
+    }
+}
+
+pub(super) fn trigger_add_sync_preview(views: &mut UiViews, ctx: &mut LiveContext) {
+    let sheet = &mut views.workspace.add_sync;
+    let root = sheet.resolved_folder_path();
+    let Some(ch) = sheet.selected_channel_opt().cloned() else {
+        sheet.preview = super::add_sync_sheet::AddSyncPreview::Idle;
+        return;
+    };
+    if !root.is_dir() {
+        sheet.preview = super::add_sync_sheet::AddSyncPreview::Idle;
+        return;
+    }
+    let Some(coord) = &ctx.coordinator else {
+        sheet.preview = super::add_sync_sheet::AddSyncPreview::Idle;
+        return;
+    };
+    if let Some(c) = ctx.preview_cancel.take() {
+        c.cancel();
+    }
+    ctx.preview_generation = ctx.preview_generation.wrapping_add(1);
+    let generation = ctx.preview_generation;
+    let cancel = ctx.app_cancel.child_token();
+    ctx.preview_cancel = Some(cancel.clone());
+    sheet.preview = super::add_sync_sheet::AddSyncPreview::Computing;
+    backend::spawn_preview_binding(
+        Arc::clone(coord),
+        PreviewRequest {
+            generation,
+            local_root: root,
+            channel_id: ch.channel_id,
+            remote_prefix: sheet.parsed_prefix(),
+            sync_mode: sheet.sync_mode,
+            delete_policy: sheet.delete_policy,
+        },
+        cancel,
+        ctx.msg_tx.clone(),
+    );
+}
+
+pub(super) fn commit_add_sync_sheet(
+    state: &mut AppState,
+    views: &mut UiViews,
+    ctx: &mut LiveContext,
+) {
+    let sheet = &mut views.workspace.add_sync;
+    let raw_root = sheet.resolved_folder_path();
+    if !raw_root.is_dir() {
+        sheet.error = Some("Choose an existing folder on this device".to_owned());
+        return;
+    }
+    let Some(ch) = sheet.selected_channel_opt().cloned() else {
+        sheet.error = Some("Pick a private Telegram channel first".to_owned());
+        return;
+    };
+    let root = strip_verbatim_prefix(fs::canonicalize(&raw_root).unwrap_or(raw_root));
+    let prefix = sheet.parsed_prefix();
+    let (mode, policy) = (sheet.sync_mode, sheet.delete_policy);
+    let leaf = super::workspace::leaf_folder_name(Some(&root));
+    let Some(coord) = ctx.coordinator.clone() else {
+        sheet.error = Some("Telegram not connected yet".to_owned());
+        return;
+    };
+    match coord.add_binding(&root, ch.channel_id, &ch.title, prefix, mode, policy) {
+        Ok(b) => {
+            sheet.error = None;
+            sheet.folder_path.clear();
+            sheet.subfolder.clear();
+            sheet.preview = super::add_sync_sheet::AddSyncPreview::Idle;
+            views.workspace.overlay = super::workspace::WorkspaceOverlay::None;
+            views.workspace.toasts.push(
+                format!("Now syncing \"{leaf}\" → # {}", ch.title),
+                super::toast::ToastTone::Ok,
+                std::time::Instant::now(),
+            );
+            ctx.schedule_reload();
+            state.screen = ActiveScreen::Files;
+            backend::spawn_sync_binding(coord, b.binding_id, ctx.msg_tx.clone());
+        }
+        Err(err) => {
+            sheet.error = Some(err.to_string());
+        }
     }
 }

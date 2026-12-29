@@ -149,12 +149,17 @@ pub fn render(
                 hovered_sort_col(ws),
                 t,
             );
+            let open_path = ws
+                .active_opening_path(std::time::Instant::now())
+                .map(std::path::Path::to_path_buf);
             let adapter = FileTableAdapter {
                 rows: &recent,
                 stage_width: tbl_rect.width,
                 channel_mode: false,
                 focused: ws.file_list_focused,
                 hovered_row: ws.hovered_row,
+                pressed_row: ws.pressed_row,
+                opening_path: open_path.as_deref(),
                 now_unix,
                 theme: t,
             };
@@ -328,40 +333,25 @@ fn render_folder_card(
     let btn_cols = Layout::horizontal([C::Length(8), C::Length(8), C::Length(11)])
         .spacing(1)
         .split(top_cols[1]);
-    let pill = |f: &mut Frame<'_>, r: Rect, label: &str, tgt: HomeHitTarget, map: &mut _| {
+    let pill = |f: &mut Frame<'_>, r: Rect, label: &str, tgt: HomeHitTarget| {
         let bg = if hovered || matches!(tgt, HomeHitTarget::FolderSync(_)) {
-            t.keycap_bg
+            t.hover_bg
         } else {
-            t.pressed_bg
+            t.sheet_bg
         };
         f.render_widget(
             Paragraph::new(Line::styled(label, Style::default().fg(t.text).bg(bg)))
                 .alignment(Alignment::Center),
             r,
         );
-        let _ = map;
     };
-    let mut dummy = ();
-    pill(
-        f,
-        btn_cols[0],
-        " Open ",
-        HomeHitTarget::FolderOpen(bid),
-        &mut dummy,
-    );
-    pill(
-        f,
-        btn_cols[1],
-        " Sync ",
-        HomeHitTarget::FolderSync(bid),
-        &mut dummy,
-    );
+    pill(f, btn_cols[0], " Open ", HomeHitTarget::FolderOpen(bid));
+    pill(f, btn_cols[1], " Sync ", HomeHitTarget::FolderSync(bid));
     pill(
         f,
         btn_cols[2],
         " Settings ",
         HomeHitTarget::FolderSettings(bid),
-        &mut dummy,
     );
     ws.hitmap.push(btn_cols[0], HomeHitTarget::FolderOpen(bid));
     ws.hitmap.push(btn_cols[1], HomeHitTarget::FolderSync(bid));

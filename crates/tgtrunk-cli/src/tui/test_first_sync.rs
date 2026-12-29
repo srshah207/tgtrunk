@@ -397,20 +397,20 @@ fn fullscreen_shell_fills_100_percent_of_frame_area() {
     for (w, h) in [(80, 24), (110, 32), (160, 45)] {
         let mut ui = OnboardingState::new();
         let buf = render_buf(w, h, &mut ui);
-        assert_eq!(buf[(0, 0)].bg, Color::Rgb(0x1B, 0x1B, 0x1E));
-        assert_eq!(buf[(0, h - 1)].bg, Color::Rgb(0x1B, 0x1B, 0x1E));
-        assert_eq!(buf[(w - 1, h - 1)].bg, Color::Rgb(0x1B, 0x1B, 0x1E));
+        assert_eq!(buf[(0, 0)].bg, Color::Rgb(0x1C, 0x1C, 0x1E));
+        assert_eq!(buf[(0, h - 1)].bg, Color::Rgb(0x1C, 0x1C, 0x1E));
+        assert_eq!(buf[(w - 1, h - 1)].bg, Color::Rgb(0x1C, 0x1C, 0x1E));
         let top_right_expected = if w >= 96 {
-            Color::Rgb(0x23, 0x23, 0x26)
+            Color::Rgb(0x24, 0x24, 0x26)
         } else {
-            Color::Rgb(0x1B, 0x1B, 0x1E)
+            Color::Rgb(0x1C, 0x1C, 0x1E)
         };
         assert_eq!(buf[(w - 1, 0)].bg, top_right_expected);
-        assert_eq!(buf[(w - 1, 4)].bg, Color::Rgb(0x23, 0x23, 0x26));
+        assert_eq!(buf[(w - 1, 4)].bg, Color::Rgb(0x24, 0x24, 0x26));
         assert!(
             !buf.content()
                 .iter()
-                .any(|c| c.bg == Color::Rgb(0x14, 0x14, 0x16)),
+                .any(|c| c.bg == Color::Rgb(0x16, 0x16, 0x18)),
             "zero outer margin cells allowed at {w}x{h}"
         );
     }

@@ -382,17 +382,17 @@ fn os_term_profile_handles_wt_session_and_no_color() {
 fn apple_dark_layered_surfaces_traffic_lights_and_focus_only_ring() {
     let mut ui = OnboardingState::new();
     let buf = render_frame(120, 38, &mut ui, RenderClock::default());
-    // Full-height macOS sidebar (>= 96 cols): left edge is chrome (#1B1B1E), stage is surface (#232326), bottom bar is chrome.
-    assert_eq!(buf[(0, 0)].bg, Color::Rgb(0x1B, 0x1B, 0x1E));
-    assert_eq!(buf[(23, 0)].bg, Color::Rgb(0x1B, 0x1B, 0x1E));
-    assert_eq!(buf[(119, 0)].bg, Color::Rgb(0x23, 0x23, 0x26));
-    assert_eq!(buf[(0, 37)].bg, Color::Rgb(0x1B, 0x1B, 0x1E));
-    assert_eq!(buf[(119, 37)].bg, Color::Rgb(0x1B, 0x1B, 0x1E));
-    assert_eq!(buf[(119, 10)].bg, Color::Rgb(0x23, 0x23, 0x26));
+    // Full-height macOS sidebar (>= 96 cols): left edge is chrome (#1C1C1E), stage is surface (#242426), bottom bar is chrome.
+    assert_eq!(buf[(0, 0)].bg, Color::Rgb(0x1C, 0x1C, 0x1E));
+    assert_eq!(buf[(23, 0)].bg, Color::Rgb(0x1C, 0x1C, 0x1E));
+    assert_eq!(buf[(119, 0)].bg, Color::Rgb(0x24, 0x24, 0x26));
+    assert_eq!(buf[(0, 37)].bg, Color::Rgb(0x1C, 0x1C, 0x1E));
+    assert_eq!(buf[(119, 37)].bg, Color::Rgb(0x1C, 0x1C, 0x1E));
+    assert_eq!(buf[(119, 10)].bg, Color::Rgb(0x24, 0x24, 0x26));
     assert!(
         buf.content()
             .iter()
-            .any(|c| c.bg == Color::Rgb(0x18, 0x18, 0x1B))
+            .any(|c| c.bg == Color::Rgb(0x1A, 0x1A, 0x1C))
     );
     assert!(
         buf.content()

@@ -56,6 +56,12 @@ tui-skeleton.workspace = true
 tui-tree-widget.workspace = true
 zip.workspace = true
 
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { workspace = true, features = ["xdg-portal"] }
+
 [dev-dependencies]
 async-trait.workspace = true
 tgtrunk-ipc = { path = "../tgtrunk-ipc", features = ["test-support"] }

@@ -156,7 +156,7 @@ fn toast_stack_caps_three_pauses_on_hover_and_dismisses_on_click() {
     let hit = stack.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 70,
-        row: 3,
+        row: 24,
         modifiers: KeyModifiers::NONE,
     });
     assert!(hit);
@@ -290,7 +290,7 @@ fn selected_file_row_has_wcag_aa_contrast_in_every_column() {
         let cell = &buf[(x, row_y)];
         assert_eq!(
             cell.bg,
-            Color::Rgb(0x00, 0x66, 0xCC),
+            Color::Rgb(0x00, 0x71, 0xE3),
             "focused selected cell ({x}, {row_y}) bg mismatch: {:?}",
             cell.bg
         );
@@ -313,7 +313,7 @@ fn selected_file_row_has_wcag_aa_contrast_in_every_column() {
     let buf = term.backend().buffer();
     for x in 25..120 {
         let cell = &buf[(x, row_y)];
-        assert_eq!(cell.bg, Color::Rgb(0x2C, 0x2C, 0x30));
+        assert_eq!(cell.bg, Color::Rgb(0x2C, 0x2C, 0x2E));
         if !cell.symbol().trim().is_empty() {
             assert!(wcag_contrast_ratio(cell.fg, cell.bg) >= 4.5);
         }
@@ -334,7 +334,7 @@ fn selected_file_row_has_wcag_aa_contrast_in_every_column() {
     let buf = term.backend().buffer();
     for x in 25..120 {
         let cell = &buf[(x, row_y)];
-        assert_eq!(cell.bg, Color::Rgb(0x00, 0x66, 0xCC));
+        assert_eq!(cell.bg, Color::Rgb(0x00, 0x71, 0xE3));
         if !cell.symbol().trim().is_empty() {
             assert!(wcag_contrast_ratio(cell.fg, cell.bg) >= 4.5);
         }
@@ -405,14 +405,14 @@ fn workspace_surfaces_use_graphite_with_single_vertical_hairline() {
     term.draw(|f| workspace::render(f, f.area(), &state, &mut ws, &t, 1_100))
         .expect("draw");
     let buf = term.backend().buffer();
-    assert_eq!(buf[(2, 1)].bg, Color::Rgb(0x1B, 0x1B, 0x1E));
-    assert_eq!(buf[(2, 18)].bg, Color::Rgb(0x1B, 0x1B, 0x1E));
-    assert_eq!(buf[(2, 3)].bg, Color::Rgb(0x1E, 0x2E, 0x42));
-    assert_eq!(buf[(30, 10)].bg, Color::Rgb(0x23, 0x23, 0x26));
+    assert_eq!(buf[(2, 1)].bg, Color::Rgb(0x1C, 0x1C, 0x1E));
+    assert_eq!(buf[(2, 18)].bg, Color::Rgb(0x1C, 0x1C, 0x1E));
+    assert_eq!(buf[(2, 3)].bg, Color::Rgb(0x1B, 0x2D, 0x44));
+    assert_eq!(buf[(30, 10)].bg, Color::Rgb(0x24, 0x24, 0x26));
     for y in 0..32 {
         assert_eq!(buf[(24, y)].symbol(), "│");
-        assert_eq!(buf[(24, y)].fg, Color::Rgb(0x32, 0x32, 0x36));
-        assert_eq!(buf[(24, y)].bg, Color::Rgb(0x23, 0x23, 0x26));
+        assert_eq!(buf[(24, y)].fg, Color::Rgb(0x3A, 0x3A, 0x3C));
+        assert_eq!(buf[(24, y)].bg, Color::Rgb(0x24, 0x24, 0x26));
         assert_ne!(buf[(23, y)].symbol(), "│");
         assert_ne!(buf[(25, y)].symbol(), "│");
     }
