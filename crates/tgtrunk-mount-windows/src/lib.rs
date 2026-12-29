@@ -216,8 +216,11 @@ mod imp {
             &self,
             request: Request,
             ticket: ticket::Delete,
-            _info: info::Delete,
+            info: info::Delete,
         ) -> CResult<()> {
+            if info.is_directory() && is_channel_root_dir_blob(request.file_blob()) {
+                return Err(CloudErrorKind::AccessDenied);
+            }
             if let (Some(on_delete), Some(node_id)) =
                 (&self.delete, parse_node_blob(request.file_blob()))
                 && on_delete(node_id).is_err()
@@ -234,6 +237,10 @@ mod imp {
             ticket: ticket::Rename,
             info: info::Rename,
         ) -> CResult<()> {
+            // Block channel-root directory renames directly since dir placeholders carry path blobs, not NodeIds.
+            if info.is_directory() && is_channel_root_dir_blob(request.file_blob()) {
+                return Err(CloudErrorKind::NotSupported);
+            }
             if let (Some(on_rename), Some(node_id)) =
                 (&self.rename, parse_node_blob(request.file_blob()))
             {
@@ -448,6 +455,13 @@ mod imp {
         raw.parse::<NodeId>().ok()
     }
 
+    fn is_channel_root_dir_blob(blob: &[u8]) -> bool {
+        let Ok(raw) = std::str::from_utf8(blob) else {
+            return false;
+        };
+        !raw.is_empty() && !raw.contains('/') && !raw.contains('\\')
+    }
+
     fn win_err(err: impl std::fmt::Display) -> TgTrunkError {
         TgTrunkError::Filesystem(format!("windows cfapi error: {err}"))
     }
@@ -532,14 +546,18 @@ mod imp {
                 .unwrap_or(&current)
                 .to_string_lossy()
                 .into_owned();
-            if let Ok(mut ph) = OpenOptions::new().exclusive().open(&current)
+            if let Ok(mut ph) = OpenOptions::new().write_access().exclusive().open(&current)
                 && matches!(ph.info(), Ok(None))
-            {
-                let _ = ph.convert_to_placeholder(
+                && let Err(err) = ph.convert_to_placeholder(
                     ConvertOptions::default()
                         .mark_in_sync()
                         .blob(blob.into_bytes()),
                     None,
+                )
+            {
+                tracing::warn!(
+                    "failed converting directory '{}' to CFAPI placeholder: {err}",
+                    current.display()
                 );
             }
             converted_dirs.insert(current.clone());

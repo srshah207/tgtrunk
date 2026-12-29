@@ -141,15 +141,23 @@ fn smoke_register_placeholder_and_disconnect_keeps_placeholder() {
             if !self.active {
                 return;
             }
-            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                let _ = rt.block_on(self.provider.unregister_root());
-            }
+            // Spawn a dedicated OS thread so unwinding inside Tokio block_on still unregisters cleanly.
+            let provider = std::sync::Arc::clone(&self.provider);
+            let _ = std::thread::spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    let _ = rt.block_on(provider.unregister_root());
+                }
+            })
+            .join();
         }
     }
 
+    let allow_delete = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let allow_delete_cb = std::sync::Arc::clone(&allow_delete);
+    let root_for_rename = root.clone();
     let provider = std::sync::Arc::new(
         WindowsCfapiProvider::new()
             .with_account_name(format!("smoke-{}", NodeId::new()))
@@ -160,6 +168,35 @@ fn smoke_register_placeholder_and_disconnect_keeps_placeholder() {
                 let n = (payload_clone.len() - start).min(dst.len());
                 dst[..n].copy_from_slice(&payload_clone[start..start + n]);
                 Ok(n)
+            }))
+            .with_delete_callback(std::sync::Arc::new(move |_id| {
+                if allow_delete_cb.load(std::sync::atomic::Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(tgtrunk_model::TgTrunkError::InvalidState(
+                        "blocked by smoke delete guard".to_owned(),
+                    ))
+                }
+            }))
+            .with_rename_callback(std::sync::Arc::new(move |_id, target| {
+                let target_path = Path::new(target);
+                let Ok(rel) = target_path.strip_prefix(&root_for_rename) else {
+                    return Err(tgtrunk_model::TgTrunkError::InvalidState(
+                        "outside mount root".to_owned(),
+                    ));
+                };
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                let Some((folder, inner)) = rel_str.split_once('/') else {
+                    return Err(tgtrunk_model::TgTrunkError::InvalidState(
+                        "channel root rename blocked".to_owned(),
+                    ));
+                };
+                if !folder.eq_ignore_ascii_case("Courses") || inner.is_empty() {
+                    return Err(tgtrunk_model::TgTrunkError::InvalidState(
+                        "cross-channel move blocked".to_owned(),
+                    ));
+                }
+                Ok(())
             })),
     );
     let mut guard = UnregisterGuard {
@@ -272,6 +309,101 @@ fn smoke_register_placeholder_and_disconnect_keeps_placeholder() {
         let read_back = fs::read(&copy_dst).expect("read hydrated copy");
         assert_eq!(read_back.len(), payload.len());
         assert_eq!(read_back, payload);
+
+        // Automated live NOTIFY_RENAME checks (same-channel ok, cross-channel & channel-root rejected).
+        let other_dir = root.join("OtherChannel");
+        fs::create_dir_all(&other_dir).expect("create other channel dir");
+        let second_path = root.join("Courses").join("2026").join("second.bin");
+        let renamed_path = root.join("Courses").join("2026").join("second-renamed.bin");
+        let move_ok = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "Move-Item -LiteralPath '{}' -Destination '{}' -Force",
+                    second_path.display(),
+                    renamed_path.display()
+                ),
+            ])
+            .status()
+            .expect("spawn same-channel Move-Item");
+        assert!(move_ok.success(), "same-channel rename must succeed");
+        assert!(renamed_path.exists() && !second_path.exists());
+
+        let cross_dst = other_dir.join("moved.bin");
+        let _move_cross = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "Move-Item -LiteralPath '{}' -Destination '{}' -ErrorAction SilentlyContinue",
+                    renamed_path.display(),
+                    cross_dst.display()
+                ),
+            ])
+            .status()
+            .expect("spawn cross-channel Move-Item");
+        assert!(
+            renamed_path.exists() && !cross_dst.exists(),
+            "cross-channel move must be rejected cleanly"
+        );
+
+        let root_rename_dst = root.join("CoursesRenamed");
+        let _move_root = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "Move-Item -LiteralPath '{}' -Destination '{}' -ErrorAction SilentlyContinue",
+                    root.join("Courses").display(),
+                    root_rename_dst.display()
+                ),
+            ])
+            .status()
+            .expect("spawn channel-root Move-Item");
+        assert!(
+            root.join("Courses").exists() && !root_rename_dst.exists(),
+            "channel-root folder rename must be rejected cleanly"
+        );
+
+        // Automated live NOTIFY_DELETE checks (blocked by guard, then allowed via KeepRemote).
+        let _del_blocked = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "Remove-Item -LiteralPath '{}' -Force -ErrorAction SilentlyContinue",
+                    renamed_path.display()
+                ),
+            ])
+            .status()
+            .expect("spawn blocked Remove-Item");
+        assert!(
+            renamed_path.exists(),
+            "blocked NOTIFY_DELETE must preserve placeholder (AckDelete AccessDenied)"
+        );
+
+        allow_delete.store(true, std::sync::atomic::Ordering::SeqCst);
+        let del_ok = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "Remove-Item -LiteralPath '{}' -Force",
+                    renamed_path.display()
+                ),
+            ])
+            .status()
+            .expect("spawn allowed Remove-Item");
+        assert!(
+            del_ok.success() && !renamed_path.exists(),
+            "allowed NOTIFY_DELETE must remove placeholder cleanly without ERROR_INVALID_HANDLE"
+        );
 
         provider.disconnect_callbacks().await.expect("disconnect");
         assert!(placeholder.exists());

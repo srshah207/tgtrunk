@@ -8,9 +8,12 @@ targets = [
 
 [advisories]
 ignore = [
-  # `tdlib-rs 1.4.0` (latest) pins `zip = "^8"` (latest 8.x is 8.6.0) and uses `ZipArchive` only
-  # inside build-time TDLib archive extraction from GitHub Releases (never untrusted user zips).
-  # Our runtime updater uses `zip 9.10.1`. Remove all entries when `tdlib-rs` bumps to zip 9+.
+  # `tdlib-rs 1.4.0` (latest) pins `zip = "^8"` (8.6.0) under feature `download-tdlib` in BOTH
+  # `[dependencies]` and `[build-dependencies]` and exports `pub mod build;` in `src/lib.rs`, so
+  # `cargo tree -e normal -i zip@8.6.0` reports it under `tdlib-rs`. Inspection of `tdlib-rs-1.4.0`
+  # confirms `zip::ZipArchive` is referenced only in `build.rs` and `src/build.rs` (build-time
+  # GitHub Release archive download); TgTrunk never calls `tdlib_rs::build` at runtime.
+  # Runtime updater uses `zip 9.10.1`. Remove all entries when `tdlib-rs` bumps to zip 9+ or drops `zip` from `[dependencies]`.
   { id = "RUSTSEC-2026-0367", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
   { id = "RUSTSEC-2026-0368", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
   { id = "RUSTSEC-2026-0369", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },

@@ -606,6 +606,7 @@ impl CoordinatorDaemonBackend {
                 let active_counter = Arc::clone(&self.active_hydrations);
                 let handle = tokio::runtime::Handle::current();
                 let cancels_fetch = Arc::clone(&cancels);
+                let files_dir_win = self.data_dir.join("tdlib").join("files");
                 let fetch: tgtrunk_mount_windows::HydrationCallback =
                     Arc::new(move |node_id, offset, dst| {
                         let req = requests
@@ -617,6 +618,14 @@ impl CoordinatorDaemonBackend {
                                     "mount node '{node_id}' not indexed"
                                 ))
                             })?;
+                        // Check TDLib's actual volume before downloading sparse prefetch bytes.
+                        let check_bytes = req
+                            .total_size
+                            .min(tgtrunk_transport_tdlib::PREFETCH_WINDOW_BYTES);
+                        crate::mount_worker::check_mount_transfer_disk_space(
+                            &files_dir_win,
+                            check_bytes,
+                        )?;
                         let token = CancellationToken::new();
                         if let Ok(mut guard) = cancels_fetch.lock() {
                             guard.insert(node_id, token.clone());
@@ -657,47 +666,24 @@ impl CoordinatorDaemonBackend {
                 let rename_cb: tgtrunk_mount_windows::RenameCallback =
                     Arc::new(move |node_id, target| {
                         let target_path = Path::new(target);
-                        if !target_path.starts_with(&rename_root) {
-                            return Err(TgTrunkError::InvalidState(
-                                "moving out of TgTrunk mount root is not supported; copy instead"
-                                    .to_owned(),
-                            ));
-                        }
-                        let Ok(rel_os) = target_path.strip_prefix(&rename_root) else {
-                            return Err(TgTrunkError::InvalidState("invalid target".to_owned()));
-                        };
-                        let new_folder = rel_os
-                            .components()
-                            .next()
-                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                            .unwrap_or_default();
+                        let maps = crate::mount_worker::build_mount_folder_maps(&backend_ren.ws)?;
                         let bindings = backend_ren.ws.list_mount_only_bindings()?;
                         for b in bindings {
                             let store = backend_ren.ws.binding_store(b.binding_id);
                             if let Some(entry) = store.get_synced_file_by_node(&node_id)? {
-                                let channels = backend_ren.ws.list_channels()?;
-                                let title = channels
-                                    .iter()
-                                    .find(|c| c.channel_id == b.channel_id)
-                                    .map(|c| c.title.as_str())
-                                    .unwrap_or("Untitled channel");
-                                if !new_folder.is_empty() && !new_folder.eq_ignore_ascii_case(title)
-                                {
-                                    return Err(TgTrunkError::InvalidState(
-                                        "cross-channel move rejected".to_owned(),
-                                    ));
-                                }
-                                let rel_str = rel_os.to_string_lossy().replace('\\', "/");
-                                if let Some((_, inner)) = rel_str.split_once('/')
-                                    && let Ok(new_rel) = RelPath::parse(inner)
-                                {
-                                    backend_ren.ws.rename_virtual_subtree(
-                                        b.binding_id,
-                                        Some(&node_id),
-                                        &entry.rel_path,
-                                        &new_rel,
-                                    )?;
-                                }
+                                let new_rel = crate::mount_worker::evaluate_mount_rename(
+                                    &rename_root,
+                                    b.binding_id,
+                                    target_path,
+                                    &maps,
+                                    true,
+                                )?;
+                                backend_ren.ws.rename_virtual_subtree(
+                                    b.binding_id,
+                                    Some(&node_id),
+                                    &entry.rel_path,
+                                    &new_rel,
+                                )?;
                                 return Ok(());
                             }
                         }
@@ -761,6 +747,7 @@ impl CoordinatorDaemonBackend {
                     }
                 });
                 let requests = Arc::clone(&self.mount_requests);
+                let files_dir_linux = self.data_dir.join("tdlib").join("files");
                 let fetch: tgtrunk_mount_linux::HydrationCallback =
                     Arc::new(move |node_id, offset, dst| {
                         let req = requests
@@ -772,6 +759,13 @@ impl CoordinatorDaemonBackend {
                                     "mount node '{node_id}' not indexed"
                                 ))
                             })?;
+                        let check_bytes = req
+                            .total_size
+                            .min(tgtrunk_transport_tdlib::PREFETCH_WINDOW_BYTES);
+                        crate::mount_worker::check_mount_transfer_disk_space(
+                            &files_dir_linux,
+                            check_bytes,
+                        )?;
                         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
                         job_tx
                             .blocking_send((req, offset, dst.len(), reply_tx))
@@ -848,6 +842,20 @@ impl CoordinatorDaemonBackend {
         if let Some(tr) = transport_for_worker {
             let drain_backend = self.clone();
             let drain_home = home;
+            #[cfg(target_os = "windows")]
+            let sync_marker: Option<crate::mount_worker::PlaceholderSyncMarker> =
+                win_cfapi_handle.as_ref().map(|cfapi| {
+                    let cf = Arc::clone(cfapi);
+                    Arc::new(move |path: &Path, node_id: NodeId, is_existing: bool| {
+                        if is_existing {
+                            cf.mark_placeholder_in_sync(path)
+                        } else {
+                            cf.convert_file_to_placeholder(path, node_id)
+                        }
+                    }) as crate::mount_worker::PlaceholderSyncMarker
+                });
+            #[cfg(not(target_os = "windows"))]
+            let sync_marker: Option<crate::mount_worker::PlaceholderSyncMarker> = None;
             tokio::spawn(async move {
                 let device_id = drain_backend
                     .ws
@@ -873,19 +881,29 @@ impl CoordinatorDaemonBackend {
                                 .account_info
                                 .as_ref()
                                 .is_some_and(|i| i.is_premium);
+                            let Ok(folder_maps) =
+                                crate::mount_worker::build_mount_folder_maps(&drain_backend.ws)
+                            else {
+                                continue;
+                            };
+                            let ctx = crate::mount_worker::DrainMountContext {
+                                mount_root: &drain_home,
+                                data_dir: &drain_backend.data_dir,
+                                device_id,
+                                is_premium,
+                                now_unix: SystemClock.now_unix(),
+                                folder_maps: &folder_maps,
+                                channel_spacing: crate::mount_worker::DEFAULT_CHANNEL_SPACING,
+                                sync_marker: sync_marker.as_ref(),
+                            };
                             if let Err(err) = crate::mount_worker::drain_mount_upload_queue_once(
                                 &drain_backend.ws,
                                 &tr,
                                 &meta,
-                                &drain_home,
-                                &drain_backend.data_dir,
-                                device_id,
-                                is_premium,
                                 &drain_backend.mount_wb,
                                 &drain_backend.flood_scheduler,
                                 &drain_backend.events,
-                                SystemClock.now_unix(),
-                                &std::collections::HashMap::new(),
+                                &ctx,
                             )
                             .await
                             {
