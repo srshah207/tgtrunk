@@ -336,6 +336,7 @@ fn preview_ready_discards_stale_generation_and_applies_current() {
         cloud_bytes: 0,
         skipped_too_large,
         skipped_os: Vec::new(),
+        will_namespace_existing_root: None,
     };
     apply_runtime_msg(
         RuntimeMsg::PreviewReady {

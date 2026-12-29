@@ -2,8 +2,10 @@
 //! FLOW: Draft `(folder, channel, prefix)` -> `check_binding_conflict` -> `MappingConflict` -> `! ...`.
 //! INVARIANT: Zero raw `TgTrunkError` strings (`invalid state`, `subtree '/'`) and zero `U+26A0` glyphs.
 
+use std::collections::HashSet;
 use std::path::Path;
 
+use tgtrunk_engine::disambiguate_leaf_prefix;
 use tgtrunk_model::{BindingStatus, ChannelId, RelPath};
 
 use super::add_folder::ChannelOption;
@@ -51,15 +53,15 @@ impl MappingConflict {
             Self::ChannelSubfolderOverlap {
                 channel_title,
                 existing_subfolder,
-                existing_folder_display,
+                existing_folder_display: _,
             } => format!(
-                "! Subfolder /{existing_subfolder} in # {channel_title} overlaps \"{existing_folder_display}\". Change the subfolder in Sync settings."
+                "! Subfolder /{existing_subfolder} is already used in # {channel_title}. Pick a different subfolder name in Sync settings."
             ),
             Self::LocalFolderOverlapsSameChannel {
                 channel_title,
                 existing_folder_display,
             } => format!(
-                "! This folder overlaps \"{existing_folder_display}\" already synced to # {channel_title}. Pick another channel or folder."
+                "! This folder overlaps \"{existing_folder_display}\" already synced to # {channel_title}. Pick a separate folder or a different channel."
             ),
             Self::FolderNotAccessible { path_display } => {
                 format!("! Folder \"{path_display}\" is missing or can't be opened.")
@@ -79,9 +81,8 @@ impl ChannelAvailability {
     pub fn format_label(self) -> String {
         match self {
             Self::Empty => "Empty".to_owned(),
-            Self::RootBound => "1 folder (Root)".to_owned(),
-            Self::Subfolders(1) => "1 subfolder".to_owned(),
-            Self::Subfolders(n) => format!("{n} subfolders"),
+            Self::RootBound | Self::Subfolders(1) => "1 folder".to_owned(),
+            Self::Subfolders(n) => format!("{n} folders"),
         }
     }
 }
@@ -125,17 +126,73 @@ pub fn auto_select_channel_index(
         .or(Some(0))
 }
 
-/// Suggests `/<Leaf>` when sharing a non-root channel so `N→1` fan-in avoids collisions.
-pub fn suggest_subfolder_for_existing_channel(
+/// Defaults new bindings to `/<Leaf>` and auto-disambiguates collisions (`Notes-2`, `Notes-3`).
+pub fn resolve_default_subfolder(
     local_root: &str,
     channel_id: ChannelId,
     bindings: &[BindingStatus],
     os: HostOs,
 ) -> Option<RelPath> {
-    match channel_availability(channel_id, bindings) {
-        ChannelAvailability::Subfolders(_) => os_path::sanitize_leaf_to_rel_path(local_root, os),
-        ChannelAvailability::Empty | ChannelAvailability::RootBound => None,
+    let leaf = os_path::sanitize_leaf_to_rel_path(local_root, os)?;
+    let mut used: HashSet<String> = HashSet::new();
+    for b in bindings {
+        if b.binding.channel_id != channel_id {
+            continue;
+        }
+        if let Some(p) = &b.binding.remote_prefix {
+            used.insert(p.as_str().to_ascii_lowercase());
+        } else if let Some(ex_leaf) = b
+            .binding
+            .local_root
+            .as_deref()
+            .and_then(|p| os_path::sanitize_leaf_to_rel_path(&p.to_string_lossy(), os))
+        {
+            // Reserve legacy Root binding's projected namespace so duplicate leaves become `-2`.
+            used.insert(ex_leaf.as_str().to_ascii_lowercase());
+        }
     }
+    Some(disambiguate_leaf_prefix(&leaf, &used))
+}
+
+/// Checks a candidate binding against existing `bindings` for real N:M conflicts only.
+pub fn check_binding_conflict(
+    local_root: &Path,
+    channel_id: ChannelId,
+    channel_title: &str,
+    remote_prefix: Option<&RelPath>,
+    bindings: &[BindingStatus],
+    _all_channels: &[ChannelOption],
+    os: HostOs,
+) -> Option<MappingConflict> {
+    let cand_local = local_root.to_string_lossy();
+    for b in bindings {
+        if b.binding.channel_id != channel_id {
+            continue;
+        }
+        let ex_label = binding_folder_leaf(b, os);
+        if let Some(ex_root) = &b.binding.local_root
+            && os_path::paths_overlap_for_os(&cand_local, &ex_root.to_string_lossy(), os)
+        {
+            return Some(MappingConflict::LocalFolderOverlapsSameChannel {
+                channel_title: channel_title.to_owned(),
+                existing_folder_display: ex_label,
+            });
+        }
+        // Disjoint folder targeting a legacy Root binding is ALLOWED (auto-namespaced on commit).
+        let Some(ex_prefix) = &b.binding.remote_prefix else {
+            continue;
+        };
+        if let Some(cand_prefix) = remote_prefix
+            && remote_prefixes_overlap(cand_prefix.as_str(), ex_prefix.as_str())
+        {
+            return Some(MappingConflict::ChannelSubfolderOverlap {
+                channel_title: channel_title.to_owned(),
+                existing_subfolder: ex_prefix.as_str().to_owned(),
+                existing_folder_display: ex_label,
+            });
+        }
+    }
+    None
 }
 
 /// Returns the first empty channel title other than `exclude_channel`.
@@ -151,55 +208,6 @@ pub fn first_empty_channel_title(
                 && channel_availability(c.channel_id, bindings) == ChannelAvailability::Empty
         })
         .map(|c| c.title.clone())
-}
-
-/// Checks a candidate binding against existing `bindings` using host OS path overlap rules.
-pub fn check_binding_conflict(
-    local_root: &Path,
-    channel_id: ChannelId,
-    channel_title: &str,
-    remote_prefix: Option<&RelPath>,
-    bindings: &[BindingStatus],
-    all_channels: &[ChannelOption],
-    os: HostOs,
-) -> Option<MappingConflict> {
-    let cand_prefix = remote_prefix.map_or("", RelPath::as_str);
-    let cand_local = local_root.to_string_lossy();
-    for b in bindings {
-        if b.binding.channel_id != channel_id {
-            continue;
-        }
-        let ex_prefix = b.binding.remote_prefix.as_ref().map_or("", RelPath::as_str);
-        let ex_label = binding_folder_leaf(b, os);
-        if remote_prefixes_overlap(cand_prefix, ex_prefix) {
-            return if ex_prefix.is_empty() {
-                Some(MappingConflict::ChannelRootAlreadyBound {
-                    channel_title: channel_title.to_owned(),
-                    existing_folder_display: ex_label,
-                    suggested_empty_channel: first_empty_channel_title(
-                        channel_id,
-                        all_channels,
-                        bindings,
-                    ),
-                })
-            } else {
-                Some(MappingConflict::ChannelSubfolderOverlap {
-                    channel_title: channel_title.to_owned(),
-                    existing_subfolder: ex_prefix.to_owned(),
-                    existing_folder_display: ex_label,
-                })
-            };
-        }
-        if let Some(ex_root) = &b.binding.local_root
-            && os_path::paths_overlap_for_os(&cand_local, &ex_root.to_string_lossy(), os)
-        {
-            return Some(MappingConflict::LocalFolderOverlapsSameChannel {
-                channel_title: channel_title.to_owned(),
-                existing_folder_display: ex_label,
-            });
-        }
-    }
-    None
 }
 
 /// Safety net mapping raw backend error strings into typed plain-English conflicts.
@@ -322,7 +330,7 @@ mod tests {
         assert_eq!(auto_select_channel_index(&channels, &bindings), Some(1));
         assert_eq!(
             channel_availability(root_cid, &bindings).format_label(),
-            "1 folder (Root)"
+            "1 folder"
         );
         assert_eq!(
             channel_availability(empty_cid, &bindings).format_label(),
@@ -360,15 +368,13 @@ mod tests {
         let bindings = vec![mk_binding(shared, "/home/dev/Work", Some("Work"))];
         assert_eq!(
             channel_availability(shared, &bindings).format_label(),
-            "1 subfolder"
+            "1 folder"
         );
-        let sug = suggest_subfolder_for_existing_channel(
-            "/home/dev/Photos",
-            shared,
-            &bindings,
-            HostOs::Linux,
-        );
+        let sug = resolve_default_subfolder("/home/dev/Photos", shared, &bindings, HostOs::Linux);
         assert_eq!(sug.as_ref().map(RelPath::as_str), Some("Photos"));
+        let disambig =
+            resolve_default_subfolder("/home/dev/other/Work", shared, &bindings, HostOs::Linux);
+        assert_eq!(disambig.as_ref().map(RelPath::as_str), Some("Work-2"));
         // Linux: `/home/dev/work` != `/home/dev/Work` so distinct subfolder is allowed.
         assert!(
             check_binding_conflict(

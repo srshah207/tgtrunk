@@ -260,6 +260,7 @@ impl OnboardingState {
                 2_500_000_000,
             )],
             skipped_os: Vec::new(),
+            will_namespace_existing_root: None,
         });
         ui
     }

@@ -12,7 +12,7 @@ expression: "buf_text(&term_compact, 80, 24)"
   │ ╰────────────────────────────────────────────────────────────╯           │  
   │ TELEGRAM CHANNEL                                          + New Channel  │  
   │ ╭──────────────────────────────────────────────────────────────────────╮ │  
-  │ │ ○ # Shubham-Telegram                                 1 folder (Root) │ │  
+  │ │ ○ # Shubham-Telegram                                        1 folder │ │  
   │ │ ● # Work Vault                                              Empty  ✓ │ │  
   │ │ ○ # Cold Archive                                               Empty │ │  
   │ │ + Create new private channel…                                        │ │  

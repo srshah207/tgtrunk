@@ -204,6 +204,20 @@ pub trait WorkspaceStore: Send + Sync {
 
     fn create_binding(&self, binding: &SyncBinding) -> Result<(), TgTrunkError>;
     fn update_binding(&self, binding: &SyncBinding) -> Result<(), TgTrunkError>;
+    /// Atomically promotes a legacy Root (`/`) binding to `existing_new_prefix` and inserts `new_binding`.
+    fn promote_root_and_create_binding(
+        &self,
+        existing_id: BindingId,
+        existing_new_prefix: &RelPath,
+        new_binding: &SyncBinding,
+    ) -> Result<(), TgTrunkError> {
+        let mut existing = self
+            .get_binding(existing_id)?
+            .ok_or_else(|| TgTrunkError::NotFound(format!("binding '{existing_id}' not found")))?;
+        existing.remote_prefix = Some(existing_new_prefix.clone());
+        self.update_binding(&existing)?;
+        self.create_binding(new_binding)
+    }
     fn get_binding(&self, binding_id: BindingId) -> Result<Option<SyncBinding>, TgTrunkError>;
     fn list_bindings(&self) -> Result<Vec<SyncBinding>, TgTrunkError>;
     fn delete_binding(&self, binding_id: BindingId) -> Result<(), TgTrunkError>;

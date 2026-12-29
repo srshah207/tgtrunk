@@ -872,6 +872,9 @@ pub struct DryRunPreview {
     pub cloud_bytes: u64,
     pub skipped_too_large: Vec<(RelPath, u64)>,
     pub skipped_os: Vec<(RelPath, String)>,
+    /// `(existing_leaf, new_prefix)` when adding a 2nd disjoint folder auto-namespaces a Root binding.
+    #[serde(default)]
+    pub will_namespace_existing_root: Option<(String, String)>,
 }
 
 /// Signed-in Telegram account details displayed in Settings.

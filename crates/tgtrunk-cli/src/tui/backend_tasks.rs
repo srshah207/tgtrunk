@@ -91,6 +91,52 @@ pub fn spawn_sync_all(coordinator: Arc<CliCoordinator>, tx: mpsc::Sender<Runtime
     });
 }
 
+pub struct AddBindingRequest {
+    pub local_root: PathBuf,
+    pub channel_id: ChannelId,
+    pub channel_title: String,
+    pub remote_prefix: Option<RelPath>,
+    pub sync_mode: SyncMode,
+    pub delete_policy: DeletePolicy,
+    pub leaf_label: String,
+}
+
+/// Atomically promotes any legacy Root binding before inserting and syncing a new N:M binding.
+pub fn spawn_add_binding_with_promotion(
+    coordinator: Arc<CliCoordinator>,
+    req: AddBindingRequest,
+    tx: mpsc::Sender<RuntimeMsg>,
+) {
+    tokio::spawn(async move {
+        match coordinator
+            .add_binding_with_promotion(
+                &req.local_root,
+                req.channel_id,
+                &req.channel_title,
+                req.remote_prefix,
+                req.sync_mode,
+                req.delete_policy,
+            )
+            .await
+        {
+            Ok(binding) => {
+                let _ = tx
+                    .send(RuntimeMsg::Notice(format!(
+                        "Now syncing \"{}\" → # {}",
+                        req.leaf_label, req.channel_title
+                    )))
+                    .await;
+                spawn_sync_binding(coordinator, binding.binding_id, tx);
+            }
+            Err(err) => {
+                let _ = tx
+                    .send(RuntimeMsg::TaskErr(format!("Couldn't add folder: {err}")))
+                    .await;
+            }
+        }
+    });
+}
+
 pub fn spawn_sync_binding(
     coordinator: Arc<CliCoordinator>,
     binding_id: BindingId,

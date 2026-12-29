@@ -175,6 +175,7 @@ fn apply_preview_intent(
                 cloud_bytes: 0,
                 skipped_too_large: Vec::new(),
                 skipped_os: Vec::new(),
+                will_namespace_existing_root: None,
             });
         }
         OnboardingIntent::CancelBusy => ui.clear_busy(),

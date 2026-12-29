@@ -143,6 +143,56 @@ fn add_sync_auto_selects_first_non_root_bound_channel() {
 }
 
 #[test]
+fn add_sync_sheet_enables_blue_start_syncing_for_second_folder_on_same_channel() {
+    let t = graphite();
+    let (s, mut v, root_cid, _courses_cid, _drive_cid) = seeded_three_channel_app();
+    v.workspace.open_add_sync_sheet(&s);
+    v.workspace.add_sync.folder_path = r"D:\Courses-Telegram\ABC_Java".to_owned();
+    v.workspace.add_sync.selected_channel = Some(root_cid);
+    v.workspace.add_sync.preview = AddSyncPreview::Ready(DryRunPreview {
+        uploads: 2,
+        upload_bytes: 1_024,
+        downloads: 0,
+        download_bytes: 0,
+        cloud_only: 0,
+        cloud_bytes: 0,
+        skipped_too_large: vec![],
+        skipped_os: vec![],
+        will_namespace_existing_root: Some((
+            "Amazon_SDE_Test_Series_GFG".to_owned(),
+            "ABC_Java".to_owned(),
+        )),
+    });
+    v.workspace.add_sync.subfolder = "ABC_Java".to_owned();
+
+    let buf = render_all(114, 28, &s, &mut v, &t);
+    let txt = buf_text(&buf);
+    assert!(
+        !txt.contains("already syncs") && !txt.contains("invalid state"),
+        "must not block disjoint N:1 folder on root-bound channel:\n{txt}"
+    );
+    assert!(
+        txt.contains("/ABC_Java") && txt.contains("no re-upload"),
+        "expected /ABC_Java summary and zero-reupload note:\n{txt}"
+    );
+    assert!(
+        !txt.contains("1 folder (Root)") && txt.contains("1 folder"),
+        "expected clean '1 folder' label without '(Root)' lock:\n{txt}"
+    );
+
+    let cta = v
+        .workspace
+        .add_sync
+        .hitmap
+        .rect_of(AddSyncHitTarget::StartSyncingBtn)
+        .expect("CTA rect");
+    let cell = &buf[(cta.x + cta.width / 2, cta.y)];
+    assert_eq!(cell.bg, Color::Rgb(0x00, 0x71, 0xE3));
+    assert_eq!(cell.fg, Color::Rgb(0xFF, 0xFF, 0xFF));
+    assert!(cell.modifier.contains(Modifier::BOLD));
+}
+
+#[test]
 fn root_bound_channel_conflict_shows_plain_english_and_disables_start_syncing() {
     let t = graphite();
     let (s, mut v, root_cid, _courses_cid, _drive_cid) = seeded_three_channel_app();
@@ -160,6 +210,7 @@ fn root_bound_channel_conflict_shows_plain_english_and_disables_start_syncing() 
         cloud_bytes: 0,
         skipped_too_large: vec![],
         skipped_os: vec![],
+        will_namespace_existing_root: None,
     });
     assert!(
         !v.workspace.add_sync.can_submit(),
@@ -177,8 +228,8 @@ fn root_bound_channel_conflict_shows_plain_english_and_disables_start_syncing() 
         "expected plain-English conflict naming bound channel and empty alternative:\n{txt}"
     );
     assert!(
-        txt.contains("1 folder (Root)"),
-        "expected explicit root availability label on bound channel:\n{txt}"
+        txt.contains("1 folder") && !txt.contains("1 folder (Root)"),
+        "expected clean '1 folder' label without '(Root)' lock:\n{txt}"
     );
 
     let cta = v
@@ -233,6 +284,7 @@ fn enabled_start_syncing_uses_white_bold_on_apple_blue() {
         cloud_bytes: 0,
         skipped_too_large: vec![],
         skipped_os: vec![],
+        will_namespace_existing_root: None,
     });
     assert!(v.workspace.add_sync.can_submit());
     let buf = render_all(114, 28, &s, &mut v, &t);

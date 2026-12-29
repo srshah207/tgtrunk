@@ -869,3 +869,280 @@ async fn fetch_node_blocked_deletes_titles_account_and_watch_dispatch() {
     cancel.cancel();
     watch_task.await.expect("join watch").expect("watch ok");
 }
+
+#[tokio::test]
+async fn many_to_many_allows_second_disjoint_folder_into_root_bound_channel_with_zero_reupload() {
+    let clock = Arc::new(FakeClock::new(1_766_800_000));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("Shubham-TelegramDrive")
+        .await
+        .expect("create channel");
+
+    let parent = TempDir::new().expect("parent");
+    let root_a = parent.path().join("Amazon_SDE_Test_Series_GFG");
+    let root_b = parent.path().join("ABC_Java");
+    fs::create_dir_all(&root_a).expect("mkdir a");
+    fs::create_dir_all(&root_b).expect("mkdir b");
+    write_file(&root_a, "lesson1.txt", b"hello-1");
+    write_file(&root_a, "notes/lesson2.txt", b"hello-2");
+    write_file(&root_b, "java1.txt", b"java-data");
+
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let coord = build_coordinator(Arc::clone(&transport), Arc::clone(&store), clock, 100);
+
+    // Seed legacy Root (`/`) binding with 2 uploaded files in LoroTree.
+    let legacy = coord
+        .add_binding(
+            &root_a,
+            ch.id,
+            &ch.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("legacy root binding");
+    let s1 = coord.sync_binding(legacy.binding_id).await.expect("sync 1");
+    assert_eq!(s1.uploaded, 2);
+    let before_f1 = store
+        .binding_store(legacy.binding_id)
+        .get_synced_file_by_path(&rel("lesson1.txt"))
+        .expect("get f1")
+        .expect("f1 exists");
+    let before_f2 = store
+        .binding_store(legacy.binding_id)
+        .get_synced_file_by_path(&rel("notes/lesson2.txt"))
+        .expect("get f2")
+        .expect("f2 exists");
+
+    // 1. Read-only preview returns Ok with promotion notice and mutates NOTHING.
+    let preview = coord
+        .preview_binding(
+            &root_b,
+            ch.id,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .await
+        .expect("preview should allow N:1 promotion");
+    assert_eq!(preview.uploads, 1);
+    assert_eq!(
+        preview.will_namespace_existing_root,
+        Some((
+            "Amazon_SDE_Test_Series_GFG".to_owned(),
+            "ABC_Java".to_owned()
+        ))
+    );
+    assert_eq!(store.list_bindings().expect("list").len(), 1);
+    assert!(
+        store
+            .get_binding(legacy.binding_id)
+            .expect("get")
+            .expect("exists")
+            .remote_prefix
+            .is_none(),
+        "preview must stay strictly read-only"
+    );
+
+    // 2. Atomic promotion moves virtual nodes without re-uploading legacy files.
+    let added = coord
+        .add_binding_with_promotion(
+            &root_b,
+            ch.id,
+            &ch.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .await
+        .expect("promote and add");
+    let updated_legacy = store
+        .get_binding(legacy.binding_id)
+        .expect("get")
+        .expect("exists");
+    assert_eq!(
+        updated_legacy.remote_prefix.as_ref().map(RelPath::as_str),
+        Some("Amazon_SDE_Test_Series_GFG")
+    );
+    assert_eq!(
+        added.remote_prefix.as_ref().map(RelPath::as_str),
+        Some("ABC_Java")
+    );
+
+    // Re-sync legacy binding: ZERO re-uploads, ZERO downloads, msg_id & sha256 preserved.
+    let s1_after = coord
+        .sync_binding(legacy.binding_id)
+        .await
+        .expect("re-sync promoted legacy");
+    assert_eq!(s1_after.uploaded, 0);
+    assert_eq!(s1_after.downloaded, 0);
+    let after_f1 = store
+        .binding_store(legacy.binding_id)
+        .get_synced_file_by_path(&rel("lesson1.txt"))
+        .expect("get f1")
+        .expect("f1");
+    let after_f2 = store
+        .binding_store(legacy.binding_id)
+        .get_synced_file_by_path(&rel("notes/lesson2.txt"))
+        .expect("get f2")
+        .expect("f2");
+    assert_eq!(after_f1.msg_id, before_f1.msg_id);
+    assert_eq!(after_f1.sha256, before_f1.sha256);
+    assert_eq!(after_f2.msg_id, before_f2.msg_id);
+    assert_eq!(after_f2.sha256, before_f2.sha256);
+
+    // Sync new folder cleanly under `/ABC_Java`.
+    let s2 = coord.sync_binding(added.binding_id).await.expect("sync 2");
+    assert_eq!(s2.uploaded, 1);
+
+    // Verify both namespaces coexist inside pending_meta when not yet published to checkpoint.
+    let promoted_bytes = store
+        .load_channel_pending_meta(ch.id)
+        .expect("pending meta");
+    if let Some(bytes) = promoted_bytes {
+        let meta = LoroMetadataStore::from_snapshot(999, &bytes).expect("meta");
+        let paths: Vec<String> = meta
+            .to_tree_snapshot()
+            .expect("snap")
+            .files
+            .into_iter()
+            .map(|f| f.rel_path.to_string())
+            .collect();
+        assert!(paths.contains(&"Amazon_SDE_Test_Series_GFG/lesson1.txt".to_owned()));
+        assert!(paths.contains(&"Amazon_SDE_Test_Series_GFG/notes/lesson2.txt".to_owned()));
+        assert!(paths.contains(&"ABC_Java/java1.txt".to_owned()));
+    }
+}
+
+#[tokio::test]
+async fn many_to_many_disambiguates_duplicate_leaf_names_in_same_channel() {
+    let clock = Arc::new(FakeClock::new(1_766_800_000));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("Vault")
+        .await
+        .expect("channel");
+    let parent = TempDir::new().expect("parent");
+    let notes_a = parent.path().join("A").join("Notes");
+    let notes_b = parent.path().join("B").join("Notes");
+    fs::create_dir_all(&notes_a).expect("mkdir a");
+    fs::create_dir_all(&notes_b).expect("mkdir b");
+
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let coord = build_coordinator(transport, store, clock, 200);
+    let b1 = coord
+        .add_binding_with_promotion(
+            &notes_a,
+            ch.id,
+            &ch.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .await
+        .expect("b1");
+    let b2 = coord
+        .add_binding_with_promotion(
+            &notes_b,
+            ch.id,
+            &ch.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .await
+        .expect("b2");
+    assert_eq!(
+        b1.remote_prefix.as_ref().map(RelPath::as_str),
+        Some("Notes")
+    );
+    assert_eq!(
+        b2.remote_prefix.as_ref().map(RelPath::as_str),
+        Some("Notes-2")
+    );
+}
+
+#[tokio::test]
+async fn many_to_many_still_blocks_local_ancestor_descendant_overlap_on_same_channel() {
+    let clock = Arc::new(FakeClock::new(1_766_800_000));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("Vault")
+        .await
+        .expect("channel");
+    let parent = TempDir::new().expect("parent");
+    let outer = parent.path().join("Courses-Telegram");
+    let inner = outer.join("ABC_Java");
+    fs::create_dir_all(&inner).expect("mkdir");
+
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let coord = build_coordinator(transport, store, clock, 300);
+    let _ = coord
+        .add_binding_with_promotion(
+            &outer,
+            ch.id,
+            &ch.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .await
+        .expect("outer");
+    let err = coord
+        .add_binding_with_promotion(
+            &inner,
+            ch.id,
+            &ch.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .await
+        .expect_err("ancestor/descendant overlap on same channel must fail");
+    assert!(err.to_string().contains("overlaps with existing folder"));
+}
+
+#[tokio::test]
+async fn many_to_many_allows_same_local_folder_across_two_different_channels() {
+    let clock = Arc::new(FakeClock::new(1_766_800_000));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch1 = transport
+        .create_private_channel("Shubham-TelegramDrive")
+        .await
+        .expect("ch1");
+    let ch2 = transport
+        .create_private_channel("Courses [TD]")
+        .await
+        .expect("ch2");
+    let parent = TempDir::new().expect("parent");
+    let folder = parent.path().join("ABC_Java");
+    fs::create_dir_all(&folder).expect("mkdir");
+
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let coord = build_coordinator(transport, store, clock, 400);
+    let b1 = coord
+        .add_binding_with_promotion(
+            &folder,
+            ch1.id,
+            &ch1.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .await
+        .expect("b1");
+    let b2 = coord
+        .add_binding_with_promotion(
+            &folder,
+            ch2.id,
+            &ch2.title,
+            None,
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .await
+        .expect("b2");
+    assert_eq!(b1.remote_prefix, b2.remote_prefix);
+    assert_ne!(b1.channel_id, b2.channel_id);
+}

@@ -26,6 +26,7 @@ use crate::engine::{
     TgTrunkEngine, empty_sha256, is_delta_message, read_and_remove_staged, recv_fs_event,
     sleep_until_opt,
 };
+use crate::namespace::{plan_channel_binding, reparent_root_nodes_under_dir};
 use crate::snapshot_protocol::{classify_snapshot_message, plan_recovery_messages};
 use crate::subtree_filter::{SubtreeFilter, SubtreeMetadataStore};
 
@@ -323,15 +324,37 @@ where
             MAX_FILE_BYTES_FREE
         };
 
+        let normalized_root = strip_verbatim_prefix(local_root.to_path_buf());
+        let channel_bindings: Vec<SyncBinding> = self
+            .workspace_store
+            .list_bindings()?
+            .into_iter()
+            .filter(|b| b.channel_id == channel_id)
+            .collect();
+        let ns_plan = plan_channel_binding(&channel_bindings, &normalized_root, remote_prefix)?;
+
         let ephemeral_meta = self.load_readonly_channel_meta(channel_id).await?;
-        let filter = SubtreeFilter::new(remote_prefix.cloned());
+        if let Some(pending) = self.workspace_store.load_channel_pending_meta(channel_id)? {
+            ephemeral_meta.import_bytes(&pending)?;
+        }
+        // Auto-namespace preview only when promoting a legacy Root binding; honor explicit `None` otherwise.
+        let filter_prefix = if ns_plan.promotion.is_some() {
+            ns_plan.effective_prefix.clone()
+        } else {
+            remote_prefix.cloned()
+        };
+        let filter = SubtreeFilter::new(filter_prefix);
         let remote = filter.filter_snapshot(&ephemeral_meta.to_tree_snapshot()?);
 
-        let normalized_root = strip_verbatim_prefix(local_root.to_path_buf());
         let fs = (self.fs_factory)(&normalized_root);
         let mut local = scan_local_for_preview(Arc::clone(&fs), size_limit).await?;
 
-        let mut preview = DryRunPreview::default();
+        let mut preview = DryRunPreview {
+            will_namespace_existing_root: ns_plan
+                .promotion
+                .map(|p| (p.existing_leaf.to_string(), p.new_prefix.to_string())),
+            ..DryRunPreview::default()
+        };
         for rem in &remote.files {
             if let Err(err) = fs.validate_rel_path(&rem.rel_path) {
                 local.os_skipped_nodes.insert(rem.node_id);
@@ -467,6 +490,89 @@ where
         };
         self.watch_reload.notify_one();
         Ok(binding)
+    }
+
+    /// Adds a binding for full N:M sync, auto-namespacing any legacy Root (`/`) binding without re-uploading.
+    pub async fn add_binding_with_promotion(
+        &self,
+        local_root: &Path,
+        channel_id: ChannelId,
+        channel_title: &str,
+        remote_prefix: Option<RelPath>,
+        sync_mode: SyncMode,
+        delete_policy: DeletePolicy,
+    ) -> Result<SyncBinding, TgTrunkError> {
+        let normalized_root = strip_verbatim_prefix(local_root.to_path_buf());
+        let channel_bindings: Vec<SyncBinding> = self
+            .workspace_store
+            .list_bindings()?
+            .into_iter()
+            .filter(|b| b.channel_id == channel_id)
+            .collect();
+        let ns_plan =
+            plan_channel_binding(&channel_bindings, &normalized_root, remote_prefix.as_ref())?;
+        let Some(promo) = ns_plan.promotion else {
+            return self.add_binding(
+                &normalized_root,
+                channel_id,
+                channel_title,
+                ns_plan.effective_prefix,
+                sync_mode,
+                delete_policy,
+            );
+        };
+
+        // Load full channel metadata before acquiring sync locks (never hold Mutex across await).
+        let meta = self.load_readonly_channel_meta(channel_id).await?;
+        if let Some(pending) = self.workspace_store.load_channel_pending_meta(channel_id)? {
+            meta.import_bytes(&pending)?;
+        }
+        let _moved = reparent_root_nodes_under_dir(&*meta, &promo.existing_leaf)?;
+        let promoted_bytes = meta.export_snapshot()?;
+
+        let now = self.clock.now_unix();
+        let new_binding = SyncBinding {
+            binding_id: BindingId::new(),
+            channel_id,
+            local_root: Some(normalized_root),
+            remote_prefix: Some(promo.new_prefix),
+            sync_mode,
+            delete_policy,
+            paused: false,
+            created_at: now,
+        };
+        {
+            // Lock order strictly matches `remove_binding`: bindings -> channels.
+            let mut runtimes = self.lock_bindings()?;
+            let channels = self.lock_channels()?;
+            if self.workspace_store.load_device_id()?.is_none() {
+                self.workspace_store.save_device_id(DeviceId::new())?;
+            }
+            if let Some(existing) = self.workspace_store.get_channel(channel_id)?
+                && !channel_title.trim().is_empty()
+                && existing.title != channel_title
+            {
+                self.workspace_store
+                    .update_channel_title(channel_id, channel_title, now)?;
+            }
+            self.workspace_store
+                .save_channel_pending_meta(channel_id, &promoted_bytes)?;
+            if let Some(session) = channels.get(&channel_id) {
+                session.meta.import_bytes(&promoted_bytes)?;
+            }
+            if let Some(mut rt) = runtimes.remove(&promo.existing_binding_id)
+                && let Some(cancel) = rt.watch_cancel.take()
+            {
+                cancel.cancel();
+            }
+            self.workspace_store.promote_root_and_create_binding(
+                promo.existing_binding_id,
+                &promo.existing_leaf,
+                &new_binding,
+            )?;
+        }
+        self.watch_reload.notify_one();
+        Ok(new_binding)
     }
 
     /// Updates `sync_mode`/`delete_policy` while preserving `local_dismissed_nodes`.

@@ -263,10 +263,12 @@ fn handle_settings_key(key: KeyEvent, sheet: &mut AddSyncSheetState) -> Option<A
         KeyCode::Enter => handle_click(AddSyncHitTarget::SettingsDone, sheet),
         KeyCode::Backspace => {
             sheet.subfolder.pop();
+            sheet.subfolder_manually_edited = true;
             None
         }
         KeyCode::Char(ch) if !ctrl => {
             sheet.subfolder.push(ch);
+            sheet.subfolder_manually_edited = true;
             None
         }
         _ => None,

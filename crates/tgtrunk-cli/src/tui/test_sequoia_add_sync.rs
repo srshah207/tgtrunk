@@ -281,6 +281,7 @@ fn start_syncing_button_is_apple_blue_when_ready_and_commits_real_binding() {
         cloud_bytes: 0,
         skipped_too_large: vec![],
         skipped_os: vec![],
+        will_namespace_existing_root: None,
     });
     ws.open_add_sync_sheet(&state);
     let term_wide = render_sheet_buf(114, 28, &state, &mut ws, &t);

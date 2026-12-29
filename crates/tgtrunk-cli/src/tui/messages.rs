@@ -152,6 +152,7 @@ pub fn apply_runtime_msg(
                         views.onboarding.overlay = super::first_sync::Step3Overlay::None;
                     } else {
                         views.workspace.add_sync.folder_path = display;
+                        views.workspace.add_sync.subfolder_manually_edited = false;
                         views.workspace.add_sync.error = None;
                         super::dispatch::trigger_add_sync_preview(state, views, ctx);
                     }

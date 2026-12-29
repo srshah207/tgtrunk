@@ -1081,9 +1081,9 @@ pub(super) fn trigger_add_sync_preview(
         return;
     };
     let os = super::os_path::HostOs::current();
-    // Auto-fill `/<Leaf>` when sharing a non-root channel so `N→1` fan-in avoids collisions.
-    if sheet.subfolder.trim().is_empty()
-        && let Some(suggested) = super::mapping_conflict::suggest_subfolder_for_existing_channel(
+    // Auto-default every binding to `/<Leaf>` (disambiguated `-2`, `-3`) unless manually edited.
+    if !sheet.subfolder_manually_edited
+        && let Some(suggested) = super::mapping_conflict::resolve_default_subfolder(
             &sheet.folder_path,
             ch.channel_id,
             &state.bindings,
@@ -1182,39 +1182,26 @@ pub(super) fn commit_add_sync_sheet(
         sheet.error = Some("Telegram not connected yet".to_owned());
         return;
     };
-    match coord.add_binding(&root, ch.channel_id, &ch.title, prefix, mode, policy) {
-        Ok(b) => {
-            sheet.error = None;
-            sheet.folder_path.clear();
-            sheet.subfolder.clear();
-            sheet.preview = super::add_sync_sheet::AddSyncPreview::Idle;
-            views
-                .workspace
-                .set_overlay(super::workspace::WorkspaceOverlay::None);
-            views.workspace.toasts.push(
-                format!("Now syncing \"{leaf}\" → # {}", ch.title),
-                super::toast::ToastTone::Ok,
-                std::time::Instant::now(),
-            );
-            ctx.schedule_reload();
-            state.screen = ActiveScreen::Files;
-            backend::spawn_sync_binding(coord, b.binding_id, ctx.msg_tx.clone());
-        }
-        Err(err) => {
-            let raw = err.to_string();
-            if let Some(conflict) = super::mapping_conflict::map_backend_binding_error(
-                &raw,
-                ch.channel_id,
-                &ch.title,
-                &state.bindings,
-                &sheet.channels,
-                os,
-            ) {
-                sheet.preview = super::add_sync_sheet::AddSyncPreview::Blocked(conflict);
-                sheet.error = None;
-            } else {
-                sheet.error = Some(raw);
-            }
-        }
-    }
+    sheet.error = None;
+    sheet.folder_path.clear();
+    sheet.subfolder.clear();
+    sheet.subfolder_manually_edited = false;
+    sheet.preview = super::add_sync_sheet::AddSyncPreview::Idle;
+    views
+        .workspace
+        .set_overlay(super::workspace::WorkspaceOverlay::None);
+    state.screen = ActiveScreen::Files;
+    backend::spawn_add_binding_with_promotion(
+        coord,
+        backend::AddBindingRequest {
+            local_root: root,
+            channel_id: ch.channel_id,
+            channel_title: ch.title,
+            remote_prefix: prefix,
+            sync_mode: mode,
+            delete_policy: policy,
+            leaf_label: leaf,
+        },
+        ctx.msg_tx.clone(),
+    );
 }

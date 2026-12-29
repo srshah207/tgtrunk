@@ -328,6 +328,88 @@ impl WorkspaceStore for SqliteWorkspaceStore {
         Ok(())
     }
 
+    fn promote_root_and_create_binding(
+        &self,
+        existing_id: BindingId,
+        existing_new_prefix: &RelPath,
+        new_binding: &SyncBinding,
+    ) -> Result<(), TgTrunkError> {
+        let new_local_root = new_binding
+            .local_root
+            .as_deref()
+            .map(path_to_utf8)
+            .transpose()?;
+        let new_prefix = new_binding.remote_prefix.as_ref().map(RelPath::as_str);
+        let new_prefix_norm = new_prefix.unwrap_or("");
+        let mut conn = lock_connection(&self.conn)?;
+        // IMMEDIATE serializes promotion + insert so no concurrent writer grabs the old root slot.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+
+        let existing_row: Option<(i64, Option<String>, String)> = tx
+            .query_row(
+                "SELECT channel_id, local_root, remote_prefix_norm
+                 FROM sync_bindings WHERE binding_id = ?1",
+                params![existing_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(storage_err)?;
+        let Some((ex_cid, ex_root_raw, ex_prefix_norm)) = existing_row else {
+            return Err(TgTrunkError::NotFound(format!(
+                "binding '{existing_id}' not found"
+            )));
+        };
+        if ex_cid != new_binding.channel_id.get() || !ex_prefix_norm.is_empty() {
+            return Err(TgTrunkError::InvalidState(format!(
+                "binding '{existing_id}' is not a root binding on channel {}",
+                new_binding.channel_id
+            )));
+        }
+        ensure_no_overlap(
+            &tx,
+            new_binding.channel_id,
+            ex_root_raw.as_deref().map(Path::new),
+            existing_new_prefix.as_str(),
+            Some(existing_id),
+        )?;
+        tx.execute(
+            "UPDATE sync_bindings
+             SET remote_prefix = ?2, remote_prefix_norm = ?2
+             WHERE binding_id = ?1",
+            params![existing_id.to_string(), existing_new_prefix.as_str()],
+        )
+        .map_err(storage_err)?;
+        ensure_no_overlap(
+            &tx,
+            new_binding.channel_id,
+            new_binding.local_root.as_deref(),
+            new_prefix_norm,
+            None,
+        )?;
+        tx.execute(
+            "INSERT INTO sync_bindings (
+                binding_id, channel_id, local_root, remote_prefix, remote_prefix_norm,
+                sync_mode, delete_policy, paused, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                new_binding.binding_id.to_string(),
+                new_binding.channel_id.get(),
+                new_local_root,
+                new_prefix,
+                new_prefix_norm,
+                sync_mode_to_str(new_binding.sync_mode),
+                delete_policy_to_str(new_binding.delete_policy),
+                new_binding.paused,
+                new_binding.created_at,
+            ],
+        )
+        .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
+        Ok(())
+    }
+
     fn update_binding(&self, binding: &SyncBinding) -> Result<(), TgTrunkError> {
         let local_root = binding
             .local_root

@@ -87,6 +87,7 @@ fn mk_preview(uploads: usize, upload_bytes: u64, skipped: usize) -> DryRunPrevie
         cloud_bytes: 0,
         skipped_too_large,
         skipped_os: Vec::new(),
+        will_namespace_existing_root: None,
     }
 }
 

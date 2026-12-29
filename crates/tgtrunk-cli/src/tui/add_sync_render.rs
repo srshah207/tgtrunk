@@ -44,8 +44,12 @@ pub fn render(
     let (prev_txt, prev_fg) = preview_line(state, sheet, t);
     let has_two_line_msg = (sheet.error.is_some()
         || matches!(
-            sheet.preview,
+            &sheet.preview,
             AddSyncPreview::Blocked(_) | AddSyncPreview::Error(_)
+        )
+        || matches!(
+            &sheet.preview,
+            AddSyncPreview::Ready(p) if p.will_namespace_existing_root.is_some()
         ))
         && display_width(&prev_txt) > usize::from(inner.width);
     let prev_h = if has_two_line_msg { 2_u16 } else { 1_u16 };
@@ -282,22 +286,47 @@ fn preview_line(
             AddSyncPreview::Computing => ("Checking folder contents…".to_owned(), t.accent),
             AddSyncPreview::Blocked(conflict) => (conflict.to_user_message(), t.danger),
             AddSyncPreview::Error(e) => (format_conflict_or_error(e, state, sheet), t.danger),
-            AddSyncPreview::Ready(p) if p.uploads == 0 && p.downloads == 0 => (
-                "Folder is empty — new files sync automatically.".to_owned(),
-                t.sub,
-            ),
             AddSyncPreview::Ready(p) => {
-                let sk = p.skipped_too_large.len() + p.skipped_os.len();
-                (
-                    format!(
-                        "↑ {} ({}) · ↓ {} · {} skipped (>2 GB)",
-                        p.uploads,
-                        HumanBytes(p.upload_bytes),
-                        p.downloads,
-                        sk
-                    ),
-                    t.sub,
-                )
+                if let Some((ex_leaf, new_prefix)) = &p.will_namespace_existing_root {
+                    (
+                        format!(
+                            "Preview: ↑ {} files ({}) · Organizes into /{ex_leaf} & /{new_prefix} (no re-upload)",
+                            p.uploads,
+                            HumanBytes(p.upload_bytes),
+                        ),
+                        t.sub,
+                    )
+                } else if p.uploads == 0 && p.downloads == 0 {
+                    (
+                        "Folder is empty — new files sync automatically.".to_owned(),
+                        t.sub,
+                    )
+                } else if let Some(ch) = sheet.selected_channel_opt()
+                    && let Some(prefix) = sheet.parsed_prefix()
+                {
+                    (
+                        format!(
+                            "Preview: ↑ {} files ({}) into # {} / {} · Nothing sent yet",
+                            p.uploads,
+                            HumanBytes(p.upload_bytes),
+                            ch.title,
+                            prefix
+                        ),
+                        t.sub,
+                    )
+                } else {
+                    let sk = p.skipped_too_large.len() + p.skipped_os.len();
+                    (
+                        format!(
+                            "↑ {} ({}) · ↓ {} · {} skipped (>2 GB)",
+                            p.uploads,
+                            HumanBytes(p.upload_bytes),
+                            p.downloads,
+                            sk
+                        ),
+                        t.sub,
+                    )
+                }
             }
         }
     }

@@ -14,7 +14,7 @@ expression: "buf_text(&term_wide, 114, 28)"
                   │ ╰──────────────────────────────────────────────────────────────╯           │           + Add  
   CHANNELS        │ TELEGRAM CHANNEL                                            + New Channel  │───────────────╮  
    # Shubham-Teleg│ ╭────────────────────────────────────────────────────────────────────────╮ │nc   Settings  │  
-                  │ │ ○ # Shubham-Telegram                                   1 folder (Root) │ │Telegram       │  
+                  │ │ ○ # Shubham-Telegram                                          1 folder │ │Telegram       │  
                   │ │ ● # Work Vault                                                Empty  ✓ │ │───────────────╯  
                   │ │ ○ # Cold Archive                                                 Empty │ │                  
                   │ │ + Create new private channel…                                          │ │      View All →  
