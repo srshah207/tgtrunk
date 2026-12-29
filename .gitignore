@@ -5,3 +5,4 @@
 *.loro
 .env
 .env.*
+.metrics/
