@@ -193,11 +193,13 @@ fn select_latest_newer_release(
     best
 }
 
-/// Verifies a `SHA256SUMS.txt` manifest against a prehashed Minisign signature (`allow_legacy = false`).
-pub fn verify_manifest_signature(
+/// Verifies a `SHA256SUMS.txt` manifest against a prehashed Minisign signature (`allow_legacy = false`)
+/// and optionally binds the signed `trusted_comment` to `tag:<expected_tag>` (anti-downgrade).
+pub fn verify_manifest_signature_for_tag(
     manifest_bytes: &[u8],
     signature_text: &str,
     public_key: &str,
+    expected_tag: Option<&str>,
 ) -> Result<()> {
     let trimmed_key = public_key.trim();
     if trimmed_key.is_empty() {
@@ -220,7 +222,29 @@ pub fn verify_manifest_signature(
     // Reject legacy unhashed `"Ed"` signatures so large manifests remain streaming-safe and strict.
     pk.verify(manifest_bytes, &sig, false)
         .context("Minisign signature verification failed for SHA256SUMS.txt")?;
+    if let Some(tag) = expected_tag {
+        let needle = format!("tag:{tag}");
+        if !sig
+            .trusted_comment()
+            .split('\t')
+            .any(|part| part.trim() == needle)
+        {
+            bail!(
+                "Minisign trusted comment does not match expected release tag '{tag}' (possible replay/downgrade)"
+            );
+        }
+    }
     Ok(())
+}
+
+/// Verifies a `SHA256SUMS.txt` manifest against a prehashed Minisign signature (`allow_legacy = false`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn verify_manifest_signature(
+    manifest_bytes: &[u8],
+    signature_text: &str,
+    public_key: &str,
+) -> Result<()> {
+    verify_manifest_signature_for_tag(manifest_bytes, signature_text, public_key, None)
 }
 
 /// Streams `path` in bounded chunks and verifies its SHA-256 digest matches `expected_hex`.
@@ -266,6 +290,13 @@ pub fn download_and_verify_bundle(
     release: &AvailableRelease,
     install_dir: &Path,
 ) -> Result<PathBuf> {
+    let current = normalize_version(env!("CARGO_PKG_VERSION"));
+    let target_ver = normalize_version(&release.version);
+    if !self_update::version::bump_is_greater(current, target_ver).unwrap_or(false) {
+        bail!(
+            "refusing update downgrade or replay: target '{target_ver}' is not newer than '{current}'"
+        );
+    }
     fs::create_dir_all(install_dir).with_context(|| {
         format!(
             "failed to prepare install directory '{}'",
@@ -290,7 +321,12 @@ pub fn download_and_verify_bundle(
         .context("failed to download SHA256SUMS.txt.minisig")?;
     let sig_text =
         String::from_utf8(sig_buf).context("SHA256SUMS.txt.minisig is not valid UTF-8")?;
-    verify_manifest_signature(&checksums_buf, &sig_text, RELEASE_MINISIGN_PUBLIC_KEY)?;
+    verify_manifest_signature_for_tag(
+        &checksums_buf,
+        &sig_text,
+        RELEASE_MINISIGN_PUBLIC_KEY,
+        Some(&release.tag),
+    )?;
     let manifest = String::from_utf8(checksums_buf).context("SHA256SUMS.txt is not valid UTF-8")?;
     let expected_hex =
         parse_sha256_manifest(&manifest, &release.asset_name).with_context(|| {
@@ -437,12 +473,37 @@ fn ensure_owned_backup_dir(backup_dir: &Path) -> Result<()> {
     );
 }
 
+/// Rejects zip-slip paths (`..`, absolute, drive prefixes) and symlink entries before extraction.
+pub fn validate_zip_no_zip_slip(zip_path: &Path) -> Result<()> {
+    let file = File::open(zip_path)
+        .with_context(|| format!("failed to open '{}' for zip inspection", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("failed to read zip archive '{}'", zip_path.display()))?;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .with_context(|| format!("failed reading zip entry {i}"))?;
+        let name = entry
+            .name()
+            .with_context(|| format!("failed reading zip entry {i} name"))?
+            .into_owned();
+        if entry.enclosed_name().is_none() {
+            bail!("refusing unsafe zip entry path '{name}'");
+        }
+        if entry.is_symlink() {
+            bail!("refusing symlink entry '{name}' in release zip");
+        }
+    }
+    Ok(())
+}
+
 fn verify_and_extract_bundle(
     zip_path: &Path,
     expected_sha256: &str,
     staged_dir: &Path,
 ) -> Result<()> {
     verify_file_sha256(zip_path, expected_sha256)?;
+    validate_zip_no_zip_slip(zip_path)?;
     if staged_dir.exists() {
         fs::remove_dir_all(staged_dir)
             .with_context(|| format!("failed to clear staging dir '{}'", staged_dir.display()))?;
@@ -1002,5 +1063,26 @@ mod tests {
             msg.contains("legacy") || msg.contains("algorithm") || msg.contains("signature"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn verify_manifest_signature_for_tag_rejects_mismatched_trusted_comment() {
+        let err = verify_manifest_signature_for_tag(
+            b"test",
+            TEST_ED25519_PREHASHED_SIG,
+            TEST_ED25519_PK,
+            Some("v9.9.9"),
+        )
+        .expect_err("wrong tag in trusted comment must fail closed");
+        assert!(err.to_string().contains("trusted comment"));
+    }
+
+    #[test]
+    fn validate_zip_no_zip_slip_rejects_parent_traversal() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let bad_zip = root.path().join("slip.zip");
+        write_zip(&bad_zip, &[("../evil.exe", b"nope")]);
+        let err = validate_zip_no_zip_slip(&bad_zip).expect_err("zip-slip must be rejected");
+        assert!(err.to_string().contains("unsafe zip entry"));
     }
 }

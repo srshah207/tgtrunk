@@ -413,19 +413,95 @@ async fn mirror_delete_enforces_mass_delete_guard_and_dirty_replay_validates_sha
     )
     .with_mount_provider(None);
 
-    // Deleting 1 of 1 file (100% > 50%) trips the Mass-Delete Guard.
+    // Single-node DeleteVirtualPath stages into the 2.5s coalescer without failing synchronously.
     let del = backend
         .handle_command(DaemonCommand::DeleteVirtualPath {
             binding_id: bid,
             node_id: sole_node,
         })
         .await;
-    match del {
-        DaemonResponse::Error { message, .. } => assert!(message.contains("mass-delete guard")),
-        other => panic!("expected mass-delete guard error, got {other:?}"),
-    }
+    assert_eq!(del, DaemonResponse::Ack);
+    let flush = backend
+        .flush_mount_writebacks(std::time::Instant::now() + std::time::Duration::from_secs(5))
+        .expect("flush");
+    assert_eq!(flush.actions.len(), 1);
+    assert!(flush.blocked_mass_deletes.is_empty());
 
-    // Dirty replay queues valid file and rejects >2 GiB file into Error state.
+    // Cumulative 80 of 100 sequential Explorer deletes MUST trip the Mass-Delete Guard at flush.
+    let ch2 = ChannelId::new(-100_910);
+    ws.upsert_channel(&ChannelRecord {
+        channel_id: ch2,
+        title: "Bulk".to_owned(),
+        checkpoint_msg_id: None,
+        last_loro_vv: None,
+        last_snapshot_edit_date: 0,
+        last_seen_at: Some(1),
+    })
+    .expect("ch2");
+    let bid2 = BindingId::new();
+    ws.create_mount_only_binding(&SyncBinding {
+        binding_id: bid2,
+        channel_id: ch2,
+        local_root: None,
+        remote_prefix: None,
+        sync_mode: SyncMode::OnDemand,
+        delete_policy: DeletePolicy::Mirror,
+        paused: false,
+        created_at: 2,
+    })
+    .expect("bid2");
+    let mut bulk_nodes = Vec::new();
+    for i in 0..100 {
+        let nid = NodeId::new();
+        ws.binding_store(bid2)
+            .upsert_synced_file(&FileEntry {
+                node_id: nid,
+                rel_path: RelPath::parse(&format!("bulk/f-{i}.txt")).expect("rel"),
+                name: format!("f-{i}.txt"),
+                size: 4,
+                mtime: 1,
+                sha256: ok_sha.clone(),
+                msg_id: Some(tgtrunk_model::MessageId::new(i + 1)),
+                remote_file_id: None,
+                device_id: DeviceId::new(),
+            })
+            .expect("seed bulk");
+        bulk_nodes.push(nid);
+    }
+    for nid in bulk_nodes.into_iter().take(80) {
+        let resp = backend
+            .handle_command(DaemonCommand::DeleteVirtualPath {
+                binding_id: bid2,
+                node_id: nid,
+            })
+            .await;
+        assert_eq!(resp, DaemonResponse::Ack);
+    }
+    let bulk_flush = backend
+        .flush_mount_writebacks(std::time::Instant::now() + std::time::Duration::from_secs(5))
+        .expect("bulk flush");
+    assert_eq!(bulk_flush.blocked_mass_deletes.len(), 1);
+    assert_eq!(bulk_flush.blocked_mass_deletes[0].deletes.len(), 80);
+    assert!(
+        ws.binding_store(bid2)
+            .list_pending_jobs()
+            .expect("jobs")
+            .is_empty(),
+        "blocked deletes must not enqueue remote deletions before confirm"
+    );
+    let confirm = backend
+        .handle_command(DaemonCommand::ConfirmBlockedDeletes { binding_id: bid2 })
+        .await;
+    assert_eq!(confirm, DaemonResponse::Ack);
+    assert_eq!(
+        ws.binding_store(bid2)
+            .list_pending_jobs()
+            .expect("confirmed jobs")
+            .len(),
+        80
+    );
+
+    // Dirty replay queues valid file and rejects >2000 MiB file into Error state.
     let huge_node = NodeId::new();
     ws.upsert_mount_node_state(&MountNodeState {
         binding_id: bid,
@@ -468,6 +544,7 @@ async fn mirror_delete_enforces_mass_delete_guard_and_dirty_replay_validates_sha
             .list_pending_jobs()
             .expect("pending")
             .len(),
-        1
+        2,
+        "1 delete job from sole_node flush + 1 replayed upload job"
     );
 }

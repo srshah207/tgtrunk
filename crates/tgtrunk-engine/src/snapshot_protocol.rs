@@ -57,6 +57,7 @@ pub fn hash_version_vector(vv_bytes: &[u8]) -> Sha256Hex {
 }
 
 /// Classifies a channel message as either an immutable epoch snapshot or legacy pinned `snapshot.loro`.
+/// Always uses Telegram server-assigned `msg.date` (never sender `caption.created`) to defeat clock skew.
 pub fn classify_snapshot_message(msg: &RemoteMessage) -> Option<SnapshotDescriptor> {
     let caption = msg.caption.as_deref()?;
     if let Some(imm) = ImmutableSnapshotCaption::decode(caption)
@@ -68,7 +69,7 @@ pub fn classify_snapshot_message(msg: &RemoteMessage) -> Option<SnapshotDescript
         return Some(SnapshotDescriptor {
             msg_id: msg.msg_id,
             base_max_msg_id: imm.base_max_msg_id,
-            created_unix: imm.created_unix,
+            created_unix: msg.date,
             is_immutable: true,
         });
     }
@@ -76,7 +77,7 @@ pub fn classify_snapshot_message(msg: &RemoteMessage) -> Option<SnapshotDescript
         return Some(SnapshotDescriptor {
             msg_id: msg.msg_id,
             base_max_msg_id: legacy.checkpoint_msg_id,
-            created_unix: legacy.created_unix,
+            created_unix: msg.date,
             is_immutable: false,
         });
     }

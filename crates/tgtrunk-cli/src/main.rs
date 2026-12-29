@@ -1609,6 +1609,7 @@ async fn run_watch_command(data_dir: &Path) -> Result<()> {
                     }
                 }
                 Some(DaemonEvent::StatusChanged(st)) => println!("Status: {:?}", st.health),
+                Some(DaemonEvent::TransferProgress { .. }) => {}
                 None => break,
             }
         }
@@ -1700,6 +1701,7 @@ async fn run_status_command(data_dir: &Path) -> Result<()> {
             active_transfers: 0,
             synced_count,
             sync_in_flight: false,
+            flood_wait_secs: None,
         });
     }
 
@@ -2118,6 +2120,7 @@ mod tests {
             active_transfers: 0,
             synced_count: 15,
             sync_in_flight: false,
+            flood_wait_secs: None,
         };
         let rendered = format_status_lines(&[status]);
         assert!(rendered.contains("Family Photos"));

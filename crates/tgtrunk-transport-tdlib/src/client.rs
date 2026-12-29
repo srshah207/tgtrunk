@@ -1532,6 +1532,7 @@ pub(crate) fn map_message(msg: &Message) -> RemoteMessage {
         file_name,
         file_size,
         remote_file_id,
+        date: i64::from(msg.date),
         edit_date: i64::from(msg.edit_date),
         is_pinned: msg.is_pinned,
     }
@@ -1557,6 +1558,7 @@ pub(crate) fn map_update(update: &Update) -> Option<RemoteUpdate> {
                     file_name,
                     file_size,
                     remote_file_id,
+                    date: 0,
                     edit_date: 0,
                     is_pinned: false,
                 },
@@ -2157,6 +2159,7 @@ mod tests {
             file_name: Some("doc.bin".to_owned()),
             file_size: 16,
             remote_file_id: Some("remote-1".to_owned()),
+            date: 0,
             edit_date: 0,
             is_pinned: false,
         }
@@ -2512,6 +2515,7 @@ mod tests {
                     file_name: Some("snapshot.loro".to_owned()),
                     file_size: 2048,
                     remote_file_id: Some("BQACAgEAAxkBAA".to_owned()),
+                    date: 1_700_000_000,
                     edit_date: 1_700_000_123,
                     is_pinned: true,
                 }
@@ -2541,6 +2545,7 @@ mod tests {
                     file_name: None,
                     file_size: 0,
                     remote_file_id: None,
+                    date: 1_700_000_000,
                     edit_date: 500,
                     is_pinned: false,
                 }
@@ -2555,6 +2560,7 @@ mod tests {
                     file_name: None,
                     file_size: 0,
                     remote_file_id: None,
+                    date: 1_700_000_000,
                     edit_date: 0,
                     is_pinned: true,
                 }

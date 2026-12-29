@@ -5,6 +5,7 @@ mod backend;
 mod lockfile;
 pub mod log_rotation;
 pub mod macos_mount;
+pub mod mount_worker;
 
 pub use autostart::{AutoStartRegistrar, OsAutoStartRegistrar, apply_autostart_preference};
 pub use backend::{CoordinatorDaemonBackend, DaemonCoordinator, KEYRING_SERVICE, SystemClock};

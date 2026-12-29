@@ -220,15 +220,42 @@ fn smoke_register_placeholder_and_disconnect_keeps_placeholder() {
                 .exists()
         );
 
-        // Exercise M3.5b write-back conversion for a brand-new regular file dropped into TgTrunk.
+        // Exercise M3.5b write-back conversion, NTFS IN_SYNC inspection, 0-byte drop, and cold-restart seed.
         let new_file = root.join("Courses").join("2026").join("local-new.txt");
         fs::write(&new_file, b"created locally").expect("write local-new");
+        assert_eq!(
+            tgtrunk_mount_windows::inspect_placeholder_state(&new_file).expect("regular state"),
+            tgtrunk_mount_windows::PlaceholderDiskState::RegularFile
+        );
         provider
             .convert_file_to_placeholder(&new_file, NodeId::new())
             .expect("convert regular file to placeholder");
         provider
             .mark_placeholder_in_sync(&new_file)
             .expect("mark placeholder in sync");
+        assert_eq!(
+            tgtrunk_mount_windows::inspect_placeholder_state(&new_file).expect("in-sync state"),
+            tgtrunk_mount_windows::PlaceholderDiskState::PlaceholderInSync
+        );
+        let zero_file = root.join("Courses").join("2026").join("empty.txt");
+        fs::write(&zero_file, b"").expect("write zero-byte file");
+        let zero_id = NodeId::new();
+        provider
+            .convert_file_to_placeholder(&zero_file, zero_id)
+            .expect("convert zero-byte file to placeholder");
+        let seeded = provider
+            .seed_published_index(&[VirtualMountEntry {
+                binding_id: BindingId::new(),
+                node_id: zero_id,
+                mount_rel_path: RelPath::parse("Courses/2026/empty.txt").expect("rel"),
+                size_bytes: 0,
+                modified_at: 100,
+                is_dir: false,
+                hydration_state: HydrationState::Synced,
+                channel_title: "Courses".to_owned(),
+            }])
+            .expect("seed published index");
+        assert_eq!(seeded, 1);
 
         // Read from a child process so block_implicit_hydration() permits third-party hydration.
         let copy_dst = temp.path().join("hydrated.bin");

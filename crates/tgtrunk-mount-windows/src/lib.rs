@@ -19,6 +19,15 @@ pub struct PublishedEntryMeta {
     pub hydration_state: HydrationState,
 }
 
+/// On-disk NTFS placeholder classification used as race-free echo-suppression ground truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaceholderDiskState {
+    Missing,
+    RegularFile,
+    PlaceholderInSync,
+    PlaceholderDirty,
+}
+
 impl From<&VirtualMountEntry> for PublishedEntryMeta {
     fn from(entry: &VirtualMountEntry) -> Self {
         Self {
@@ -213,10 +222,8 @@ mod imp {
                 (&self.delete, parse_node_blob(request.file_blob()))
                 && on_delete(node_id).is_err()
             {
-                return ticket
-                    .pass()
-                    .map_err(|_| CloudErrorKind::Unsuccessful)
-                    .and(Err(CloudErrorKind::AccessDenied));
+                // Return Err without ticket.pass() so cloud-filter sends AckDelete(AccessDenied).
+                return Err(CloudErrorKind::AccessDenied);
             }
             ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
         }
@@ -340,6 +347,52 @@ mod imp {
             Ok(())
         }
 
+        /// Seeds `PublishedIndex` on cold restart from on-disk placeholders to bound `Box::leak`
+        /// and prevent overwriting `DirtyLocal` or `PinnedOffline` state.
+        pub fn seed_published_index(
+            &self,
+            entries: &[VirtualMountEntry],
+        ) -> Result<usize, TgTrunkError> {
+            let mount_root = {
+                let guard = self.state.lock().map_err(|_| {
+                    TgTrunkError::InvalidState("cfapi state lock poisoned".to_owned())
+                })?;
+                let st = guard.as_ref().ok_or_else(|| {
+                    TgTrunkError::InvalidState("sync root not registered".to_owned())
+                })?;
+                st.mount_root.clone()
+            };
+            let mut seeded = Vec::new();
+            for entry in entries {
+                let (parent_dir, leaf) = split_parent_and_leaf(&mount_root, entry)?;
+                let full_path = parent_dir.join(leaf);
+                match inspect_placeholder_state(&full_path) {
+                    Ok(
+                        super::PlaceholderDiskState::PlaceholderInSync
+                        | super::PlaceholderDiskState::PlaceholderDirty,
+                    ) => {
+                        seeded.push(entry.clone());
+                    }
+                    Ok(
+                        super::PlaceholderDiskState::Missing
+                        | super::PlaceholderDiskState::RegularFile,
+                    ) => {}
+                    Err(_) => {}
+                }
+            }
+            let count = seeded.len();
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| TgTrunkError::InvalidState("cfapi state lock poisoned".to_owned()))?;
+            if let Some(st) = guard.as_mut() {
+                for entry in &seeded {
+                    st.published.record(entry);
+                }
+            }
+            Ok(count)
+        }
+
         fn build_sync_root_id(&self) -> Result<SyncRootId, TgTrunkError> {
             let sid = SecurityId::current_user().map_err(win_err)?;
             Ok(SyncRootIdBuilder::new(PROVIDER_NAME)
@@ -397,6 +450,26 @@ mod imp {
 
     fn win_err(err: impl std::fmt::Display) -> TgTrunkError {
         TgTrunkError::Filesystem(format!("windows cfapi error: {err}"))
+    }
+
+    /// Reads NTFS placeholder + `IN_SYNC` state directly from the Cloud Filter kernel driver.
+    pub fn inspect_placeholder_state(
+        full_path: &Path,
+    ) -> Result<super::PlaceholderDiskState, TgTrunkError> {
+        if !full_path.exists() {
+            return Ok(super::PlaceholderDiskState::Missing);
+        }
+        let ph = OpenOptions::new()
+            .open(full_path)
+            .map_err(|err| TgTrunkError::Filesystem(err.to_string()))?;
+        match ph.info() {
+            Ok(Some(info)) if info.is_in_sync() => {
+                Ok(super::PlaceholderDiskState::PlaceholderInSync)
+            }
+            Ok(Some(_)) => Ok(super::PlaceholderDiskState::PlaceholderDirty),
+            Ok(None) => Ok(super::PlaceholderDiskState::RegularFile),
+            Err(err) => Err(win_err(err)),
+        }
     }
 
     fn split_parent_and_leaf(
@@ -768,4 +841,6 @@ mod imp {
 
 pub use imp::WindowsCfapiProvider;
 #[cfg(target_os = "windows")]
-pub use imp::{CancelCallback, DeleteCallback, HydrationCallback, RenameCallback};
+pub use imp::{
+    CancelCallback, DeleteCallback, HydrationCallback, RenameCallback, inspect_placeholder_state,
+};

@@ -14,6 +14,7 @@ pub use caption::{
 pub use daemon_types::{
     BindingDraft, CachedFileEntry, CachedFilePage, DaemonAuthStep, DaemonCommand, DaemonEvent,
     DaemonHandshake, DaemonHealth, DaemonProtocolVersion, DaemonResponse, DaemonStatus,
+    TransferDirection,
 };
 pub use error::TgTrunkError;
 pub use mount_types::{
@@ -21,8 +22,8 @@ pub use mount_types::{
     VirtualMountEntry,
 };
 pub use ports::{
-    Clock, FileSystem, LocalStore, MetadataStore, SecretStore, SyncDaemonClient, Transport,
-    VirtualDriveProvider, WorkspaceStore,
+    Clock, FileSystem, LocalStore, MetadataStore, SecretStore, SnapshotIndexEntry,
+    SnapshotIndexStore, SyncDaemonClient, Transport, VirtualDriveProvider, WorkspaceStore,
 };
 pub use types::{
     AccountInfo, AppState, BindingEvent, BindingId, BindingStatus, ChannelId, ChannelRecord,

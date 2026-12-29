@@ -125,3 +125,98 @@ fn size_limit_and_batch_delta_thresholds_match_policy() {
     ));
     assert!(should_flush_delta_batch(1, BATCH_QUIET_WINDOW));
 }
+
+#[test]
+fn cumulative_mass_delete_guard_blocks_80_of_100_sequential_deletes_at_flush() {
+    let bid = BindingId::new();
+    let t0 = Instant::now();
+    let mut coalescer = WritebackCoalescer::new(WRITEBACK_DEBOUNCE);
+    for i in 0..80 {
+        let rel = RelPath::parse(&format!("Docs/file-{i}.txt")).expect("rel");
+        coalescer.push_delete_with_baseline(
+            bid,
+            NodeId::new(),
+            rel,
+            100,
+            t0 + Duration::from_millis(i * 5),
+        );
+    }
+    let outcome = coalescer.drain_ready_checked(t0 + Duration::from_secs(5));
+    assert!(
+        outcome.actions.is_empty(),
+        "must not allow individual deletes past cumulative >50% guard"
+    );
+    assert_eq!(outcome.blocked_mass_deletes.len(), 1);
+    assert_eq!(outcome.blocked_mass_deletes[0].deletes.len(), 80);
+    assert_eq!(outcome.blocked_mass_deletes[0].baseline_synced_count, 100);
+}
+
+#[test]
+fn file_too_big_disk_space_sharing_violation_conflict_and_progress_throttler() {
+    use tgtrunk_engine::writeback::{
+        DISK_SPACE_MARGIN_BYTES, PROGRESS_THROTTLE_INTERVAL, TransferProgressThrottler,
+        check_free_disk_space, is_file_too_big_error, is_sharing_violation_os_error,
+        mount_conflict_rel_path,
+    };
+    use tgtrunk_model::DeviceId;
+
+    assert!(is_file_too_big_error("400 FILE_TOO_BIG"));
+    assert!(is_file_too_big_error(
+        "exceeds Telegram 2000 MiB upload limit"
+    ));
+    assert!(!is_file_too_big_error("420 FLOOD_WAIT_10"));
+
+    assert!(check_free_disk_space(DISK_SPACE_MARGIN_BYTES + 100, 100).is_ok());
+    assert!(check_free_disk_space(DISK_SPACE_MARGIN_BYTES + 99, 100).is_err());
+
+    assert!(is_sharing_violation_os_error(Some(32)));
+    assert!(is_sharing_violation_os_error(Some(33)));
+    assert!(!is_sharing_violation_os_error(Some(2)));
+
+    let orig = RelPath::parse("Docs/report.docx").expect("rel");
+    let conflict = mount_conflict_rel_path(&orig, &DeviceId::new(), 1_700_000_000);
+    assert!(conflict.as_str().starts_with("Docs/report (conflict "));
+    assert!(conflict.as_str().ends_with(").docx"));
+
+    let mut throttler = TransferProgressThrottler::new(PROGRESS_THROTTLE_INTERVAL);
+    let bid = BindingId::new();
+    let t0 = Instant::now();
+    assert!(
+        throttler
+            .should_emit(bid, &orig, 0, 1000, false, t0)
+            .is_some(),
+        "start edge must emit"
+    );
+    assert!(
+        throttler
+            .should_emit(bid, &orig, 200, 1000, false, t0 + Duration::from_millis(50))
+            .is_none(),
+        "sub-250ms mid-stream update must throttle"
+    );
+    assert!(
+        throttler
+            .should_emit(
+                bid,
+                &orig,
+                500,
+                1000,
+                false,
+                t0 + Duration::from_millis(260)
+            )
+            .is_some(),
+        "elapsed >= 250ms must emit"
+    );
+    assert!(
+        throttler
+            .should_emit(
+                bid,
+                &orig,
+                1000,
+                1000,
+                false,
+                t0 + Duration::from_millis(270)
+            )
+            .is_some(),
+        "completion edge must always emit"
+    );
+}

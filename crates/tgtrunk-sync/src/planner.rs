@@ -8,11 +8,11 @@ use tgtrunk_model::{
     TreeSnapshot,
 };
 
-/// Standard Telegram single-file upload limit (2 GB, decimal).
-pub const MAX_FILE_BYTES_FREE: u64 = 2_000_000_000;
+/// Exact Telegram MTProto standard single-file upload limit (`4,000 * 512 KiB = 2,000 MiB`).
+pub const MAX_FILE_BYTES_FREE: u64 = 2_000 * 1024 * 1024;
 
-/// Telegram Premium single-file upload limit (4 GB, decimal).
-pub const MAX_FILE_BYTES_PREMIUM: u64 = 4_000_000_000;
+/// Exact Telegram MTProto Premium single-file upload limit (`8,000 * 512 KiB = 4,000 MiB`).
+pub const MAX_FILE_BYTES_PREMIUM: u64 = 4_000 * 1024 * 1024;
 
 /// Local file observation passed into the pure planner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -669,6 +669,12 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn upload_caps_match_exact_telegram_mtproto_part_limits() {
+        assert_eq!(MAX_FILE_BYTES_FREE, 2_000 * 1024 * 1024);
+        assert_eq!(MAX_FILE_BYTES_PREMIUM, 4_000 * 1024 * 1024);
     }
 
     #[test]

@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params, types::Type};
 use tgtrunk_model::{
-    BindingId, HydrationState, MountNodeState, NodeId, RelPath, Sha256Hex, SyncBinding,
-    TgTrunkError,
+    BindingId, ChannelId, HydrationState, MessageId, MountNodeState, NodeId, RelPath, Sha256Hex,
+    SnapshotIndexEntry, SnapshotIndexStore, SyncBinding, TgTrunkError,
 };
 
 use crate::sqlite_store::{lock_connection, storage_err};
@@ -290,11 +290,150 @@ impl SqliteWorkspaceStore {
         Ok(())
     }
 
-    /// Passively caches one snapshot's VersionVector metadata for zero-download auto-GC.
-    pub fn upsert_snapshot_index_entry(
+    /// Atomically renames a file or directory subtree across `synced_files`, suppression tables, and `transfer_queue`.
+    pub fn rename_virtual_subtree(
         &self,
-        entry: &SnapshotIndexEntry,
-    ) -> Result<(), TgTrunkError> {
+        binding_id: BindingId,
+        node_id: Option<&NodeId>,
+        old_rel_path: &RelPath,
+        new_rel_path: &RelPath,
+    ) -> Result<usize, TgTrunkError> {
+        let mut conn = lock_connection(&self.conn)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+        let bid = binding_id.to_string();
+        let old_str = old_rel_path.as_str();
+        let new_str = new_rel_path.as_str();
+        let old_prefix = format!("{old_str}/");
+
+        // Rewrite exact matches and descendants across synced_files (updating rel_path_fold + name).
+        let file_rows: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT node_id, rel_path FROM synced_files
+                     WHERE binding_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3)",
+                )
+                .map_err(storage_err)?;
+            let pattern = format!("{}%", escape_like_prefix(&old_prefix));
+            let rows = stmt
+                .query_map(params![bid, old_str, pattern], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(storage_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)?
+        };
+        let mut updated = 0_usize;
+        for (nid, cur_rel) in file_rows {
+            if let Some(target_nid) = node_id
+                && cur_rel == old_str
+                && nid != target_nid.to_string()
+            {
+                continue;
+            }
+            let rewritten = rewrite_subtree_path(&cur_rel, old_str, new_str)?;
+            let fold = crate::sqlite_store::fold_rel_path(&rewritten);
+            let name = rewritten
+                .as_str()
+                .rsplit('/')
+                .next()
+                .unwrap_or(rewritten.as_str());
+            tx.execute(
+                "UPDATE synced_files
+                 SET rel_path = ?3, rel_path_fold = ?4, name = ?5
+                 WHERE binding_id = ?1 AND node_id = ?2",
+                params![bid, nid, rewritten.as_str(), fold, name],
+            )
+            .map_err(storage_err)?;
+            updated += 1;
+        }
+
+        // Rewrite suppression tables in the same transaction so renamed dismissed/skipped nodes stay suppressed.
+        for table in ["local_dismissed_nodes", "os_skipped_nodes"] {
+            let sql_select = format!(
+                "SELECT node_id, rel_path FROM {table}
+                 WHERE binding_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3)"
+            );
+            let pattern = format!("{}%", escape_like_prefix(&old_prefix));
+            let rows: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(&sql_select).map_err(storage_err)?;
+                let mapped = stmt
+                    .query_map(params![bid, old_str, pattern], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(storage_err)?;
+                mapped.collect::<Result<Vec<_>, _>>().map_err(storage_err)?
+            };
+            let sql_update =
+                format!("UPDATE {table} SET rel_path = ?3 WHERE binding_id = ?1 AND node_id = ?2");
+            for (nid, cur_rel) in rows {
+                let rewritten = rewrite_subtree_path(&cur_rel, old_str, new_str)?;
+                tx.execute(&sql_update, params![bid, nid, rewritten.as_str()])
+                    .map_err(storage_err)?;
+            }
+        }
+
+        // Drop stale queued uploads referencing old paths so superseded uploads never resurrect old names.
+        let pattern = format!("{}%", escape_like_prefix(&old_prefix));
+        tx.execute(
+            "DELETE FROM transfer_queue
+             WHERE binding_id = ?1 AND kind = 'upload' AND (rel_path = ?2 OR rel_path LIKE ?3)",
+            params![bid, old_str, pattern],
+        )
+        .map_err(storage_err)?;
+
+        let queue_rows: Vec<(i64, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, rel_path FROM transfer_queue
+                     WHERE binding_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3)",
+                )
+                .map_err(storage_err)?;
+            let mapped = stmt
+                .query_map(params![bid, old_str, pattern], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(storage_err)?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(storage_err)?
+        };
+        for (id, cur_rel) in queue_rows {
+            let rewritten = rewrite_subtree_path(&cur_rel, old_str, new_str)?;
+            tx.execute(
+                "UPDATE transfer_queue SET rel_path = ?2 WHERE binding_id = ?1 AND id = ?3",
+                params![bid, rewritten.as_str(), id],
+            )
+            .map_err(storage_err)?;
+        }
+
+        tx.commit().map_err(storage_err)?;
+        Ok(updated)
+    }
+}
+
+fn escape_like_prefix(prefix: &str) -> String {
+    prefix
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+fn rewrite_subtree_path(
+    cur: &str,
+    old_root: &str,
+    new_root: &str,
+) -> Result<RelPath, TgTrunkError> {
+    let next = if cur == old_root {
+        new_root.to_owned()
+    } else if let Some(suffix) = cur.strip_prefix(&format!("{old_root}/")) {
+        format!("{new_root}/{suffix}")
+    } else {
+        cur.to_owned()
+    };
+    RelPath::parse(&next)
+}
+
+impl SnapshotIndexStore for SqliteWorkspaceStore {
+    fn upsert_snapshot_index_entry(&self, entry: &SnapshotIndexEntry) -> Result<(), TgTrunkError> {
         let conn = lock_connection(&self.conn)?;
         conn.execute(
             "INSERT INTO snapshot_index (
@@ -318,10 +457,9 @@ impl SqliteWorkspaceStore {
         Ok(())
     }
 
-    /// Lists indexed snapshots for one channel ordered oldest first.
-    pub fn list_snapshot_index_entries(
+    fn list_snapshot_index_entries(
         &self,
-        channel_id: tgtrunk_model::ChannelId,
+        channel_id: ChannelId,
     ) -> Result<Vec<SnapshotIndexEntry>, TgTrunkError> {
         let conn = lock_connection(&self.conn)?;
         let mut stmt = conn
@@ -335,9 +473,9 @@ impl SqliteWorkspaceStore {
         let rows = stmt
             .query_map(params![channel_id.get()], |row| {
                 Ok(SnapshotIndexEntry {
-                    channel_id: tgtrunk_model::ChannelId::new(row.get(0)?),
-                    msg_id: tgtrunk_model::MessageId::new(row.get(1)?),
-                    base_max_msg_id: tgtrunk_model::MessageId::new(row.get(2)?),
+                    channel_id: ChannelId::new(row.get(0)?),
+                    msg_id: MessageId::new(row.get(1)?),
+                    base_max_msg_id: MessageId::new(row.get(2)?),
                     created_at: row.get(3)?,
                     vv_blob: row.get(4)?,
                     is_legacy: row.get::<_, i64>(5)? != 0,
@@ -346,17 +484,20 @@ impl SqliteWorkspaceStore {
             .map_err(storage_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
     }
-}
 
-/// Passive local record of one channel snapshot's encoded Loro `VersionVector` (`0007`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SnapshotIndexEntry {
-    pub channel_id: tgtrunk_model::ChannelId,
-    pub msg_id: tgtrunk_model::MessageId,
-    pub base_max_msg_id: tgtrunk_model::MessageId,
-    pub created_at: i64,
-    pub vv_blob: Vec<u8>,
-    pub is_legacy: bool,
+    fn delete_snapshot_index_entry(
+        &self,
+        channel_id: ChannelId,
+        msg_id: MessageId,
+    ) -> Result<(), TgTrunkError> {
+        let conn = lock_connection(&self.conn)?;
+        conn.execute(
+            "DELETE FROM snapshot_index WHERE channel_id = ?1 AND msg_id = ?2",
+            params![channel_id.get(), msg_id.get()],
+        )
+        .map_err(storage_err)?;
+        Ok(())
+    }
 }
 
 fn row_to_mount_node_state(row: &Row<'_>) -> rusqlite::Result<MountNodeState> {
@@ -534,5 +675,149 @@ mod tests {
         })
         .expect("upsert dirty");
         assert_eq!(ws.list_dirty_mount_nodes().expect("dirty").len(), 1);
+    }
+
+    #[test]
+    fn rename_virtual_subtree_updates_descendants_suppressions_and_drops_stale_uploads() {
+        use tgtrunk_model::{DeviceId, FileEntry, QueueJobKind, WorkspaceStore};
+
+        let ws = SqliteWorkspaceStore::open_in_memory().expect("ws");
+        ws.upsert_channel(&ChannelRecord {
+            channel_id: ChannelId::new(-100_999),
+            title: "Courses".to_owned(),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            last_seen_at: Some(1),
+        })
+        .expect("channel");
+        let bid = BindingId::new();
+        ws.create_mount_only_binding(&SyncBinding {
+            binding_id: bid,
+            channel_id: ChannelId::new(-100_999),
+            local_root: None,
+            remote_prefix: None,
+            sync_mode: SyncMode::OnDemand,
+            delete_policy: DeletePolicy::Mirror,
+            paused: false,
+            created_at: 1,
+        })
+        .expect("binding");
+        let store = ws.binding_store(bid);
+        let n1 = NodeId::new();
+        let n2 = NodeId::new();
+        let n_sibling = NodeId::new();
+        let sha = Sha256Hex::parse(&"a".repeat(64)).expect("sha");
+        for (nid, p) in [
+            (n1, "Courses/2026/a.pdf"),
+            (n2, "Courses/2026/sub/b.pdf"),
+            (n_sibling, "Courses/20260/keep.pdf"),
+        ] {
+            store
+                .upsert_synced_file(&FileEntry {
+                    node_id: nid,
+                    rel_path: RelPath::parse(p).expect("rel"),
+                    name: p.rsplit('/').next().expect("name").to_owned(),
+                    size: 10,
+                    mtime: 1,
+                    sha256: sha.clone(),
+                    msg_id: Some(MessageId::new(1)),
+                    remote_file_id: None,
+                    device_id: DeviceId::new(),
+                })
+                .expect("seed file");
+        }
+        store
+            .mark_local_dismissed(&n2, &RelPath::parse("Courses/2026/sub/b.pdf").expect("rel"))
+            .expect("dismiss");
+        store
+            .enqueue_job(
+                QueueJobKind::Upload,
+                Some(n1),
+                &RelPath::parse("Courses/2026/a.pdf").expect("rel"),
+                None,
+            )
+            .expect("upload job");
+        store
+            .enqueue_job(
+                QueueJobKind::DeleteRemote,
+                Some(n2),
+                &RelPath::parse("Courses/2026/sub/b.pdf").expect("rel"),
+                Some(MessageId::new(1)),
+            )
+            .expect("delete job");
+
+        let count = ws
+            .rename_virtual_subtree(
+                bid,
+                None,
+                &RelPath::parse("Courses/2026").expect("old"),
+                &RelPath::parse("Courses/2027").expect("new"),
+            )
+            .expect("rename subtree");
+        assert_eq!(count, 2);
+        assert_eq!(
+            store
+                .get_synced_file_by_node(&n1)
+                .expect("n1")
+                .expect("present")
+                .rel_path
+                .as_str(),
+            "Courses/2027/a.pdf"
+        );
+        assert_eq!(
+            store
+                .get_synced_file_by_node(&n2)
+                .expect("n2")
+                .expect("present")
+                .rel_path
+                .as_str(),
+            "Courses/2027/sub/b.pdf"
+        );
+        // Sibling prefix (`20260`) must NOT be matched.
+        assert_eq!(
+            store
+                .get_synced_file_by_node(&n_sibling)
+                .expect("sib")
+                .expect("present")
+                .rel_path
+                .as_str(),
+            "Courses/20260/keep.pdf"
+        );
+        let jobs = store.list_pending_jobs().expect("jobs");
+        assert_eq!(jobs.len(), 1, "stale upload must be dropped");
+        assert_eq!(jobs[0].kind, QueueJobKind::DeleteRemote);
+        assert_eq!(jobs[0].rel_path.as_str(), "Courses/2027/sub/b.pdf");
+    }
+
+    #[test]
+    fn snapshot_index_store_upserts_lists_and_prunes_deleted_entries() {
+        let ws = SqliteWorkspaceStore::open_in_memory().expect("ws");
+        let ch = ChannelId::new(-100_555);
+        ws.upsert_channel(&ChannelRecord {
+            channel_id: ch,
+            title: "Snap".to_owned(),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            last_seen_at: Some(1),
+        })
+        .expect("channel");
+        let entry = SnapshotIndexEntry {
+            channel_id: ch,
+            msg_id: MessageId::new(10),
+            base_max_msg_id: MessageId::new(9),
+            created_at: 1_700_000_000,
+            vv_blob: vec![1, 2, 3],
+            is_legacy: false,
+        };
+        ws.upsert_snapshot_index_entry(&entry).expect("upsert");
+        assert_eq!(
+            ws.list_snapshot_index_entries(ch).expect("list"),
+            vec![entry]
+        );
+        ws.delete_snapshot_index_entry(ch, MessageId::new(10))
+            .expect("delete");
+        assert!(ws.list_snapshot_index_entries(ch).expect("list").is_empty());
     }
 }

@@ -32,11 +32,11 @@ jobs:
             daemon_exe: tgtrunkd
             tray_exe: tgtrunk-tray
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install Linux FUSE 3 and libc++ system libraries
         if: runner.os == 'Linux'
         run: |
@@ -102,7 +102,7 @@ jobs:
 
           archive="dist/tgtrunk-${version}-${{ matrix.target }}.zip"
           (cd "$stage_dir" && zip -r "../$(basename "$archive")" .)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bundle-${{ matrix.target }}
           path: dist/tgtrunk-*.zip
@@ -123,11 +123,11 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install Linux FUSE 3 and libc++ system libraries
         if: runner.os == 'Linux'
         run: |
@@ -143,7 +143,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
           merge-multiple: true
@@ -170,10 +170,10 @@ jobs:
           trap 'rm -f "$KEY_FILE"' EXIT
           chmod 600 "$KEY_FILE"
           printf '%s\n' "${MINISIGN_PRIVATE_KEY}" > "$KEY_FILE"
-          # Minisign signs prehashed Ed25519 ("ED") by default; never pass legacy `-l`.
-          printf '%s\n' "${MINISIGN_PASSWORD}" | minisign -S -s "$KEY_FILE" -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig
+          # Minisign signs prehashed Ed25519 ("ED") by default and binds the release tag in trusted comment.
+          printf '%s\n' "${MINISIGN_PASSWORD}" | minisign -S -s "$KEY_FILE" -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig -t "tag:${GITHUB_REF_NAME}"
           test -s SHA256SUMS.txt.minisig
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           files: |

@@ -218,6 +218,7 @@ fn alloc_message(
         file_name: Some(file_name.to_owned()),
         file_size: size,
         remote_file_id: Some(file_id),
+        date: edit_date,
         edit_date,
         is_pinned: false,
     };

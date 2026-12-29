@@ -317,6 +317,7 @@ mod tests {
             active_transfers: 0,
             synced_count: 0,
             sync_in_flight: false,
+            flood_wait_secs: None,
         });
         let p = RelPath::parse("docs/notes.md").expect("path");
         let emit = |st: &mut AppState, event: SyncEvent| {

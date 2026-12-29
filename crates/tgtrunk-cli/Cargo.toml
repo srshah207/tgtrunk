@@ -46,8 +46,8 @@ tracing-subscriber.workspace = true
 tui_confirm_dialog.workspace = true
 tui-input.workspace = true
 tui-tree-widget.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
 tgtrunk-ipc = { path = "../tgtrunk-ipc", features = ["test-support"] }
-zip.workspace = true

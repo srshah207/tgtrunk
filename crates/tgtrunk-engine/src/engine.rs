@@ -10,9 +10,9 @@ use std::time::{Duration, UNIX_EPOCH};
 use tgtrunk_model::{
     AppState, CaptionV1, ChannelId, Clock, DeletePolicy, DeviceId, FileEntry, FileSystem,
     IMMUTABLE_SNAPSHOT_KIND, ImmutableSnapshotCaption, LocalStore, MessageId, MetadataStore,
-    NodeId, QueueJobId, QueueJobKind, RelPath, RemoteMessage, RemoteUpdate, Sha256Hex, SyncEvent,
-    SyncMode, SyncSide, TgTrunkError, TransferProgress, Transport, TreeSnapshot,
-    format_immutable_snapshot_name,
+    NodeId, QueueJobId, QueueJobKind, RelPath, RemoteMessage, RemoteUpdate, Sha256Hex,
+    SnapshotIndexEntry, SnapshotIndexStore, SyncEvent, SyncMode, SyncSide, TgTrunkError,
+    TransferProgress, Transport, TreeSnapshot, format_immutable_snapshot_name,
 };
 use tgtrunk_sync::{
     LocalFileInput, LocalState, MAX_FILE_BYTES_FREE, MAX_FILE_BYTES_PREMIUM, PlanOptions,
@@ -39,6 +39,8 @@ const MAX_SELF_MSG_IDS: usize = 512;
 pub(crate) const REMOTE_UPDATE_COALESCE: Duration = Duration::from_millis(500);
 
 pub(crate) type EventSink = Arc<dyn Fn(&SyncEvent) + Send + Sync>;
+pub(crate) type FreshMetaFactory =
+    Arc<dyn Fn() -> Result<Arc<dyn MetadataStore>, TgTrunkError> + Send + Sync>;
 
 /// Scheduling, policy, and bounded-concurrency settings for `TgTrunkEngine`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -474,6 +476,8 @@ pub struct TgTrunkEngine<T, M, L, F, C> {
     binding_state: Arc<StdMutex<BindingRuntimeState>>,
     sync_in_flight: Arc<AtomicBool>,
     active_transfers: Arc<AtomicUsize>,
+    snapshot_index: Option<Arc<dyn SnapshotIndexStore>>,
+    fresh_meta_factory: Option<FreshMetaFactory>,
 }
 
 impl<T, M, L, F, C> Clone for TgTrunkEngine<T, M, L, F, C> {
@@ -494,6 +498,8 @@ impl<T, M, L, F, C> Clone for TgTrunkEngine<T, M, L, F, C> {
             binding_state: Arc::clone(&self.binding_state),
             sync_in_flight: Arc::clone(&self.sync_in_flight),
             active_transfers: Arc::clone(&self.active_transfers),
+            snapshot_index: self.snapshot_index.clone(),
+            fresh_meta_factory: self.fresh_meta_factory.clone(),
         }
     }
 }
@@ -557,7 +563,20 @@ where
             binding_state: Arc::new(StdMutex::new(BindingRuntimeState::new())),
             sync_in_flight: Arc::new(AtomicBool::new(false)),
             active_transfers: Arc::new(AtomicUsize::new(0)),
+            snapshot_index: None,
+            fresh_meta_factory: None,
         }
+    }
+
+    /// Attaches a narrow [`SnapshotIndexStore`] plus optional fresh-doc factory for exact VV caching.
+    pub fn with_snapshot_index(
+        mut self,
+        store: Arc<dyn SnapshotIndexStore>,
+        fresh_meta_factory: Option<FreshMetaFactory>,
+    ) -> Self {
+        self.snapshot_index = Some(store);
+        self.fresh_meta_factory = fresh_meta_factory;
+        self
     }
 
     pub(crate) fn set_policy(
@@ -1266,11 +1285,49 @@ where
                     reason: format!("failed to decode snapshot ({err}); deletes paused"),
                 });
             }
+            if let Some(index) = &self.snapshot_index {
+                let exact_vv = if let Some(factory) = &self.fresh_meta_factory {
+                    factory().ok().and_then(|tmp| {
+                        tmp.import_bytes(&bytes).ok()?;
+                        Some(tmp.version_vector())
+                    })
+                } else if selected_snaps.len() == 1 {
+                    Some(self.meta.version_vector())
+                } else {
+                    None
+                };
+                if let Some(vv_blob) = exact_vv {
+                    let _ = index.upsert_snapshot_index_entry(&SnapshotIndexEntry {
+                        channel_id,
+                        msg_id: msg.msg_id,
+                        base_max_msg_id: desc.base_max_msg_id,
+                        created_at: msg.date,
+                        vv_blob,
+                        is_legacy: !desc.is_immutable,
+                    });
+                }
+            }
             if desc.is_immutable {
                 self.channel_runtime
                     .lock_state()?
                     .imported_snapshot_ids
                     .insert(msg.msg_id);
+            }
+        }
+
+        // Prune indexed snapshots missing from live channel history so peer-deleted rows never inflate GC quorum.
+        if let Some(index) = &self.snapshot_index
+            && let Ok(existing_rows) = index.list_snapshot_index_entries(channel_id)
+        {
+            let live_ids: HashSet<MessageId> = pinned
+                .iter()
+                .chain(history.iter())
+                .map(|m| m.msg_id)
+                .collect();
+            for row in existing_rows {
+                if !live_ids.contains(&row.msg_id) {
+                    let _ = index.delete_snapshot_index_entry(channel_id, row.msg_id);
+                }
             }
         }
 
@@ -2347,7 +2404,17 @@ where
         *last_snapshot_edit_date = snap_msg.edit_date;
         state.checkpoint_msg_id = Some(snap_msg.msg_id);
         state.last_snapshot_edit_date = snap_msg.edit_date;
-        state.last_loro_vv = Some(vv);
+        state.last_loro_vv = Some(vv.clone());
+        if let Some(index) = &self.snapshot_index {
+            let _ = index.upsert_snapshot_index_entry(&SnapshotIndexEntry {
+                channel_id,
+                msg_id: snap_msg.msg_id,
+                base_max_msg_id: replayed_high_water,
+                created_at: snap_msg.date,
+                vv_blob: vv,
+                is_legacy: false,
+            });
+        }
 
         {
             let mut channel = self.channel_runtime.lock_state()?;

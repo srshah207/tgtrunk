@@ -501,6 +501,9 @@ pub struct RemoteMessage {
     pub file_name: Option<String>,
     pub file_size: u64,
     pub remote_file_id: Option<String>,
+    /// Telegram server-assigned send timestamp (Unix seconds); safe against client clock skew.
+    #[serde(default)]
+    pub date: i64,
     pub edit_date: i64,
     pub is_pinned: bool,
 }
@@ -895,6 +898,8 @@ pub struct BindingStatus {
     pub active_transfers: usize,
     pub synced_count: usize,
     pub sync_in_flight: bool,
+    #[serde(default)]
+    pub flood_wait_secs: Option<u64>,
 }
 
 /// Engine sync event tagged with the originating binding and channel.
@@ -985,6 +990,7 @@ mod tests {
             file_name: None,
             file_size: 0,
             remote_file_id: None,
+            date: 0,
             edit_date: 0,
             is_pinned: false,
         };
