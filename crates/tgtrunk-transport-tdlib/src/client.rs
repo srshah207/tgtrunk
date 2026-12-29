@@ -806,6 +806,21 @@ impl TdlibTransport {
             .map_err(|err| map_tdlib_error("check_authentication_password", err))
     }
 
+    pub async fn resend_code(&self) -> Result<(), TgTrunkError> {
+        functions::resend_authentication_code(
+            Some(tdlib_rs::enums::ResendCodeReason::UserRequest),
+            self.client_id,
+        )
+        .await
+        .map_err(|err| map_tdlib_error("resend_authentication_code", err))
+    }
+
+    pub async fn request_qr_code_auth(&self) -> Result<(), TgTrunkError> {
+        functions::request_qr_code_authentication(Vec::new(), self.client_id)
+            .await
+            .map_err(|err| map_tdlib_error("request_qr_code_authentication", err))
+    }
+
     pub async fn close(&self) -> Result<(), TgTrunkError> {
         functions::close(self.client_id)
             .await
@@ -1125,18 +1140,19 @@ impl Transport for TdlibTransport {
     }
 
     async fn create_private_channel(&self, title: &str) -> Result<ChannelSummary, TgTrunkError> {
+        let valid_title = validate_channel_title(title)?;
         let ChatEnum::Chat(chat) = functions::create_new_supergroup_chat(
-            title.to_owned(),
+            valid_title,
             false,
             true,
-            String::new(),
+            CHANNEL_DESCRIPTION.to_owned(),
             None,
             0,
             false,
             self.client_id,
         )
         .await
-        .map_err(|err| map_tdlib_error("create_new_supergroup_chat", err))?;
+        .map_err(map_create_channel_error)?;
 
         Ok(ChannelSummary {
             id: ChannelId::new(chat.id),
@@ -1624,6 +1640,61 @@ fn remove_file_ignore_missing(path: &Path) -> Result<(), TgTrunkError> {
             path.display()
         ))),
     }
+}
+
+const CHANNEL_DESCRIPTION: &str = "Private file sync channel managed by TgTrunk.";
+const MAX_CHANNEL_TITLE_CHARS: usize = 128;
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn validate_channel_title(raw: &str) -> Result<String, TgTrunkError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(TgTrunkError::InvalidState(
+            "Enter a name for the new private channel".to_owned(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_CHANNEL_TITLE_CHARS {
+        return Err(TgTrunkError::InvalidState(format!(
+            "Channel name must be {MAX_CHANNEL_TITLE_CHARS} characters or fewer"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn parse_flood_wait_secs(message: &str) -> Option<u32> {
+    let upper = message.to_ascii_uppercase();
+    if let Some(rest) = upper.split("FLOOD_WAIT_").nth(1) {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return digits.parse::<u32>().ok();
+    }
+    if let Some(rest) = upper.split("RETRY AFTER ").nth(1) {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return digits.parse::<u32>().ok();
+    }
+    None
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn map_create_channel_error(err: TdError) -> TgTrunkError {
+    if err.code == 406 {
+        return TgTrunkError::Transport(
+            "Telegram temporarily restricts new channel creation on this account. Use an existing channel or check @SpamBot in Telegram."
+                .to_owned(),
+        );
+    }
+    if err.message.contains("CHANNELS_TOO_MUCH") {
+        return TgTrunkError::Transport(
+            "Your Telegram account is at its channel limit. Pick an existing channel (and use a subfolder inside it) or leave an unused channel."
+                .to_owned(),
+        );
+    }
+    if let Some(secs) = parse_flood_wait_secs(&err.message) {
+        return TgTrunkError::Transport(format!(
+            "Telegram asked us to wait {secs}s before creating another channel. You can reuse an existing channel with a subfolder."
+        ));
+    }
+    map_tdlib_error("create_new_supergroup_chat", err)
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -2766,5 +2837,45 @@ mod tests {
                 .await
                 .expect("closed channel should resolve");
         });
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn create_channel_validation_and_error_mapping() {
+        assert!(validate_channel_title("   ").is_err());
+        assert!(validate_channel_title(&"a".repeat(129)).is_err());
+        assert_eq!(
+            validate_channel_title("  Work Vault  ").unwrap(),
+            "Work Vault"
+        );
+        assert_eq!(parse_flood_wait_secs("FLOOD_WAIT_42"), Some(42));
+        assert_eq!(
+            parse_flood_wait_secs("Too Many Requests: retry after 17"),
+            Some(17)
+        );
+        assert_eq!(parse_flood_wait_secs("CHAT_TITLE_EMPTY"), None);
+
+        let too_many = map_create_channel_error(TdError {
+            code: 400,
+            message: "CHANNELS_TOO_MUCH".to_owned(),
+        })
+        .to_string();
+        assert!(too_many.contains("channel limit") && too_many.contains("subfolder"));
+
+        let flood = map_create_channel_error(TdError {
+            code: 420,
+            message: "FLOOD_WAIT_42".to_owned(),
+        })
+        .to_string();
+        assert!(flood.contains("42s"));
+
+        let restricted = map_create_channel_error(TdError {
+            code: 406,
+            message: "SECRET_INTERNAL_406_TEXT".to_owned(),
+        })
+        .to_string();
+        assert!(
+            restricted.contains("restricts") && !restricted.contains("SECRET_INTERNAL_406_TEXT")
+        );
     }
 }
