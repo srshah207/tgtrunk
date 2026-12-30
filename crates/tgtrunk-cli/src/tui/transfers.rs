@@ -109,6 +109,10 @@ pub struct SyncProgressSnapshot {
     pub active_count: usize,
     pub queued_count: usize,
     pub pending_count: usize,
+    pub active_uploads: usize,
+    pub active_downloads: usize,
+    pub pending_uploads: usize,
+    pub pending_downloads: usize,
     pub speed_bps: u64,
     pub overall_pct: Option<u8>,
     pub bytes_done: u64,
@@ -119,6 +123,61 @@ pub struct SyncProgressSnapshot {
     pub any_in_flight: bool,
 }
 
+/// Single-source directional summary shared by sidebar `Live Sync`, topbar pill, and bottom bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectionBadge {
+    Neutral(usize),
+    Upload(usize),
+    Download(usize),
+    Both { uploads: usize, downloads: usize },
+}
+
+impl DirectionBadge {
+    /// Exposes direction arrows only when every item in `total` has a known direction.
+    pub fn from_counts(uploads: usize, downloads: usize, total: usize) -> Self {
+        let known = uploads + downloads;
+        if known == 0 || known < total {
+            return Self::Neutral(total);
+        }
+        match (uploads, downloads) {
+            (u, d) if u > 0 && d > 0 => Self::Both {
+                uploads: u,
+                downloads: d,
+            },
+            (u, 0) if u > 0 => Self::Upload(u),
+            (0, d) if d > 0 => Self::Download(d),
+            _ => Self::Neutral(0),
+        }
+    }
+
+    pub fn text(self) -> String {
+        match self {
+            Self::Neutral(n) => n.to_string(),
+            Self::Upload(u) => format!("↑ {u}"),
+            Self::Download(d) => format!("↓ {d}"),
+            Self::Both { uploads, downloads } => format!("↑{uploads} ↓{downloads}"),
+        }
+    }
+}
+
+impl SyncProgressSnapshot {
+    pub fn pending_badge(&self) -> DirectionBadge {
+        DirectionBadge::from_counts(
+            self.pending_uploads,
+            self.pending_downloads,
+            self.pending_count,
+        )
+    }
+
+    pub fn active_badge(&self) -> DirectionBadge {
+        DirectionBadge::from_counts(
+            self.active_uploads,
+            self.active_downloads,
+            self.active_count,
+        )
+    }
+}
+
 /// Single source of truth derived from bindings + live `TransferTracker`.
 pub fn compute_sync_progress(
     bindings: &[BindingStatus],
@@ -126,6 +185,24 @@ pub fn compute_sync_progress(
 ) -> SyncProgressSnapshot {
     let in_prog = transfers.in_progress_items();
     let queued = transfers.queued_items();
+    let active_uploads = in_prog
+        .iter()
+        .filter(|t| t.direction == TransferDirection::Upload)
+        .count();
+    let active_downloads = in_prog
+        .iter()
+        .filter(|t| t.direction == TransferDirection::Download)
+        .count();
+    let pending_uploads = active_uploads
+        + queued
+            .iter()
+            .filter(|t| t.direction == TransferDirection::Upload)
+            .count();
+    let pending_downloads = active_downloads
+        + queued
+            .iter()
+            .filter(|t| t.direction == TransferDirection::Download)
+            .count();
     let db_pending: usize = bindings.iter().map(|b| b.pending_jobs).sum();
     let pending_count = (in_prog.len() + queued.len()).max(db_pending);
     let (bytes_done, bytes_total) = transfers.total_bytes_summary();
@@ -142,6 +219,10 @@ pub fn compute_sync_progress(
         active_count: in_prog.len(),
         queued_count: queued.len(),
         pending_count,
+        active_uploads,
+        active_downloads,
+        pending_uploads,
+        pending_downloads,
         speed_bps: transfers.total_speed_bps(),
         overall_pct: transfers.overall_pct(),
         bytes_done,

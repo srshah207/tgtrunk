@@ -899,3 +899,146 @@ fn live_sync_distinguishes_upload_and_download_direction_and_colors() {
         "upload gauge must use blue and download gauge green"
     );
 }
+
+#[test]
+fn live_sync_badge_and_topbar_show_upload_download_both_and_unknown_scan() {
+    let t = graphite();
+    let mib = 1_048_576_u64;
+    let render_home =
+        |pending_jobs: usize, items: Vec<(String, TransferDirection, TransferPhase)>| {
+            let (mut s, mut v, bid) = app_with_binding(pending_jobs, true);
+            for (name, dir, phase) in items {
+                let mut item =
+                    mk_transfer(bid, &name, phase, 25 * mib, 100 * mib, 2 * mib, Some(38));
+                item.direction = dir;
+                s.transfers.active.push(item);
+            }
+            v.workspace.scope = WorkspaceScope::Home;
+            draw(120, 32, &s, &mut v, &t)
+        };
+    let row_text = |buf: &ratatui::buffer::Buffer, y: u16| -> String {
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+    };
+    let sidebar_live_row = |buf: &ratatui::buffer::Buffer| -> (u16, String) {
+        (0..buf.area.height)
+            .find_map(|y| {
+                let line = row_text(buf, y);
+                line.contains("Live Sync").then_some((y, line))
+            })
+            .expect("sidebar must render Live Sync row")
+    };
+
+    // Upload only
+    let up_buf = render_home(
+        2,
+        vec![
+            (
+                "u1.zip".to_owned(),
+                TransferDirection::Upload,
+                TransferPhase::Uploading,
+            ),
+            (
+                "u2.zip".to_owned(),
+                TransferDirection::Upload,
+                TransferPhase::Queued,
+            ),
+        ],
+    );
+    let (up_y, up_line) = sidebar_live_row(&up_buf);
+    let up_top = row_text(&up_buf, 0);
+    assert!(up_line.contains("↑ 2"), "sidebar upload: {up_line}");
+    assert!(up_top.contains("↑ 1"), "topbar upload: {up_top}");
+    assert!(
+        (0..24)
+            .any(|x| up_buf[(x, up_y)].symbol() == "↑" && up_buf[(x, up_y)].fg == t.accent_hover),
+        "sidebar upload arrow must be blue"
+    );
+
+    // Download only
+    let dn_buf = render_home(
+        2,
+        vec![
+            (
+                "d1.zip".to_owned(),
+                TransferDirection::Download,
+                TransferPhase::Downloading,
+            ),
+            (
+                "d2.zip".to_owned(),
+                TransferDirection::Download,
+                TransferPhase::Queued,
+            ),
+        ],
+    );
+    let (dn_y, dn_line) = sidebar_live_row(&dn_buf);
+    let dn_top = row_text(&dn_buf, 0);
+    assert!(dn_line.contains("↓ 2"), "sidebar download: {dn_line}");
+    assert!(
+        !dn_line.contains('↑'),
+        "sidebar download must not show ↑: {dn_line}"
+    );
+    assert!(dn_top.contains("↓ 1"), "topbar download: {dn_top}");
+    assert!(
+        (0..24).any(|x| dn_buf[(x, dn_y)].symbol() == "↓" && dn_buf[(x, dn_y)].fg == t.ok),
+        "sidebar download arrow must be green"
+    );
+
+    // Both uploading and downloading
+    let both_buf = render_home(
+        2,
+        vec![
+            (
+                "u1.zip".to_owned(),
+                TransferDirection::Upload,
+                TransferPhase::Uploading,
+            ),
+            (
+                "d1.zip".to_owned(),
+                TransferDirection::Download,
+                TransferPhase::Downloading,
+            ),
+        ],
+    );
+    let (both_y, both_line) = sidebar_live_row(&both_buf);
+    let both_top = row_text(&both_buf, 0);
+    assert!(both_line.contains("↑1 ↓1"), "sidebar both: {both_line}");
+    assert!(both_top.contains("↑1 ↓1"), "topbar both: {both_top}");
+    assert!(
+        (0..24)
+            .any(|x| both_buf[(x, both_y)].symbol() == "↑"
+                && both_buf[(x, both_y)].fg == t.accent_hover),
+        "both upload arrow must be blue"
+    );
+    assert!(
+        (0..24).any(|x| both_buf[(x, both_y)].symbol() == "↓" && both_buf[(x, both_y)].fg == t.ok),
+        "both download arrow must be green"
+    );
+
+    // Pending count known from DB before queue items populate (direction unknown)
+    let unk_buf = render_home(2, Vec::new());
+    let (_, unk_line) = sidebar_live_row(&unk_buf);
+    assert!(unk_line.contains(" 2 "), "sidebar unknown: {unk_line}");
+    assert!(
+        !unk_line.contains('↑') && !unk_line.contains('↓'),
+        "unknown direction must never guess an arrow: {unk_line}"
+    );
+
+    // Partial seed (DB reports 5 pending, only 1 upload seeded so far): show full 5, never ↑ 1
+    let partial_buf = render_home(
+        5,
+        vec![(
+            "u1.zip".to_owned(),
+            TransferDirection::Upload,
+            TransferPhase::Uploading,
+        )],
+    );
+    let (_, partial_line) = sidebar_live_row(&partial_buf);
+    assert!(
+        partial_line.contains(" 5 "),
+        "sidebar partial: {partial_line}"
+    );
+    assert!(
+        !partial_line.contains('↑') && !partial_line.contains('↓'),
+        "partial seed must not undercount or guess direction: {partial_line}"
+    );
+}

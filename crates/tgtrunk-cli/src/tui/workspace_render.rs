@@ -25,7 +25,7 @@ use super::modal_host::ModalKind;
 use super::state::{AppState, ConnectionStatus, FileRow, FileStatusKind};
 use super::text_fit::{display_width, truncate_end, truncate_filename};
 use super::theme::ThemeTokens;
-use super::transfers::TransferDirection;
+use super::transfers::DirectionBadge;
 use super::widgets::pluralize;
 use super::workspace::{WorkspaceOverlay, WorkspaceScope, WorkspaceState, leaf_folder_name};
 use super::workspace_overlays;
@@ -267,12 +267,12 @@ fn render_sidebar(
         .push(Rect::new(area.x, y, 3, 1), HomeHitTarget::QuitDot);
     y = y.saturating_add(2);
 
-    let item_row = |f: &mut Frame<'_>,
-                    ws: &mut WorkspaceState,
-                    y: &mut u16,
-                    label: &str,
-                    count: Option<String>,
-                    scope: WorkspaceScope| {
+    let render_row = |f: &mut Frame<'_>,
+                      ws: &mut WorkspaceState,
+                      y: &mut u16,
+                      label: &str,
+                      badge: Option<(String, Vec<Span<'static>>)>,
+                      scope: WorkspaceScope| {
         if *y >= max_y {
             return;
         }
@@ -290,7 +290,7 @@ fn render_sidebar(
         };
         let dot = if active { "● " } else { "  " };
         let dot_fg = if active { t.focus_ring } else { t.muted };
-        let cnt_str = count.unwrap_or_default();
+        let (cnt_str, cnt_spans) = badge.unwrap_or_default();
         let cnt_w = cnt_str.chars().count() as u16;
         let cols = Layout::horizontal([
             C::Min(4),
@@ -316,17 +316,30 @@ fn render_sidebar(
             cols[0],
         );
         if !cnt_str.is_empty() {
+            let mut spans = if cnt_spans.is_empty() {
+                vec![Span::styled(cnt_str, Style::default().fg(t.muted).bg(bg))]
+            } else {
+                cnt_spans
+                    .into_iter()
+                    .map(|sp| sp.patch_style(Style::default().bg(bg)))
+                    .collect()
+            };
+            spans.push(Span::styled(" ", Style::default().bg(bg)));
             f.render_widget(
-                Paragraph::new(Line::styled(
-                    format!("{cnt_str} "),
-                    Style::default().fg(t.muted).bg(bg),
-                ))
-                .alignment(Alignment::Right),
+                Paragraph::new(Line::from(spans)).alignment(Alignment::Right),
                 cols[1],
             );
         }
         ws.hitmap.push(pill, target);
         *y += 1;
+    };
+    let item_row = |f: &mut Frame<'_>,
+                    ws: &mut WorkspaceState,
+                    y: &mut u16,
+                    label: &str,
+                    count: Option<String>,
+                    scope: WorkspaceScope| {
+        render_row(f, ws, y, label, count.map(|s| (s, Vec::new())), scope);
     };
 
     item_row(f, ws, &mut y, "Home", None, WorkspaceScope::Home);
@@ -347,17 +360,13 @@ fn render_sidebar(
         WorkspaceScope::Recent,
     );
     let snap = super::transfers::compute_sync_progress(&state.bindings, &state.transfers);
-    let live_lbl = if snap.pending_count > 0 {
-        format!("↑ {}", snap.pending_count)
-    } else {
-        "0".to_owned()
-    };
-    item_row(
+    let live_badge = snap.pending_badge();
+    render_row(
         f,
         ws,
         &mut y,
         "Live Sync",
-        Some(live_lbl),
+        Some((live_badge.text(), direction_badge_spans(live_badge, t))),
         WorkspaceScope::LiveSync,
     );
     let skip_lbl = if skipped_n > 0 {
@@ -486,9 +495,10 @@ fn render_toolbar(
     let snap = super::transfers::compute_sync_progress(&state.bindings, &state.transfers);
     let active_n = snap.active_count;
     let xfer_lbl = if active_n > 0 {
+        let dir = snap.active_badge().text();
         match snap.overall_pct {
-            Some(pct) => format!("↑ {active_n} · {pct}%"),
-            None => format!("↑ {active_n}"),
+            Some(pct) => format!("{dir} · {pct}%"),
+            None => dir,
         }
     } else {
         String::new()
@@ -1038,19 +1048,10 @@ fn render_footer(
         ConnectionStatus::Connecting => ("Connecting…".to_owned(), t.muted),
         ConnectionStatus::Syncing { .. } => {
             let dir_suffix = if snap.has_downloading {
-                let in_prog = state.transfers.in_progress_items();
-                let ups = in_prog
-                    .iter()
-                    .filter(|i| i.direction == TransferDirection::Upload)
-                    .count();
-                let dns = in_prog
-                    .iter()
-                    .filter(|i| i.direction == TransferDirection::Download)
-                    .count();
-                if ups > 0 {
-                    format!(" · ↑ {ups}  ↓ {dns}")
+                if snap.active_uploads > 0 {
+                    format!(" · ↑ {}  ↓ {}", snap.active_uploads, snap.active_downloads)
                 } else {
-                    format!(" · ↓ {dns}")
+                    format!(" · ↓ {}", snap.active_downloads)
                 }
             } else {
                 String::new()
@@ -1104,6 +1105,26 @@ fn render_footer(
         .style(Style::default().bg(t.chrome)),
         cols[1],
     );
+}
+
+fn direction_badge_spans(badge: DirectionBadge, t: &ThemeTokens) -> Vec<Span<'static>> {
+    match badge {
+        DirectionBadge::Neutral(n) => {
+            vec![Span::styled(n.to_string(), Style::default().fg(t.muted))]
+        }
+        DirectionBadge::Upload(u) => vec![Span::styled(
+            format!("↑ {u}"),
+            Style::default().fg(t.accent_hover),
+        )],
+        DirectionBadge::Download(d) => {
+            vec![Span::styled(format!("↓ {d}"), Style::default().fg(t.ok))]
+        }
+        DirectionBadge::Both { uploads, downloads } => vec![
+            Span::styled(format!("↑{uploads}"), Style::default().fg(t.accent_hover)),
+            Span::raw(" "),
+            Span::styled(format!("↓{downloads}"), Style::default().fg(t.ok)),
+        ],
+    }
 }
 
 fn render_hrule(f: &mut Frame<'_>, area: Rect, t: &ThemeTokens) {
