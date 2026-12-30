@@ -1,12 +1,13 @@
-//! GOAL: Real-time transfer telemetry, EWMA speed/ETA, and strict per-file status resolution.
-//! FLOW: `SyncEvent` -> `TransferTracker` -> `LiveSync` page & `resolve_file_status` in `FileTable`.
-//! INVARIANT: NEVER stamp binding aggregate `pending_jobs` ("24 left") onto individual file rows.
+//! GOAL: Real-time transfer telemetry, EWMA speed/ETA, single-source snapshot, and per-file status.
+//! FLOW: `SyncEvent` -> `TransferTracker` -> `compute_sync_progress` -> Sidebar/Footer/KPIs/LiveSync.
+//! INVARIANT: Pending > 0 must NEVER display `"All folders are up to date"` or `"24 left"` on file rows.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use tgtrunk_model::BindingId;
+pub use tgtrunk_model::TransferDirection;
+use tgtrunk_model::{BindingId, BindingStatus};
 
 use super::state::{FileRow, FileStatusKind};
 
@@ -14,15 +15,7 @@ const MAX_COMPLETED_HISTORY: usize = 25;
 const MAX_FAILED_HISTORY: usize = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransferDirection {
-    Upload,
-    #[allow(dead_code)] // Emitted by download stream wiring.
-    Download,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferPhase {
-    #[allow(dead_code)] // Emitted during async file hashing prior to upload.
     Hashing,
     Uploading,
     Downloading,
@@ -105,6 +98,56 @@ impl FileSyncStatus {
     }
 }
 
+/// Unified snapshot driving sidebar badge, footer pill, Home KPIs, toolbar, and Live Sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncProgressSnapshot {
+    pub active_count: usize,
+    pub queued_count: usize,
+    pub pending_count: usize,
+    pub speed_bps: u64,
+    pub overall_pct: Option<u8>,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub has_uploading: bool,
+    pub has_downloading: bool,
+    pub has_hashing: bool,
+    pub any_in_flight: bool,
+}
+
+/// Single source of truth derived from bindings + live `TransferTracker`.
+pub fn compute_sync_progress(
+    bindings: &[BindingStatus],
+    transfers: &TransferTracker,
+) -> SyncProgressSnapshot {
+    let in_prog = transfers.in_progress_items();
+    let queued = transfers.queued_items();
+    let db_pending: usize = bindings.iter().map(|b| b.pending_jobs).sum();
+    let pending_count = (in_prog.len() + queued.len()).max(db_pending);
+    let (bytes_done, bytes_total) = transfers.total_bytes_summary();
+    let has_uploading = in_prog.iter().any(|t| t.phase == TransferPhase::Uploading);
+    let has_downloading = in_prog
+        .iter()
+        .any(|t| t.phase == TransferPhase::Downloading);
+    let has_hashing = in_prog.iter().any(|t| t.phase == TransferPhase::Hashing);
+    let any_in_flight = has_uploading
+        || has_downloading
+        || has_hashing
+        || bindings.iter().any(|b| b.sync_in_flight);
+    SyncProgressSnapshot {
+        active_count: in_prog.len(),
+        queued_count: queued.len(),
+        pending_count,
+        speed_bps: transfers.total_speed_bps(),
+        overall_pct: transfers.overall_pct(),
+        bytes_done,
+        bytes_total,
+        has_uploading,
+        has_downloading,
+        has_hashing,
+        any_in_flight,
+    }
+}
+
 /// Pure 9-level per-file resolver — never leaks binding-level `"24 left"` onto file rows.
 pub fn resolve_file_status(row: &FileRow, transfers: &[ActiveTransfer]) -> FileSyncStatus {
     let key = ActiveTransfer::key(row.binding_id, row.rel_path.as_str());
@@ -135,7 +178,7 @@ pub struct TransferTracker {
     pub active: Vec<ActiveTransfer>,
     pub completed: VecDeque<ActiveTransfer>,
     pub issues: VecDeque<ActiveTransfer>,
-    samples: std::collections::HashMap<String, (u64, Instant)>,
+    samples: HashMap<String, (u64, Instant)>,
 }
 
 impl TransferTracker {
@@ -176,7 +219,7 @@ impl TransferTracker {
             .filter(|t| {
                 matches!(
                     t.phase,
-                    TransferPhase::Uploading | TransferPhase::Downloading
+                    TransferPhase::Hashing | TransferPhase::Uploading | TransferPhase::Downloading
                 )
             })
             .map(|t| t.speed_bps)
@@ -202,11 +245,34 @@ impl TransferTracker {
         })
     }
 
+    /// Adds missing queued transfers without overwriting any active or paused item.
+    pub fn seed_queue(&mut self, items: Vec<ActiveTransfer>) {
+        for item in items {
+            if self.active.iter().any(|x| x.id == item.id) {
+                continue;
+            }
+            self.active.push(item);
+        }
+    }
+
+    /// Syncs `Queued` items with persisted SQLite `transfer_queue` for non-running bindings.
+    pub fn reconcile_db_queue(
+        &mut self,
+        db_items: Vec<ActiveTransfer>,
+        in_flight_bindings: &HashSet<BindingId>,
+    ) {
+        let keep_ids: HashSet<String> = db_items.iter().map(|i| i.id.clone()).collect();
+        self.active.retain(|item| {
+            item.phase != TransferPhase::Queued
+                || in_flight_bindings.contains(&item.binding_id)
+                || keep_ids.contains(&item.id)
+        });
+        self.seed_queue(db_items);
+    }
+
     pub fn record_progress(&mut self, mut item: ActiveTransfer, now: Instant) {
         if let Some((prev_bytes, prev_at)) = self.samples.get(&item.id) {
-            let dt = now
-                .saturating_duration_since(*prev_bytes_at(prev_at))
-                .as_secs_f64();
+            let dt = now.saturating_duration_since(*prev_at).as_secs_f64();
             if dt >= 0.05 && item.bytes_done >= *prev_bytes {
                 let inst = ((item.bytes_done - *prev_bytes) as f64 / dt) as u64;
                 let prev_speed = self
@@ -233,6 +299,13 @@ impl TransferTracker {
         }
     }
 
+    pub fn direction_for(&self, id: &str) -> TransferDirection {
+        self.active
+            .iter()
+            .find(|x| x.id == id)
+            .map_or(TransferDirection::Upload, |x| x.direction)
+    }
+
     pub fn mark_completed(&mut self, id: &str) {
         self.samples.remove(id);
         if let Some(pos) = self.active.iter().position(|x| x.id == id) {
@@ -250,14 +323,12 @@ impl TransferTracker {
     pub fn mark_issue(&mut self, mut item: ActiveTransfer) {
         self.samples.remove(&item.id);
         self.active.retain(|x| x.id != item.id);
-        if item.phase == TransferPhase::Failed || item.phase == TransferPhase::SkippedTooLarge {
-            self.issues.push_front(item);
-            while self.issues.len() > MAX_FAILED_HISTORY {
-                self.issues.pop_back();
-            }
-        } else {
+        if item.phase != TransferPhase::SkippedTooLarge {
             item.phase = TransferPhase::Failed;
-            self.issues.push_front(item);
+        }
+        self.issues.push_front(item);
+        while self.issues.len() > MAX_FAILED_HISTORY {
+            self.issues.pop_back();
         }
     }
 
@@ -307,10 +378,6 @@ impl TransferTracker {
         }
         self.active.retain(|t| t.binding_id != binding_id);
     }
-}
-
-const fn prev_bytes_at(at: &Instant) -> &Instant {
-    at
 }
 
 /// Formats seconds into compact calm ETA copy (`~1m 08s left`, `~42s left`).

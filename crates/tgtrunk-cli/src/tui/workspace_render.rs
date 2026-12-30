@@ -345,13 +345,9 @@ fn render_sidebar(
         Some(state.file_rows.len().min(24).to_string()),
         WorkspaceScope::Recent,
     );
-    let live_n = state
-        .transfers
-        .active
-        .len()
-        .max(state.bindings.iter().map(|b| b.pending_jobs).sum::<usize>());
-    let live_lbl = if live_n > 0 {
-        format!("↑ {live_n}")
+    let snap = super::transfers::compute_sync_progress(&state.bindings, &state.transfers);
+    let live_lbl = if snap.pending_count > 0 {
+        format!("↑ {}", snap.pending_count)
     } else {
         "0".to_owned()
     };
@@ -391,12 +387,13 @@ fn render_sidebar(
     );
     for b in state.bindings.iter().skip(ws.sidebar_scroll) {
         let leaf = leaf_folder_name(b.binding.local_root.as_deref());
+        let cnt = state.file_index.sidebar_count_label(b);
         item_row(
             f,
             ws,
             &mut y,
             &leaf,
-            Some(b.synced_count.to_string()),
+            Some(cnt),
             WorkspaceScope::Folder(b.binding.binding_id),
         );
     }
@@ -485,12 +482,10 @@ fn render_toolbar(
     f.render_widget(Block::default().style(Style::default().bg(t.chrome)), area);
     // Reserve 1-col right margin inside toolbar so rightmost ` ⚙ ` pill NEVER clips.
     let inner = Rect::new(area.x, area.y, area.width.saturating_sub(1), 1);
-    let active_n = state
-        .active_transfers
-        .len()
-        .max(state.transfers.in_progress_items().len());
+    let snap = super::transfers::compute_sync_progress(&state.bindings, &state.transfers);
+    let active_n = state.active_transfers.len().max(snap.active_count);
     let xfer_lbl = if active_n > 0 {
-        match state.transfers.overall_pct() {
+        match snap.overall_pct {
             Some(pct) => format!("↑ {active_n} · {pct}%"),
             None => format!("↑ {active_n}"),
         }
@@ -513,9 +508,29 @@ fn render_toolbar(
     };
     let traffic_w = if show_traffic_lights { 7_u16 } else { 0 };
     if ws.scope == WorkspaceScope::LiveSync {
+        let all_paused = state.all_paused();
+        let can_pause =
+            all_paused || snap.active_count > 0 || snap.queued_count > 0 || snap.pending_count > 0;
+        let pause_lbl = if all_paused {
+            "Resume All"
+        } else {
+            "Pause All"
+        };
+        let pause_variant = if all_paused {
+            ButtonVariant::Tinted
+        } else if can_pause {
+            ButtonVariant::Secondary
+        } else {
+            ButtonVariant::Disabled
+        };
+        let clear_variant = if state.transfers.completed.is_empty() {
+            ButtonVariant::Disabled
+        } else {
+            ButtonVariant::Secondary
+        };
         let sync_w = MacButton::width("Sync All", ButtonVariant::Secondary);
-        let pause_w = MacButton::width("Pause All", ButtonVariant::Secondary);
-        let clear_w = MacButton::width("Clear Done", ButtonVariant::Secondary);
+        let pause_w = MacButton::width(pause_lbl, pause_variant);
+        let clear_w = MacButton::width("Clear Done", clear_variant);
         let lcols = Layout::horizontal([
             C::Length(traffic_w),
             C::Length(3),
@@ -570,8 +585,8 @@ fn render_toolbar(
         MacButton::render_frame(
             f,
             lcols[6],
-            "Pause All",
-            ButtonVariant::Secondary,
+            pause_lbl,
+            pause_variant,
             ButtonState::Normal,
             t.chrome,
             t,
@@ -580,15 +595,19 @@ fn render_toolbar(
             f,
             lcols[8],
             "Clear Done",
-            ButtonVariant::Secondary,
+            clear_variant,
             ButtonState::Normal,
             t.chrome,
             t,
         );
         ws.hitmap.push(lcols[4], HomeHitTarget::LiveSyncAllBtn);
-        ws.hitmap.push(lcols[6], HomeHitTarget::LiveSyncPauseAllBtn);
-        ws.hitmap
-            .push(lcols[8], HomeHitTarget::LiveSyncClearDoneBtn);
+        if can_pause {
+            ws.hitmap.push(lcols[6], HomeHitTarget::LiveSyncPauseAllBtn);
+        }
+        if !state.transfers.completed.is_empty() {
+            ws.hitmap
+                .push(lcols[8], HomeHitTarget::LiveSyncClearDoneBtn);
+        }
         return;
     }
 
@@ -1013,10 +1032,10 @@ fn render_footer(
     t: &ThemeTokens,
 ) {
     let bytes: u64 = rows.iter().map(|r| r.size).sum();
-    let total_pending: usize = state.bindings.iter().map(|b| b.pending_jobs).sum();
+    let snap = super::transfers::compute_sync_progress(&state.bindings, &state.transfers);
     let (status_lbl, s_color) = match state.connection_status() {
         ConnectionStatus::Connecting => ("Connecting…".to_owned(), t.muted),
-        ConnectionStatus::Syncing { .. } => match (state.transfers.overall_pct(), total_pending) {
+        ConnectionStatus::Syncing { .. } => match (snap.overall_pct, snap.pending_count) {
             (Some(pct), p) if p > 0 => (format!("Syncing {pct}% · {p} left"), t.accent),
             (Some(pct), _) => (format!("Syncing {pct}%"), t.accent),
             (None, p) if p > 0 => (format!("Syncing · {p} left"), t.accent),

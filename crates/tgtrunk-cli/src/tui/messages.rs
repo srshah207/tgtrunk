@@ -117,6 +117,13 @@ pub fn apply_runtime_msg(
                 ctx.schedule_reload();
             }
         }
+        RuntimeMsg::LocalFolderScanned {
+            binding_id,
+            entries,
+        } => {
+            state.file_index.set_local_scan(binding_id, entries);
+            state.refresh_file_index_rows();
+        }
         RuntimeMsg::CacheSizeUpdated(bytes) => views.settings.tech.tdlib_cache_bytes = bytes,
         RuntimeMsg::AccountLoaded(info) => state.account_info = info,
         RuntimeMsg::TitlesRefreshed => ctx.schedule_reload(),

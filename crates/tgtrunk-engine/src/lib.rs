@@ -2,6 +2,7 @@
 
 mod coordinator;
 mod engine;
+pub mod eviction;
 pub mod mount_state;
 pub mod namespace;
 pub mod snapshot_protocol;

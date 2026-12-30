@@ -4,7 +4,7 @@ pub mod local_fs;
 pub mod naming;
 
 pub use echo_guard::EchoGuard;
-pub use hash::{copy_and_hash_file, sha256_path};
+pub use hash::{copy_and_hash_file, sha256_path, sha256_path_with_progress};
 pub use local_fs::LocalFs;
 pub use naming::{is_windows_invalid_segment, validate_segment_for_current_os};
 

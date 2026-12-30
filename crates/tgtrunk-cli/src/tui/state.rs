@@ -9,7 +9,8 @@ use tgtrunk_model::{
     SyncMode, ThemeAccent, ThemeBase, UiCorners, UiDensity, UiPreferences, strip_verbatim_prefix,
 };
 
-use super::transfers::TransferTracker;
+use super::file_index::WorkspaceFileIndex;
+use super::transfers::{TransferTracker, compute_sync_progress};
 
 use crate::release_updater::AvailableRelease;
 
@@ -191,6 +192,7 @@ pub struct AppState {
     pub file_rows: Vec<FileRow>,
     pub active_transfers: BTreeMap<(BindingId, String), ActivityItem>,
     pub transfers: TransferTracker,
+    pub file_index: WorkspaceFileIndex,
     pub timeline: VecDeque<TimelineEntry>,
     pub warnings: VecDeque<String>,
     pub account_info: Option<AccountInfo>,
@@ -218,14 +220,12 @@ impl AppState {
             },
             ConnectionStatus::Connecting => ConnectionStatus::Connecting,
             ConnectionStatus::Synced | ConnectionStatus::Syncing { .. } => {
-                let active_files = self
-                    .active_transfers
-                    .len()
-                    .max(self.transfers.in_progress_items().len());
-                if active_files > 0 || self.bindings.iter().any(|s| s.sync_in_flight) {
+                let snap = compute_sync_progress(&self.bindings, &self.transfers);
+                let active_files = self.active_transfers.len().max(snap.active_count);
+                if snap.any_in_flight || active_files > 0 {
                     ConnectionStatus::Syncing {
                         active_files,
-                        speed_bps: self.transfers.total_speed_bps(),
+                        speed_bps: snap.speed_bps,
                     }
                 } else {
                     ConnectionStatus::Synced

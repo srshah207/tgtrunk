@@ -10,9 +10,9 @@ use std::time::{Duration, UNIX_EPOCH};
 use tgtrunk_model::{
     AppState, CaptionV1, ChannelId, Clock, DeletePolicy, DeviceId, FileEntry, FileSystem,
     IMMUTABLE_SNAPSHOT_KIND, ImmutableSnapshotCaption, LocalStore, MessageId, MetadataStore,
-    NodeId, QueueJobId, QueueJobKind, RelPath, RemoteMessage, RemoteUpdate, Sha256Hex, SyncEvent,
-    SyncMode, SyncSide, TgTrunkError, TransferProgress, Transport, TreeSnapshot,
-    format_immutable_snapshot_name,
+    NodeId, QueueJobId, QueueJobKind, QueuedTransferItem, RelPath, RemoteMessage, RemoteUpdate,
+    Sha256Hex, SyncEvent, SyncMode, SyncSide, TgTrunkError, TransferDirection, TransferProgress,
+    Transport, TreeSnapshot, format_immutable_snapshot_name,
 };
 use tgtrunk_sync::{
     LocalFileInput, LocalState, MAX_FILE_BYTES_FREE, MAX_FILE_BYTES_PREMIUM, PlanOptions,
@@ -703,6 +703,31 @@ where
             .collect();
         let mut commits = CommitState::load(self.local_store.as_ref())?;
         let buckets = ExecutionBuckets::partition(plan.actions);
+        // Seed all planned uploads/downloads immediately so Live Sync shows real totals on frame 1.
+        let mut seeded = Vec::with_capacity(buckets.uploads.len() + buckets.downloads.len());
+        for action in &buckets.uploads {
+            if let SyncAction::UploadNew { rel_path, size, .. }
+            | SyncAction::UploadEdit { rel_path, size, .. } = action
+            {
+                seeded.push(QueuedTransferItem {
+                    rel_path: rel_path.clone(),
+                    total: *size,
+                    direction: TransferDirection::Upload,
+                });
+            }
+        }
+        for action in &buckets.downloads {
+            if let SyncAction::Download { rel_path, .. } = action {
+                seeded.push(QueuedTransferItem {
+                    rel_path: rel_path.clone(),
+                    total: remote_by_path.get(rel_path).map_or(0, |e| e.size),
+                    direction: TransferDirection::Download,
+                });
+            }
+        }
+        if !seeded.is_empty() {
+            self.emit(SyncEvent::QueueSeeded { items: seeded });
+        }
 
         let skipped_dir_prefixes =
             self.execute_dir_and_skip_actions(&buckets, &remote_dirs_by_path, &mut summary)?;
@@ -906,6 +931,7 @@ where
                 Arc::clone(&self.transport),
                 Arc::clone(&self.fs),
                 self.events.clone(),
+                self.event_sink.clone(),
                 entry.rel_path.clone(),
                 entry.remote_file_id.clone(),
                 entry.sha256.clone(),
@@ -1397,6 +1423,17 @@ where
         to_hash: Vec<(RelPath, u64, i64)>,
         files: &mut Vec<LocalFileInput>,
     ) -> Result<(), TgTrunkError> {
+        if !to_hash.is_empty() {
+            let queued = to_hash
+                .iter()
+                .map(|(rel_path, size, _)| QueuedTransferItem {
+                    rel_path: rel_path.clone(),
+                    total: *size,
+                    direction: TransferDirection::Upload,
+                })
+                .collect();
+            self.emit(SyncEvent::QueueSeeded { items: queued });
+        }
         let limit = self.config.max_concurrent_hashes.max(1);
         let mut hash_tasks = JoinSet::new();
         for (rel_path, size, mtime) in to_hash {
@@ -1409,14 +1446,27 @@ where
                 }
             }
             let fs_adapter = Arc::clone(&self.fs);
+            let events = self.events.clone();
+            let event_sink = self.event_sink.clone();
             hash_tasks.spawn(async move {
                 let rel_for_task = rel_path.clone();
-                let digest =
-                    tokio::task::spawn_blocking(move || fs_adapter.sha256_file(&rel_for_task))
-                        .await
-                        .map_err(|err| {
-                            TgTrunkError::Filesystem(format!("hash task panicked: {err}"))
-                        })??;
+                let rel_for_ev = rel_path.clone();
+                let digest = tokio::task::spawn_blocking(move || {
+                    let mut on_progress = |done: u64, total: u64| {
+                        emit_to(
+                            &events,
+                            event_sink.as_deref(),
+                            SyncEvent::Preparing {
+                                rel_path: rel_for_ev.clone(),
+                                done,
+                                total,
+                            },
+                        );
+                    };
+                    fs_adapter.sha256_file_with_progress(&rel_for_task, &mut on_progress)
+                })
+                .await
+                .map_err(|err| TgTrunkError::Filesystem(format!("hash task panicked: {err}")))??;
                 Ok::<LocalFileInput, TgTrunkError>(LocalFileInput {
                     rel_path,
                     size,
@@ -1647,6 +1697,7 @@ where
             let transport = Arc::clone(&self.transport);
             let fs_adapter = Arc::clone(&self.fs);
             let events = self.events.clone();
+            let event_sink = self.event_sink.clone();
             let remote_prefix = self.remote_prefix.clone();
             let active_transfers = Arc::clone(&self.active_transfers);
             join_set.spawn(async move {
@@ -1668,7 +1719,7 @@ where
                 .encode();
                 let abs_path = fs_adapter.absolute_path(&item.rel_path);
                 let (progress_tx, progress_handle) =
-                    spawn_progress_forwarder(events, item.rel_path.clone());
+                    spawn_progress_forwarder(events, event_sink, item.rel_path.clone());
                 let result = transport
                     .upload_document(
                         channel_id,
@@ -1808,6 +1859,7 @@ where
             let transport = Arc::clone(&self.transport);
             let fs_adapter = Arc::clone(&self.fs);
             let events = self.events.clone();
+            let event_sink = self.event_sink.clone();
             let active_transfers = Arc::clone(&self.active_transfers);
             join_set.spawn(async move {
                 let _transfer_guard = ActiveTransferGuard::enter(&active_transfers);
@@ -1815,6 +1867,7 @@ where
                     transport,
                     fs_adapter,
                     events,
+                    event_sink,
                     item.remote_entry.rel_path.clone(),
                     item.remote_file_id.clone(),
                     item.sha256.clone(),
@@ -1899,6 +1952,7 @@ where
                         Arc::clone(&self.transport),
                         Arc::clone(&self.fs),
                         self.events.clone(),
+                        self.event_sink.clone(),
                         rel_path.clone(),
                         remote_file_id.clone(),
                         remote_sha256.clone(),
@@ -2009,8 +2063,11 @@ where
                     path: Some(caption_path),
                 }
                 .encode();
-                let (progress_tx, progress_handle) =
-                    spawn_progress_forwarder(self.events.clone(), conflict_path.clone());
+                let (progress_tx, progress_handle) = spawn_progress_forwarder(
+                    self.events.clone(),
+                    self.event_sink.clone(),
+                    conflict_path.clone(),
+                );
                 let upload_res = {
                     let _transfer_guard = ActiveTransferGuard::enter(&self.active_transfers);
                     self.transport
@@ -2464,26 +2521,40 @@ where
     }
 
     fn emit(&self, event: SyncEvent) {
-        if let Some(sink) = &self.event_sink {
-            sink(&event);
-        }
-        let _ = self.events.send(event);
+        emit_to(&self.events, self.event_sink.as_deref(), event);
     }
+}
+
+fn emit_to(
+    events: &broadcast::Sender<SyncEvent>,
+    event_sink: Option<&(dyn Fn(&SyncEvent) + Send + Sync)>,
+    event: SyncEvent,
+) {
+    if let Some(sink) = event_sink {
+        sink(&event);
+    }
+    let _ = events.send(event);
 }
 
 fn spawn_progress_forwarder(
     events: broadcast::Sender<SyncEvent>,
+    event_sink: Option<EventSink>,
     rel_path: RelPath,
 ) -> (mpsc::Sender<TransferProgress>, tokio::task::JoinHandle<()>) {
     // 16 slots absorb bursty TDLib ticks so final 100% progress is not dropped on try_send.
     let (tx, mut rx) = mpsc::channel::<TransferProgress>(16);
     let handle = tokio::spawn(async move {
         while let Some(progress) = rx.recv().await {
-            let _ = events.send(SyncEvent::Progress {
-                rel_path: rel_path.clone(),
-                done: progress.done,
-                total: progress.total,
-            });
+            // Forward to both engine broadcast AND coordinator event_sink so Live Sync receives ticks.
+            emit_to(
+                &events,
+                event_sink.as_deref(),
+                SyncEvent::Progress {
+                    rel_path: rel_path.clone(),
+                    done: progress.done,
+                    total: progress.total,
+                },
+            );
         }
     });
     (tx, handle)
@@ -2493,6 +2564,7 @@ async fn download_commit_and_cleanup<T: Transport, F: FileSystem + 'static>(
     transport: Arc<T>,
     fs_adapter: Arc<F>,
     events: broadcast::Sender<SyncEvent>,
+    event_sink: Option<EventSink>,
     rel_path: RelPath,
     remote_file_id: Option<String>,
     expected_sha256: Sha256Hex,
@@ -2500,7 +2572,8 @@ async fn download_commit_and_cleanup<T: Transport, F: FileSystem + 'static>(
     let remote_file_id = remote_file_id.ok_or_else(|| {
         TgTrunkError::Transport(format!("missing remote_file_id for '{rel_path}'"))
     })?;
-    let (progress_tx, progress_handle) = spawn_progress_forwarder(events, rel_path.clone());
+    let (progress_tx, progress_handle) =
+        spawn_progress_forwarder(events, event_sink, rel_path.clone());
     let staged_res = transport
         .download_to_staging(&remote_file_id, None, Some(progress_tx))
         .await;

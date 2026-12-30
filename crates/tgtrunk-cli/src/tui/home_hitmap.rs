@@ -26,6 +26,7 @@ pub enum HomeHitTarget {
     FolderCard(BindingId),
     FolderOpen(BindingId),
     FolderSync(BindingId),
+    FolderFreeSpace(BindingId),
     FolderSettings(BindingId),
     SortHeader(FileSortColumn),
     FileRow(usize),

@@ -13,10 +13,11 @@ struct EchoEntry {
     finished_at: Option<Instant>,
 }
 
-/// Suppresses filesystem watcher echo events caused by our own atomic download commits.
+/// Suppresses filesystem watcher echo events caused by our own download commits and evictions.
 #[derive(Debug)]
 pub struct EchoGuard {
     entries: Mutex<HashMap<RelPath, EchoEntry>>,
+    evicting: Mutex<HashMap<RelPath, Instant>>,
     ttl: Duration,
 }
 
@@ -34,8 +35,29 @@ impl EchoGuard {
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
+            evicting: Mutex::new(HashMap::new()),
             ttl,
         }
+    }
+
+    /// Marks `path` as evicted locally so watcher `Remove` events never trigger remote deletes.
+    pub fn mark_evicting(&self, path: &RelPath) {
+        let mut guard = self
+            .evicting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(path.clone(), Instant::now());
+    }
+
+    /// Returns `true` when `path` was recently evicted locally within the suppression TTL.
+    pub fn is_evicting(&self, path: &RelPath) -> bool {
+        let mut guard = self
+            .evicting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        guard.retain(|_, ts| now.saturating_duration_since(*ts) <= self.ttl);
+        guard.contains_key(path)
     }
 
     /// Marks `path` as actively being written with `expected_sha256`.

@@ -78,6 +78,7 @@ pub enum Action {
     UpdatePreferences(Box<UiPreferences>),
     ResetAppearance,
     TogglePauseBinding(BindingId),
+    TogglePauseAllBindings,
     ToggleBindingSyncMode(BindingId),
     ToggleBindingDeletePolicy(BindingId),
     ClearDismissedNodes(BindingId),
@@ -89,6 +90,12 @@ pub enum Action {
         node_id: NodeId,
     },
     ConfirmBlockedDeletes(BindingId),
+    EvictBindingLocalFiles(BindingId),
+    EvictSingleFile {
+        binding_id: BindingId,
+        rel_path: tgtrunk_model::RelPath,
+    },
+    EvictAllCloudOnly,
     SubmitAddFolder,
     CheckUpdates,
     StartUpdate,
@@ -132,81 +139,76 @@ impl AppState {
                     s.sync_in_flight = true;
                 }
             }
+            SyncEvent::QueueSeeded { items } => {
+                let (channel_title, local_root, folder_name, remote_subfolder) =
+                    self.binding_transfer_meta(id);
+                let seeded = items
+                    .iter()
+                    .map(|it| {
+                        let file_name = it
+                            .rel_path
+                            .as_str()
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(it.rel_path.as_str())
+                            .to_owned();
+                        ActiveTransfer {
+                            id: ActiveTransfer::key(id, it.rel_path.as_str()),
+                            binding_id: id,
+                            file_name,
+                            local_path: local_root.join(it.rel_path.as_str()),
+                            folder_name: folder_name.clone(),
+                            channel_title: channel_title.clone(),
+                            remote_subfolder: remote_subfolder.clone(),
+                            direction: it.direction,
+                            phase: TransferPhase::Queued,
+                            bytes_done: 0,
+                            bytes_total: it.total,
+                            speed_bps: 0,
+                            eta_secs: None,
+                            error_reason: None,
+                        }
+                    })
+                    .collect();
+                self.transfers.seed_queue(seeded);
+                self.refresh_file_index_rows();
+            }
+            SyncEvent::Preparing {
+                rel_path,
+                done,
+                total,
+            } => {
+                self.record_transfer_event(
+                    id,
+                    rel_path,
+                    *done,
+                    *total,
+                    TransferDirection::Upload,
+                    TransferPhase::Hashing,
+                );
+                self.refresh_file_index_rows();
+            }
+            SyncEvent::EvictionCompleted {
+                evicted_files,
+                freed_bytes,
+                kept_unsynced_files,
+            } => {
+                let msg = format_eviction_toast(*evicted_files, *freed_bytes, *kept_unsynced_files);
+                self.push_log(msg, TimelineTone::Ok, now_unix, false);
+            }
             SyncEvent::Progress {
                 rel_path,
                 done,
                 total,
             } => {
-                let (title, root) = self
-                    .bindings
-                    .iter()
-                    .find(|s| s.binding.binding_id == id)
-                    .map_or_else(
-                        || ("Sync channel".to_owned(), PathBuf::new()),
-                        |s| {
-                            (
-                                s.channel_title.clone(),
-                                s.binding.local_root.clone().unwrap_or_default(),
-                            )
-                        },
-                    );
-                let key = (id, rel_path.as_str().to_owned());
-                let entry = self
-                    .active_transfers
-                    .entry(key)
-                    .or_insert_with(|| ActivityItem {
-                        binding_id: id,
-                        channel_title: title,
-                        local_root: root,
-                        rel_path: rel_path.clone(),
-                        done: *done,
-                        total: *total,
-                        started_at: Instant::now(),
-                    });
-                entry.done = *done;
-                entry.total = *total;
-                let (folder_name, remote_subfolder) = self
-                    .bindings
-                    .iter()
-                    .find(|s| s.binding.binding_id == id)
-                    .map_or_else(
-                        || ("Folder".to_owned(), "/".to_owned()),
-                        |s| {
-                            (
-                                leaf_folder_name(s.binding.local_root.as_deref()),
-                                s.binding
-                                    .remote_prefix
-                                    .as_ref()
-                                    .map_or_else(|| "/".to_owned(), |p| format!("/{p}")),
-                            )
-                        },
-                    );
-                let file_name = rel_path
-                    .as_str()
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(rel_path.as_str())
-                    .to_owned();
-                let local_path = entry.local_root.join(rel_path.as_str());
-                self.transfers.record_progress(
-                    ActiveTransfer {
-                        id: ActiveTransfer::key(id, rel_path.as_str()),
-                        binding_id: id,
-                        file_name,
-                        local_path,
-                        folder_name,
-                        channel_title: entry.channel_title.clone(),
-                        remote_subfolder,
-                        direction: TransferDirection::Upload,
-                        phase: TransferPhase::Uploading,
-                        bytes_done: *done,
-                        bytes_total: *total,
-                        speed_bps: 0,
-                        eta_secs: None,
-                        error_reason: None,
-                    },
-                    Instant::now(),
-                );
+                let xfer_id = ActiveTransfer::key(id, rel_path.as_str());
+                let direction = self.transfers.direction_for(&xfer_id);
+                let phase = match direction {
+                    TransferDirection::Upload => TransferPhase::Uploading,
+                    TransferDirection::Download => TransferPhase::Downloading,
+                };
+                self.record_transfer_event(id, rel_path, *done, *total, direction, phase);
+                self.refresh_file_index_rows();
             }
             SyncEvent::Uploaded { rel_path, .. } => {
                 self.active_transfers
@@ -304,7 +306,29 @@ impl AppState {
                 );
             }
             SyncEvent::Error { message } => {
-                self.clear_binding_activity(id);
+                // Keep sibling active/queued items alive; surface failure inside Live Sync issues.
+                let (channel_title, local_root, folder_name, remote_subfolder) =
+                    self.binding_transfer_meta(id);
+                self.transfers.mark_issue(ActiveTransfer {
+                    id: format!("{id}:error:{now_unix}:{}", self.transfers.issues.len()),
+                    binding_id: id,
+                    file_name: if folder_name.is_empty() {
+                        "Sync error".to_owned()
+                    } else {
+                        folder_name.clone()
+                    },
+                    local_path: local_root,
+                    folder_name,
+                    channel_title,
+                    remote_subfolder,
+                    direction: TransferDirection::Upload,
+                    phase: TransferPhase::Failed,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    speed_bps: 0,
+                    eta_secs: None,
+                    error_reason: Some(message.clone()),
+                });
                 self.push_log(
                     format!("error: {message}"),
                     TimelineTone::Danger,
@@ -314,6 +338,98 @@ impl AppState {
             }
             SyncEvent::Finished => self.clear_binding_activity(id),
         }
+    }
+
+    fn binding_transfer_meta(&self, id: BindingId) -> (String, PathBuf, String, String) {
+        self.bindings
+            .iter()
+            .find(|s| s.binding.binding_id == id)
+            .map_or_else(
+                || {
+                    (
+                        "Sync channel".to_owned(),
+                        PathBuf::new(),
+                        "Folder".to_owned(),
+                        "/".to_owned(),
+                    )
+                },
+                |s| {
+                    (
+                        s.channel_title.clone(),
+                        s.binding.local_root.clone().unwrap_or_default(),
+                        leaf_folder_name(s.binding.local_root.as_deref()),
+                        s.binding
+                            .remote_prefix
+                            .as_ref()
+                            .map_or_else(|| "/".to_owned(), |p| format!("/{p}")),
+                    )
+                },
+            )
+    }
+
+    fn record_transfer_event(
+        &mut self,
+        id: BindingId,
+        rel_path: &tgtrunk_model::RelPath,
+        done: u64,
+        total: u64,
+        direction: TransferDirection,
+        phase: TransferPhase,
+    ) {
+        let (title, root, folder_name, remote_subfolder) = self.binding_transfer_meta(id);
+        let key = (id, rel_path.as_str().to_owned());
+        let entry = self
+            .active_transfers
+            .entry(key)
+            .or_insert_with(|| ActivityItem {
+                binding_id: id,
+                channel_title: title,
+                local_root: root,
+                rel_path: rel_path.clone(),
+                done,
+                total,
+                started_at: Instant::now(),
+            });
+        entry.done = done;
+        entry.total = total;
+        let file_name = rel_path
+            .as_str()
+            .rsplit('/')
+            .next()
+            .unwrap_or(rel_path.as_str())
+            .to_owned();
+        let local_path = entry.local_root.join(rel_path.as_str());
+        self.transfers.record_progress(
+            ActiveTransfer {
+                id: ActiveTransfer::key(id, rel_path.as_str()),
+                binding_id: id,
+                file_name,
+                local_path,
+                folder_name,
+                channel_title: entry.channel_title.clone(),
+                remote_subfolder,
+                direction,
+                phase,
+                bytes_done: done,
+                bytes_total: total,
+                speed_bps: 0,
+                eta_secs: None,
+                error_reason: None,
+            },
+            Instant::now(),
+        );
+    }
+
+    /// Re-merges `file_rows` in place whenever local scans or transfer phases change.
+    pub fn refresh_file_index_rows(&mut self) {
+        if self.file_index.local_scans.is_empty() && self.file_index.remote_files.is_empty() {
+            return;
+        }
+        self.file_rows = self.file_index.rebuild_rows(
+            &self.bindings,
+            &self.transfers.active,
+            super::os_path::HostOs::current(),
+        );
     }
 
     pub fn clear_binding_activity(&mut self, binding_id: BindingId) {
@@ -351,6 +467,25 @@ impl AppState {
             },
             MAX_EVENTS,
         );
+    }
+}
+
+/// Formats calm Apple toast copy after safe verified local eviction.
+pub fn format_eviction_toast(
+    evicted_files: usize,
+    freed_bytes: u64,
+    kept_unsynced: usize,
+) -> String {
+    let freed = indicatif::HumanBytes(freed_bytes);
+    let evicted_lbl = super::widgets::pluralize(evicted_files, "file", "files");
+    if evicted_files == 0 && kept_unsynced > 0 {
+        return "Can't free space yet — waiting for Telegram backup to finish".to_owned();
+    }
+    if kept_unsynced > 0 {
+        let kept_lbl = super::widgets::pluralize(kept_unsynced, "unsynced file", "unsynced files");
+        format!("Freed {freed} ({evicted_lbl}) · {kept_lbl} kept locally")
+    } else {
+        format!("Freed {freed} on this device ({evicted_lbl} kept safely in Telegram)")
     }
 }
 

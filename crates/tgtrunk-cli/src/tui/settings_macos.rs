@@ -72,6 +72,7 @@ pub enum SettingsHitTarget {
     CycleDefaultDelete,
     BindingOpen(BindingId),
     BindingSync(BindingId),
+    BindingFreeSpace(BindingId),
     BindingTogglePause(BindingId),
     BindingSettings(BindingId),
     BindingRemove(BindingId),
@@ -83,6 +84,7 @@ pub enum SettingsHitTarget {
     ToggleCorners,
     ToggleAnimations,
     ClearCache,
+    EvictUnused,
     ViewSkipped,
     OpenLogFolder,
     CopyDiagnostics,
@@ -194,6 +196,7 @@ fn dispatch_target(
                 Action::OpenExternal(crate::display_binding_root(b.binding.local_root.as_deref()))
             }),
         SettingsHitTarget::BindingSync(bid) => Some(Action::TriggerSyncBinding(bid)),
+        SettingsHitTarget::BindingFreeSpace(bid) => Some(Action::EvictBindingLocalFiles(bid)),
         SettingsHitTarget::BindingTogglePause(bid) => Some(Action::TogglePauseBinding(bid)),
         SettingsHitTarget::BindingSettings(bid) => Some(Action::OpenSyncSettings(bid)),
         SettingsHitTarget::BindingRemove(bid) => Some(Action::ConfirmRemoveBinding(bid)),
@@ -228,6 +231,7 @@ fn dispatch_target(
             Some(Action::UpdatePreferences(Box::new(next)))
         }
         SettingsHitTarget::ClearCache => Some(Action::ClearCache),
+        SettingsHitTarget::EvictUnused => Some(Action::EvictAllCloudOnly),
         SettingsHitTarget::ViewSkipped => Some(Action::OpenSkippedFiles),
         SettingsHitTarget::OpenLogFolder => Some(Action::OpenLogFolder),
         SettingsHitTarget::CopyDiagnostics => Some(Action::CopyDiagnostics),

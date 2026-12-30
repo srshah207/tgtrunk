@@ -13,6 +13,7 @@ mod backend_tasks;
 pub mod brand;
 mod clipboard;
 mod dispatch;
+pub mod file_index;
 pub mod file_table;
 pub mod files;
 pub mod first_sync;
@@ -47,6 +48,10 @@ pub mod spotlight;
 pub mod state;
 pub mod sync_settings_sheet;
 #[cfg(test)]
+mod test_default_tui_and_live_sync;
+#[cfg(test)]
+mod test_file_index;
+#[cfg(test)]
 mod test_final_master;
 #[cfg(test)]
 mod test_first_sync;
@@ -64,6 +69,8 @@ mod test_phase1_polish;
 mod test_review_fixes;
 #[cfg(test)]
 mod test_runtime;
+#[cfg(test)]
+mod test_safe_eviction;
 #[cfg(test)]
 mod test_screens_late;
 #[cfg(test)]
@@ -127,7 +134,7 @@ use self::state::{ActiveScreen, AppState, HitRegistry, UpdateViewState};
 use self::theme::{ThemeTokens, detect_term_profile};
 
 const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-const SPINNER_TICK_INTERVAL: Duration = Duration::from_millis(120);
+const SPINNER_TICK_INTERVAL: Duration = Duration::from_millis(80);
 const RUNTIME_MSG_CAPACITY: usize = 128;
 
 /// Chooses the initial screen and onboarding step so signed-in users skip API login.
@@ -332,6 +339,7 @@ pub async fn run_tui_live(
     };
     ctx.reload_cached_sync(&mut state, &mut views);
     ctx.schedule_cache_size_refresh();
+    ctx.schedule_reload();
     let (screen, step) = launch_screen_for(has_credentials, state.bindings.len());
     state.screen = screen;
     state.onboarding_step = step;
@@ -379,7 +387,7 @@ pub async fn run_tui_live(
                 views.workspace.toasts.prune_expired(Instant::now());
                 dispatch_action(Action::Tick, &mut state, &mut views, &mut ctx).await;
             }
-            _ = spinner_tick.tick(), if views.onboarding.is_animating() || views.workspace.is_animating(Instant::now()) => {
+            _ = spinner_tick.tick(), if views.onboarding.is_animating() || views.workspace.is_animating(Instant::now()) || state.transfers.has_active() || state.bindings.iter().any(|b| b.sync_in_flight) => {
                 views.onboarding.tick_throbber();
                 views.workspace.tick_animations(Instant::now());
             }

@@ -120,6 +120,18 @@ pub fn spawn_add_binding_with_promotion(
             .await
         {
             Ok(binding) => {
+                let scan_root = req.local_root.clone();
+                let entries = tokio::task::spawn_blocking(move || {
+                    super::file_index::scan_local_folder_meta(&scan_root)
+                })
+                .await
+                .unwrap_or_default();
+                let _ = tx
+                    .send(RuntimeMsg::LocalFolderScanned {
+                        binding_id: binding.binding_id,
+                        entries,
+                    })
+                    .await;
                 let _ = tx
                     .send(RuntimeMsg::Notice(format!(
                         "Now syncing \"{}\" → # {}",
@@ -209,6 +221,53 @@ pub fn spawn_fetch_node(
                 let _ = tx
                     .send(RuntimeMsg::TaskErr(format!("Download failed: {err}")))
                     .await;
+            }
+        }
+    });
+}
+
+pub fn spawn_evict_binding(
+    coordinator: Arc<CliCoordinator>,
+    binding_id: BindingId,
+    active_paths: std::collections::HashSet<RelPath>,
+    tx: mpsc::Sender<RuntimeMsg>,
+) {
+    tokio::task::spawn_blocking(move || {
+        match coordinator.evict_binding_local_files(binding_id, &active_paths) {
+            Ok(s) => {
+                let msg = super::actions::format_eviction_toast(
+                    s.evicted_files,
+                    s.freed_bytes,
+                    s.kept_unsynced_files,
+                );
+                let _ = tx.blocking_send(RuntimeMsg::TaskOk(msg));
+            }
+            Err(err) => {
+                let _ = tx.blocking_send(RuntimeMsg::TaskErr(format!("Free space failed: {err}")));
+            }
+        }
+    });
+}
+
+pub fn spawn_evict_single_file(
+    coordinator: Arc<CliCoordinator>,
+    binding_id: BindingId,
+    rel_path: RelPath,
+    active_paths: std::collections::HashSet<RelPath>,
+    tx: mpsc::Sender<RuntimeMsg>,
+) {
+    tokio::task::spawn_blocking(move || {
+        match coordinator.evict_single_file(binding_id, &rel_path, &active_paths) {
+            Ok(s) => {
+                let msg = super::actions::format_eviction_toast(
+                    s.evicted_files,
+                    s.freed_bytes,
+                    s.kept_unsynced_files,
+                );
+                let _ = tx.blocking_send(RuntimeMsg::TaskOk(msg));
+            }
+            Err(err) => {
+                let _ = tx.blocking_send(RuntimeMsg::TaskErr(format!("Free space failed: {err}")));
             }
         }
     });

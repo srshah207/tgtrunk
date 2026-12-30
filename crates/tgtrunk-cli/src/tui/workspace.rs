@@ -218,7 +218,12 @@ impl WorkspaceState {
         else {
             return false;
         };
-        self.sync_settings = Some(SyncSettingsSheetState::from_binding(status));
+        let bstats = state.file_index.binding_stats(status);
+        self.sync_settings = Some(SyncSettingsSheetState::from_binding_with_evictable(
+            status,
+            bstats.evictable_items,
+            bstats.evictable_bytes,
+        ));
         self.overlay = WorkspaceOverlay::SyncSettings(binding_id);
         self.modals.push(ModalKind::SyncSettingsRow(binding_id));
         true

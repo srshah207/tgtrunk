@@ -160,6 +160,14 @@ pub trait LocalStore: Send + Sync {
 pub trait FileSystem: Send + Sync {
     fn scan(&self) -> Result<ScanResult, TgTrunkError>;
     fn sha256_file(&self, rel_path: &RelPath) -> Result<Sha256Hex, TgTrunkError>;
+    /// Streams hashing progress via `on_progress(done, total)`; defaults to `sha256_file`.
+    fn sha256_file_with_progress(
+        &self,
+        rel_path: &RelPath,
+        _on_progress: &mut (dyn FnMut(u64, u64) + Send),
+    ) -> Result<Sha256Hex, TgTrunkError> {
+        self.sha256_file(rel_path)
+    }
     /// Verifies `expected_sha256`, writes atomically into `dest_rel`, and suppresses watcher echo.
     fn commit_staged_file(
         &self,
@@ -172,6 +180,10 @@ pub trait FileSystem: Send + Sync {
     fn write_empty_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError>;
     fn rename_file(&self, from: &RelPath, to: &RelPath) -> Result<(), TgTrunkError>;
     fn remove_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError>;
+    /// Removes a verified local file while suppressing watcher remove-event loops.
+    fn evict_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        self.remove_file(rel_path)
+    }
     fn validate_rel_path(&self, rel_path: &RelPath) -> Result<(), TgTrunkError>;
     fn absolute_path(&self, rel_path: &RelPath) -> PathBuf;
 }

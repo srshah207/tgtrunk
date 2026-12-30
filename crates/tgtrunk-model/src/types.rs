@@ -590,10 +590,41 @@ pub struct TransferProgress {
     pub total: u64,
 }
 
+/// Direction of a queued or active file transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransferDirection {
+    Upload,
+    Download,
+}
+
+/// Metadata for a pending transfer seeded before hashing or byte streaming begins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedTransferItem {
+    pub rel_path: RelPath,
+    pub total: u64,
+    pub direction: TransferDirection,
+}
+
 /// Typed progress and safety events broadcast by `tgtrunk-engine` to all frontends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncEvent {
     Started,
+    /// Full queue snapshot emitted before hashing or network transfers begin.
+    QueueSeeded {
+        items: Vec<QueuedTransferItem>,
+    },
+    /// Chunked local hashing progress emitted before `TDLib` upload starts.
+    Preparing {
+        rel_path: RelPath,
+        done: u64,
+        total: u64,
+    },
+    /// Result of safe verified local eviction for `OnDemand` or `Free Space`.
+    EvictionCompleted {
+        evicted_files: usize,
+        freed_bytes: u64,
+        kept_unsynced_files: usize,
+    },
     Progress {
         rel_path: RelPath,
         done: u64,
@@ -868,6 +899,18 @@ pub struct BindingUpdate {
     pub sync_mode: SyncMode,
     pub delete_policy: DeletePolicy,
     pub remote_prefix: Option<RelPath>,
+    /// When switching to `OnDemand`, remove verified synced local copies safely.
+    #[serde(default)]
+    pub evict_synced_local_now: bool,
+}
+
+/// Counts and reclaimed bytes produced by verified local eviction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvictionSummary {
+    pub binding_id: BindingId,
+    pub evicted_files: usize,
+    pub freed_bytes: u64,
+    pub kept_unsynced_files: usize,
 }
 
 /// Read-only plan summary shown before starting a new binding's first sync.

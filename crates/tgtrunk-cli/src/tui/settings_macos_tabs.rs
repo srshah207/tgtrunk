@@ -15,7 +15,7 @@ use super::mac_controls::{ButtonState, ButtonVariant, MacButton};
 use super::settings::TechnicalPaths;
 use super::settings_macos::{MacSettingsHits, SettingsHitTarget};
 use super::state::{AppState, FileStatusKind, UpdateViewState};
-use super::text_fit::{truncate_end, truncate_middle};
+use super::text_fit::{format_parenthesized_dest, truncate_end, truncate_middle};
 use super::theme::ThemeTokens;
 use super::workspace::leaf_folder_name;
 
@@ -189,12 +189,14 @@ pub fn render_sync_rules(
         let st_fg = if b.binding.paused { t.warn } else { t.ok };
         let top = Layout::horizontal([C::Min(10), C::Length(9)])
             .split(Rect::new(body.x, y, body.width, 1));
+        let head = format!("{leaf}  →  # {} ", b.channel_title);
+        let paren = format_parenthesized_dest(
+            &sub,
+            usize::from(top[0].width).saturating_sub(super::text_fit::display_width(&head)),
+        );
         f.render_widget(
             Paragraph::new(Line::styled(
-                truncate_end(
-                    &format!("{leaf}  →  # {} ({sub})", b.channel_title),
-                    usize::from(top[0].width),
-                ),
+                truncate_end(&format!("{head}{paren}"), usize::from(top[0].width)),
                 Style::default()
                     .fg(t.text)
                     .bg(t.card_bg)
@@ -221,12 +223,19 @@ pub fn render_sync_rules(
         } else {
             ("Keep in Telegram", t.muted)
         };
+        let bstats = s.file_index.binding_stats(b);
+        let is_active = b.sync_in_flight
+            || s.transfers
+                .in_progress_items()
+                .iter()
+                .any(|x| x.binding_id == bid);
+        let items_txt = bstats.item_summary_copy(is_active);
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(
                     format!(
-                        "{} · {mode} · ",
-                        truncate_middle(&path, usize::from(body.width).saturating_sub(34))
+                        "{} · {items_txt} · {mode} · ",
+                        truncate_middle(&path, usize::from(body.width).saturating_sub(42))
                     ),
                     Style::default().fg(t.muted).bg(t.card_bg),
                 ),
@@ -236,7 +245,16 @@ pub fn render_sync_rules(
         );
 
         let pause_lbl = if b.binding.paused { "Resume" } else { "Pause" };
-        let btns: [(&str, ButtonVariant, SettingsHitTarget); 5] = [
+        let show_free = b.binding.sync_mode == SyncMode::OnDemand && bstats.evictable_bytes > 0;
+        let mut btns: Vec<(&str, ButtonVariant, SettingsHitTarget)> = Vec::with_capacity(6);
+        if show_free {
+            btns.push((
+                "Free Space",
+                ButtonVariant::Tinted,
+                SettingsHitTarget::BindingFreeSpace(bid),
+            ));
+        }
+        btns.extend([
             (
                 "Open",
                 ButtonVariant::Secondary,
@@ -262,7 +280,7 @@ pub fn render_sync_rules(
                 ButtonVariant::Destructive,
                 SettingsHitTarget::BindingRemove(bid),
             ),
-        ];
+        ]);
         let total_w: u16 = btns
             .iter()
             .map(|(l, v, _)| MacButton::width(l, *v) + 1)
@@ -496,7 +514,15 @@ pub fn render_storage(
     hits: &mut MacSettingsHits,
     t: &ThemeTokens,
 ) {
-    let cards = Layout::vertical([C::Length(4), C::Length(1), C::Length(6), C::Min(0)]).split(area);
+    let cards = Layout::vertical([
+        C::Length(4),
+        C::Length(1),
+        C::Length(4),
+        C::Length(1),
+        C::Length(6),
+        C::Min(0),
+    ])
+    .split(area);
     let b1 = MacCard::render(f, cards[0], Some("LOCAL CACHE"), t);
     button_row(
         f,
@@ -512,12 +538,38 @@ pub fn render_storage(
         t,
     );
 
+    let reclaim_bytes: u64 = s
+        .bindings
+        .iter()
+        .filter(|b| b.binding.sync_mode == SyncMode::OnDemand)
+        .map(|b| s.file_index.binding_stats(b).evictable_bytes)
+        .sum();
+    let b_evict = MacCard::render(f, cards[2], Some("CLOUD-ONLY STORAGE"), t);
+    let ev_variant = if reclaim_bytes > 0 {
+        ButtonVariant::Tinted
+    } else {
+        ButtonVariant::Disabled
+    };
+    button_row(
+        f,
+        Rect::new(b_evict.x, b_evict.y, b_evict.width, 1),
+        &format!(
+            "Synced local copies ready to free: {}",
+            HumanBytes(reclaim_bytes)
+        ),
+        "Evict Unused…",
+        ev_variant,
+        SettingsHitTarget::EvictUnused,
+        hits,
+        t,
+    );
+
     let skipped = s
         .file_rows
         .iter()
         .filter(|r| r.status == FileStatusKind::Skipped)
         .count();
-    let b2 = MacCard::render(f, cards[2], Some("TELEGRAM FILE LIMIT (2 GB)"), t);
+    let b2 = MacCard::render(f, cards[4], Some("TELEGRAM FILE LIMIT (2 GB)"), t);
     f.render_widget(
         Paragraph::new(Line::styled(
             "Every synced file stays raw and unencrypted — files over 2 GB are skipped, never split.",

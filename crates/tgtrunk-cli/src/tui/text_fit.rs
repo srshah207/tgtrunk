@@ -31,8 +31,25 @@ pub fn truncate_end(s: &str, max_cols: usize) -> String {
         out.push(ch);
         used += cw;
     }
+    // Strip trailing dots/spaces so `v1.0` never truncates to `v1.…` or looks like `....`.
+    while out.ends_with(['.', ' ']) {
+        out.pop();
+    }
     out.push('…');
     out
+}
+
+/// Formats `(/subfolder)` truncating the inner label first so the closing `)` is never lost.
+pub fn format_parenthesized_dest(prefix: &str, max_cols: usize) -> String {
+    if max_cols < 3 {
+        return truncate_end(&format!("({prefix})"), max_cols);
+    }
+    let full = format!("({prefix})");
+    if display_width(&full) <= max_cols {
+        return full;
+    }
+    let inner = truncate_end(prefix, max_cols - 2);
+    format!("({inner})")
 }
 
 /// Truncates `s` in the middle to preserve root/drive prefix and trailing leaf name.
@@ -125,5 +142,28 @@ mod tests {
         assert!(file.contains('…'));
         assert!(!file.contains("..."));
         assert!(display_width(&file) <= 24);
+    }
+
+    #[test]
+    fn sidebar_truncation_uses_single_ellipsis_and_strips_trailing_dot() {
+        assert_eq!(
+            truncate_end("Udacity_DSA_v1.0_Course", 15),
+            "Udacity_DSA_v1…"
+        );
+        assert_eq!(
+            truncate_end("Udacity_DSA_v1.0_Course", 16),
+            "Udacity_DSA_v1…"
+        );
+        assert!(!truncate_end("Udacity_DSA_v1.0_Course", 16).contains(".…"));
+        assert!(!truncate_end("Udacity_DSA_v1.0_Course", 16).contains("..."));
+    }
+
+    #[test]
+    fn truncation_strips_trailing_dots_and_preserves_closing_parenthesis() {
+        assert_eq!(truncate_end("Udacity_DSA_v1.0.0", 15), "Udacity_DSA_v1…");
+        let dest = format_parenthesized_dest("/Udacity_Java_Developer_Nanodegree", 24);
+        assert!(dest.starts_with('(') && dest.ends_with("…)"), "{dest}");
+        assert!(!dest.contains("..."), "{dest}");
+        assert!(display_width(&dest) <= 24, "{dest}");
     }
 }

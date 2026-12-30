@@ -20,7 +20,7 @@ use super::file_table::{
 use super::home_hitmap::HomeHitTarget;
 use super::mac_controls::{ButtonState, ButtonVariant, MacButton};
 use super::state::{AppState, ConnectionStatus, FileRow};
-use super::text_fit::{display_width, truncate_end, truncate_middle};
+use super::text_fit::{display_width, format_parenthesized_dest, truncate_end, truncate_middle};
 use super::theme::ThemeTokens;
 use super::widgets::pluralize;
 use super::workspace::{WorkspaceState, leaf_folder_name};
@@ -101,7 +101,7 @@ pub fn render(
         }
         let card_rect = Rect::new(inner.x, y, inner.width, card_h.min(inner.bottom() - y));
         if card_rect.height >= 3 && y >= area.y {
-            render_folder_card(f, card_rect, b, ws, t);
+            render_folder_card(f, card_rect, b, state, ws, t);
         }
         y = y.saturating_add(card_h);
     }
@@ -195,7 +195,12 @@ fn render_kpi_row(
     rows: &[FileRow],
     t: &ThemeTokens,
 ) {
-    let total_bytes: u64 = rows.iter().map(|r| r.size).sum();
+    let agg = state.file_index.aggregate_stats(&state.bindings);
+    let total_bytes: u64 = if agg.total_bytes > 0 {
+        agg.total_bytes
+    } else {
+        rows.iter().map(|r| r.size).sum()
+    };
     let unique_ch: BTreeSet<ChannelId> = state
         .bindings
         .iter()
@@ -215,14 +220,31 @@ fn render_kpi_row(
         .spacing(2)
         .split(area);
     let wide = area.width >= 78;
-    let (storage_sub, storage_fg) = if state.transfers.has_active() {
-        let active_n = state.transfers.in_progress_items().len();
-        let pct = state.transfers.overall_pct().unwrap_or(0);
+    let snap = super::transfers::compute_sync_progress(&state.bindings, &state.transfers);
+    let synced_n = rows
+        .iter()
+        .filter(|r| r.status == super::state::FileStatusKind::Synced)
+        .count();
+    let queued_n = rows
+        .iter()
+        .filter(|r| matches!(r.status, super::state::FileStatusKind::Pending(_)))
+        .count();
+    let (storage_sub, storage_fg) = if snap.active_count > 0 && snap.overall_pct.is_some() {
+        let pct = snap.overall_pct.unwrap_or(0);
         (
             format!(
                 "{} · Syncing {} ({pct}%)",
                 pluralize(rows.len(), "file", "files"),
-                pluralize(active_n, "file", "files"),
+                pluralize(snap.active_count, "file", "files"),
+            ),
+            t.accent_hover,
+        )
+    } else if queued_n > 0 || snap.pending_count > 0 {
+        (
+            format!(
+                "{} · {synced_n} synced · {} queued",
+                pluralize(rows.len(), "file", "files"),
+                queued_n.max(snap.pending_count),
             ),
             t.accent_hover,
         )
@@ -305,6 +327,7 @@ fn render_folder_card(
     f: &mut Frame<'_>,
     rect: Rect,
     b: &tgtrunk_model::BindingStatus,
+    state: &AppState,
     ws: &mut WorkspaceState,
     t: &ThemeTokens,
 ) {
@@ -324,10 +347,17 @@ fn render_folder_card(
     ws.hitmap.push(rect, HomeHitTarget::FolderCard(bid));
 
     let rows = Layout::vertical([C::Length(1), C::Length(1)]).split(inner);
+    let bstats = state.file_index.binding_stats(b);
+    let show_free = b.binding.sync_mode == SyncMode::OnDemand && bstats.evictable_bytes > 0;
+    let free_w = if show_free {
+        MacButton::width("Free Space", ButtonVariant::Tinted)
+    } else {
+        0
+    };
     let open_w = MacButton::width("Open", ButtonVariant::Secondary);
     let sync_w = MacButton::width("Sync", ButtonVariant::Secondary);
     let set_w = MacButton::width("Settings", ButtonVariant::Secondary);
-    let btns_total = open_w + 1 + sync_w + 1 + set_w + 1;
+    let btns_total = if show_free { free_w + 1 } else { 0 } + open_w + 1 + sync_w + 1 + set_w + 1;
     let top_cols = Layout::horizontal([C::Min(10), C::Length(btns_total)]).split(rows[0]);
 
     let leaf = leaf_folder_name(b.binding.local_root.as_deref());
@@ -339,7 +369,13 @@ fn render_folder_card(
     let max_title = usize::from(top_cols[0].width.saturating_sub(2));
     let leaf_shown = truncate_end(&format!(" ▸ {leaf}"), max_title);
     let rem = max_title.saturating_sub(display_width(&leaf_shown));
-    let dest_shown = truncate_end(&format!("  →  # {} ({dest})", b.channel_title), rem);
+    let ch_prefix = format!("  →  # {} ", b.channel_title);
+    let dest_shown = if rem > display_width(&ch_prefix) + 3 {
+        let paren = format_parenthesized_dest(&dest, rem - display_width(&ch_prefix));
+        format!("{ch_prefix}{paren}")
+    } else {
+        truncate_end(&format!("{ch_prefix}({dest})"), rem)
+    };
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
@@ -355,6 +391,8 @@ fn render_folder_card(
     );
 
     let btn_cols = Layout::horizontal([
+        C::Length(free_w),
+        C::Length(u16::from(show_free)),
         C::Length(open_w),
         C::Length(1),
         C::Length(sync_w),
@@ -370,9 +408,20 @@ fn render_folder_card(
             ButtonState::Normal
         }
     };
+    if show_free {
+        MacButton::render_frame(
+            f,
+            btn_cols[0],
+            "Free Space",
+            ButtonVariant::Tinted,
+            btn_state(HomeHitTarget::FolderFreeSpace(bid)),
+            t.card_bg,
+            t,
+        );
+    }
     MacButton::render_frame(
         f,
-        btn_cols[0],
+        btn_cols[2],
         "Open",
         ButtonVariant::Secondary,
         btn_state(HomeHitTarget::FolderOpen(bid)),
@@ -381,7 +430,7 @@ fn render_folder_card(
     );
     MacButton::render_frame(
         f,
-        btn_cols[2],
+        btn_cols[4],
         "Sync",
         ButtonVariant::Secondary,
         btn_state(HomeHitTarget::FolderSync(bid)),
@@ -390,17 +439,21 @@ fn render_folder_card(
     );
     MacButton::render_frame(
         f,
-        btn_cols[4],
+        btn_cols[6],
         "Settings",
         ButtonVariant::Secondary,
         btn_state(HomeHitTarget::FolderSettings(bid)),
         t.card_bg,
         t,
     );
-    ws.hitmap.push(btn_cols[0], HomeHitTarget::FolderOpen(bid));
-    ws.hitmap.push(btn_cols[2], HomeHitTarget::FolderSync(bid));
+    if show_free {
+        ws.hitmap
+            .push(btn_cols[0], HomeHitTarget::FolderFreeSpace(bid));
+    }
+    ws.hitmap.push(btn_cols[2], HomeHitTarget::FolderOpen(bid));
+    ws.hitmap.push(btn_cols[4], HomeHitTarget::FolderSync(bid));
     ws.hitmap
-        .push(btn_cols[4], HomeHitTarget::FolderSettings(bid));
+        .push(btn_cols[6], HomeHitTarget::FolderSettings(bid));
 
     if rows.len() > 1 {
         let path = crate::display_binding_root(b.binding.local_root.as_deref());
@@ -414,17 +467,30 @@ fn render_folder_card(
         } else {
             ("Keep in Telegram", t.muted)
         };
-        let sync_mid = if b.pending_jobs > 0 {
-            format!(" · Syncing ({} remaining) · {mode} · ", b.pending_jobs)
+        let bstats = state.file_index.binding_stats(b);
+        let is_active = b.sync_in_flight
+            || state
+                .transfers
+                .in_progress_items()
+                .iter()
+                .any(|x| x.binding_id == bid);
+        let suffix = if !bstats.scanned {
+            format!(" · Scanning… · {mode} · ")
+        } else if bstats.pending_items > 0 {
+            let tag = if is_active { "syncing" } else { "queued" };
+            format!(
+                " · {} ({} {tag}) · {mode} · ",
+                pluralize(bstats.total_items, "item", "items"),
+                bstats.pending_items
+            )
         } else if b.sync_in_flight {
             format!(" · Syncing · {mode} · ")
         } else {
             format!(
                 " · {} · {mode} · ",
-                pluralize(b.synced_count, "item", "items")
+                pluralize(bstats.total_items, "item", "items")
             )
         };
-        let suffix = sync_mid;
         let path_budget = usize::from(rows[1].width)
             .saturating_sub(3 + display_width(&suffix) + display_width(del));
         let path_shown = truncate_middle(&path, path_budget);

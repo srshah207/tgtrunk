@@ -22,9 +22,10 @@ use crate::{KEYRING_SERVICE, SystemClock, peer_id_from_device, start_tdlib_trans
 
 pub use super::backend_tasks::{
     AddBindingRequest, PreviewRequest, clear_dir_contents, dir_size_bytes,
-    spawn_add_binding_with_promotion, spawn_apply_update, spawn_confirm_deletes, spawn_fetch_node,
-    spawn_preview_binding, spawn_restart_after_sign_out, spawn_rollback_update, spawn_sync_all,
-    spawn_sync_binding, spawn_update_binding, spawn_update_check,
+    spawn_add_binding_with_promotion, spawn_apply_update, spawn_confirm_deletes,
+    spawn_evict_binding, spawn_evict_single_file, spawn_fetch_node, spawn_preview_binding,
+    spawn_restart_after_sign_out, spawn_rollback_update, spawn_sync_all, spawn_sync_binding,
+    spawn_update_binding, spawn_update_check,
 };
 use super::runtime::CachedSnapshot;
 use super::state::ActiveScreen;
@@ -60,6 +61,10 @@ pub enum RuntimeMsg {
     },
     BindingEvent(Box<BindingEvent>),
     SnapshotLoaded(Option<Box<CachedSnapshot>>),
+    LocalFolderScanned {
+        binding_id: BindingId,
+        entries: Vec<(tgtrunk_model::RelPath, super::file_index::LocalFileMeta)>,
+    },
     CacheSizeUpdated(u64),
     AccountLoaded(Option<AccountInfo>),
     TitlesRefreshed,
@@ -311,8 +316,12 @@ pub fn spawn_coordinator_bootstrap(
                 watch_cancel,
             })
             .await;
-        if let Some(binding_id) = initial_sync_binding {
-            spawn_sync_binding(Arc::clone(&coordinator), binding_id, tx.clone());
+        match initial_sync_binding {
+            Some(binding_id) => {
+                spawn_sync_binding(Arc::clone(&coordinator), binding_id, tx.clone());
+            }
+            // Start draining all active bindings on connect instead of waiting 60s for poll_timer.
+            None => spawn_sync_all(Arc::clone(&coordinator), tx.clone()),
         }
         if let Ok(info) = coordinator.account_info().await {
             let _ = tx.send(RuntimeMsg::AccountLoaded(Some(info))).await;

@@ -174,23 +174,31 @@ fn main() -> Result<()> {
     runtime.block_on(async_main())
 }
 
+/// Routes bare `tgtrunk` to the TUI on interactive TTYs and prints help when piped.
+fn resolve_default_command(command: Option<Command>, is_tty: bool) -> Option<Command> {
+    match command {
+        Some(cmd) => Some(cmd),
+        None if is_tty => Some(Command::Tui {
+            preview_onboarding: false,
+        }),
+        None => None,
+    }
+}
+
 async fn async_main() -> Result<()> {
     let cli = Cli::parse();
     if cli.rollback {
         return run_rollback_command().await;
     }
-    let command = match cli.command {
-        Some(cmd) => cmd,
-        None if io::stdin().is_terminal() && io::stdout().is_terminal() => Command::Tui {
-            preview_onboarding: false,
-        },
-        None => {
-            Cli::command()
-                .print_help()
-                .context("failed to print CLI help")?;
-            println!();
-            return Ok(());
-        }
+    let Some(command) = resolve_default_command(
+        cli.command,
+        io::stdin().is_terminal() && io::stdout().is_terminal(),
+    ) else {
+        Cli::command()
+            .print_help()
+            .context("failed to print CLI help")?;
+        println!();
+        return Ok(());
     };
 
     let data_dir = app_data_dir()?;
@@ -1596,7 +1604,11 @@ async fn run_watch_command(data_dir: &Path) -> Result<()> {
                     }
                     SyncEvent::Error { message } => eprintln!("Sync error: {message}"),
                     SyncEvent::Finished => println!("Sync finished"),
-                    SyncEvent::Progress { .. } | SyncEvent::CheckpointWritten { .. } => {}
+                    SyncEvent::QueueSeeded { .. }
+                    | SyncEvent::Preparing { .. }
+                    | SyncEvent::EvictionCompleted { .. }
+                    | SyncEvent::Progress { .. }
+                    | SyncEvent::CheckpointWritten { .. } => {}
                 },
                 Some(DaemonEvent::ResyncRequired) => println!("(events lagged; state still syncing)"),
                 Some(DaemonEvent::ShuttingDown) => {
@@ -1927,7 +1939,10 @@ fn render_progress_event(
         SyncEvent::Error { message } => {
             let _ = multi.println(format!("error: {message}"));
         }
-        SyncEvent::Finished => {}
+        SyncEvent::QueueSeeded { .. }
+        | SyncEvent::Preparing { .. }
+        | SyncEvent::EvictionCompleted { .. }
+        | SyncEvent::Finished => {}
     }
 }
 
@@ -2136,6 +2151,36 @@ mod tests {
         );
         assert!(rendered.contains("pending_jobs: 2"));
         assert!(rendered.contains("synced_files: 15"));
+    }
+
+    #[test]
+    fn cli_defaults_to_tui_when_no_subcommand_on_tty_and_keeps_explicit_subcommands() {
+        let bare = Cli::try_parse_from(["tgtrunk"]).expect("bare invocation");
+        assert_eq!(bare.command, None);
+        assert_eq!(
+            resolve_default_command(None, true),
+            Some(Command::Tui {
+                preview_onboarding: false
+            })
+        );
+        assert_eq!(resolve_default_command(None, false), None);
+
+        for (argv, expected) in [
+            (
+                vec!["tgtrunk", "tui"],
+                Command::Tui {
+                    preview_onboarding: false,
+                },
+            ),
+            (vec!["tgtrunk", "status"], Command::Status),
+        ] {
+            let parsed = Cli::try_parse_from(argv).expect("explicit subcommand");
+            assert_eq!(
+                resolve_default_command(parsed.command, false),
+                Some(expected)
+            );
+        }
+        assert!(Cli::try_parse_from(["tgtrunk", "--help"]).is_err());
     }
 
     #[test]

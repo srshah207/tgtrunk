@@ -254,7 +254,7 @@ fn file_row_status_is_strictly_per_file_and_aggregate_counts_live_on_cards_sideb
     v.workspace.scope = WorkspaceScope::Home;
     let home = buf_text(&draw(120, 30, &s, &mut v, &t));
     assert!(
-        home.contains("24 remaining"),
+        home.contains("24 syncing"),
         "folder card missing aggregate count:\n{home}"
     );
     assert!(

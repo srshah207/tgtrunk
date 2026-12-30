@@ -3,6 +3,7 @@
 //! INVARIANT: Uses `MacSheet`, `MacButton`, `MacInput`, and `ModalHost`; zero fake dots or raw errors.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use indicatif::HumanBytes;
 use ratatui::Frame;
 use ratatui::layout::{Constraint as C, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -23,6 +24,7 @@ use super::workspace::leaf_folder_name;
 pub enum SyncSettingsTarget {
     ModeMirror,
     ModeOnDemand,
+    EvictNowToggle,
     DeleteKeep,
     DeleteMirror,
     SubfolderInput,
@@ -77,12 +79,19 @@ pub struct SyncSettingsSheetState {
     pub sync_mode: SyncMode,
     pub delete_policy: DeletePolicy,
     pub subfolder: String,
+    pub evictable_count: usize,
+    pub evictable_bytes: u64,
+    pub evict_synced_local_now: bool,
     pub input_focused: bool,
     pub hitmap: SyncSettingsHitMap,
 }
 
 impl SyncSettingsSheetState {
-    pub fn from_binding(status: &BindingStatus) -> Self {
+    pub fn from_binding_with_evictable(
+        status: &BindingStatus,
+        evictable_count: usize,
+        evictable_bytes: u64,
+    ) -> Self {
         let prefix = status
             .binding
             .remote_prefix
@@ -99,6 +108,9 @@ impl SyncSettingsSheetState {
             sync_mode: status.binding.sync_mode,
             delete_policy: status.binding.delete_policy,
             subfolder: prefix,
+            evictable_count,
+            evictable_bytes,
+            evict_synced_local_now: false,
             input_focused: false,
             hitmap: SyncSettingsHitMap::default(),
         }
@@ -112,6 +124,7 @@ impl SyncSettingsSheetState {
         self.sync_mode != self.orig_mode
             || self.delete_policy != self.orig_delete
             || self.normalized_prefix() != self.orig_prefix
+            || (self.sync_mode == SyncMode::OnDemand && self.evict_synced_local_now)
     }
 
     /// Validates live sibling subfolder overlaps on the same channel.
@@ -179,6 +192,28 @@ impl SyncSettingsSheetState {
                 )
             };
         }
+        if self.sync_mode == SyncMode::OnDemand
+            && (self.sync_mode != self.orig_mode || self.evict_synced_local_now)
+            && self.evictable_count > 0
+        {
+            return if self.evict_synced_local_now {
+                (
+                    format!(
+                        "Impact: Frees {} on this device; {} synced files remain in # {} as Cloud-only.",
+                        HumanBytes(self.evictable_bytes),
+                        self.evictable_count,
+                        self.channel_title
+                    ),
+                    t.accent_hover,
+                )
+            } else {
+                (
+                    "Impact: Existing local files stay on disk until you click Free Space."
+                        .to_owned(),
+                    t.muted,
+                )
+            };
+        }
         if self.sync_mode != self.orig_mode {
             return if self.sync_mode == SyncMode::OnDemand {
                 (
@@ -221,6 +256,8 @@ impl SyncSettingsSheetState {
             sync_mode: self.sync_mode,
             delete_policy: self.delete_policy,
             remote_prefix,
+            evict_synced_local_now: self.sync_mode == SyncMode::OnDemand
+                && self.evict_synced_local_now,
         })
     }
 }
@@ -269,11 +306,21 @@ pub fn handle_mouse(
         MouseEventKind::Down(MouseButton::Left) => match target? {
             SyncSettingsTarget::ModeMirror => {
                 sheet.sync_mode = SyncMode::Mirror;
+                sheet.evict_synced_local_now = false;
                 sheet.input_focused = false;
                 None
             }
             SyncSettingsTarget::ModeOnDemand => {
+                // Default checked when switching Mirror -> OnDemand with verified synced copies on disk.
+                if sheet.sync_mode != SyncMode::OnDemand && sheet.evictable_count > 0 {
+                    sheet.evict_synced_local_now = true;
+                }
                 sheet.sync_mode = SyncMode::OnDemand;
+                sheet.input_focused = false;
+                None
+            }
+            SyncSettingsTarget::EvictNowToggle => {
+                sheet.evict_synced_local_now = !sheet.evict_synced_local_now;
                 sheet.input_focused = false;
                 None
             }
@@ -307,8 +354,12 @@ pub fn render(
     t: &ThemeTokens,
 ) -> ModalChromeHitbox {
     sheet.hitmap.clear();
+    let show_evict = sheet.sync_mode == SyncMode::OnDemand && sheet.evictable_count > 0;
     let w = bounds.width.saturating_sub(4).clamp(44, 78);
-    let h = bounds.height.saturating_sub(2).clamp(18, 22);
+    let h = bounds
+        .height
+        .saturating_sub(2)
+        .clamp(18, if show_evict { 24 } else { 22 });
     let rect = mac_sheet::centered_rect(bounds, w, h);
     let title = format!(
         "Sync settings — {} → # {}",
@@ -319,6 +370,7 @@ pub fn render(
         C::Length(1),
         C::Length(2),
         C::Length(2),
+        C::Length(if show_evict { 2 } else { 0 }),
         C::Length(1),
         C::Length(2),
         C::Length(2),
@@ -352,10 +404,46 @@ pub fn render(
         sheet,
         t,
     );
-    section_hdr(f, rows[3], "WHEN YOU DELETE A FILE LOCALLY", t);
+    if show_evict {
+        let chk = if sheet.evict_synced_local_now {
+            "[✓]"
+        } else {
+            "[ ]"
+        };
+        let line1 = format!(
+            "  {chk} Remove local copies of synced files now (frees {} · {} files)",
+            HumanBytes(sheet.evictable_bytes),
+            sheet.evictable_count
+        );
+        let ev_rows = Layout::vertical([C::Length(1), C::Length(1)]).split(rows[3]);
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                truncate_end(&line1, usize::from(ev_rows[0].width)),
+                Style::default()
+                    .fg(t.text)
+                    .bg(t.sheet_bg)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            ev_rows[0],
+        );
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                truncate_end(
+                    "      Unsynced, uploading, or >2 GB files always stay safe on this device.",
+                    usize::from(ev_rows[1].width),
+                ),
+                Style::default().fg(t.muted).bg(t.sheet_bg),
+            )),
+            ev_rows[1],
+        );
+        sheet
+            .hitmap
+            .push(rows[3], SyncSettingsTarget::EvictNowToggle);
+    }
+    section_hdr(f, rows[4], "WHEN YOU DELETE A FILE LOCALLY", t);
     radio_row(
         f,
-        rows[4],
+        rows[5],
         sheet.delete_policy == DeletePolicy::KeepRemote,
         "Keep backup in Telegram  (Recommended)",
         "Deleting locally leaves the copy safe in your Telegram channel.",
@@ -365,7 +453,7 @@ pub fn render(
     );
     radio_row(
         f,
-        rows[5],
+        rows[6],
         sheet.delete_policy == DeletePolicy::Mirror,
         "Delete from both places",
         "Deleting locally also removes it from Telegram. Cannot undo.",
@@ -373,11 +461,11 @@ pub fn render(
         sheet,
         t,
     );
-    section_hdr(f, rows[6], "SUBFOLDER INSIDE CHANNEL", t);
+    section_hdr(f, rows[7], "SUBFOLDER INSIDE CHANNEL", t);
     let invalid = sheet.conflict_message(bindings).is_some();
     MacInput::render_box(
         f,
-        rows[7],
+        rows[8],
         &sheet.subfolder,
         "Leave blank to use channel root",
         sheet.input_focused,
@@ -387,21 +475,21 @@ pub fn render(
     );
     sheet
         .hitmap
-        .push(rows[7], SyncSettingsTarget::SubfolderInput);
+        .push(rows[8], SyncSettingsTarget::SubfolderInput);
     let (impact, impact_fg) = sheet.impact_line(bindings, t);
     f.render_widget(
         Paragraph::new(Line::styled(
-            truncate_end(&impact, usize::from(rows[8].width)),
+            truncate_end(&impact, usize::from(rows[9].width)),
             Style::default().fg(impact_fg).bg(t.sheet_bg),
         )),
-        rows[8],
+        rows[9],
     );
     f.render_widget(
         Paragraph::new(Line::styled(
-            "─".repeat(usize::from(rows[9].width)),
+            "─".repeat(usize::from(rows[10].width)),
             Style::default().fg(t.divider).bg(t.sheet_bg),
         )),
-        rows[9],
+        rows[10],
     );
     let cancel_w = MacButton::width("Cancel", ButtonVariant::Secondary);
     let can_save = sheet.can_save(bindings);
@@ -412,7 +500,7 @@ pub fn render(
     };
     let save_w = MacButton::width("Save Changes", save_v);
     let foot =
-        Layout::horizontal([C::Length(cancel_w), C::Min(2), C::Length(save_w)]).split(rows[10]);
+        Layout::horizontal([C::Length(cancel_w), C::Min(2), C::Length(save_w)]).split(rows[11]);
     MacButton::render_frame(
         f,
         foot[0],

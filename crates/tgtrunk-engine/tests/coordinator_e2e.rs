@@ -1290,6 +1290,7 @@ async fn update_binding_persists_sync_mode_delete_policy_and_reconciles_safely()
             sync_mode: SyncMode::OnDemand,
             delete_policy: DeletePolicy::KeepRemote,
             remote_prefix: Some(rel("Amazon_SDE_Test_Series_GFG")),
+            evict_synced_local_now: false,
         })
         .await
         .expect("update mode/policy");
@@ -1315,6 +1316,7 @@ async fn update_binding_persists_sync_mode_delete_policy_and_reconciles_safely()
             sync_mode: SyncMode::OnDemand,
             delete_policy: DeletePolicy::KeepRemote,
             remote_prefix: Some(rel("ABC_Java")),
+            evict_synced_local_now: false,
         })
         .await
         .expect_err("sibling prefix collision must fail");
@@ -1327,6 +1329,7 @@ async fn update_binding_persists_sync_mode_delete_policy_and_reconciles_safely()
             sync_mode: SyncMode::OnDemand,
             delete_policy: DeletePolicy::KeepRemote,
             remote_prefix: Some(rel("Amazon_SDE")),
+            evict_synced_local_now: false,
         })
         .await
         .expect("rename prefix");
@@ -1383,6 +1386,7 @@ async fn update_binding_persists_sync_mode_delete_policy_and_reconciles_safely()
             sync_mode: SyncMode::Mirror,
             delete_policy: DeletePolicy::KeepRemote,
             remote_prefix: Some(rel("Amazon_SDE")),
+            evict_synced_local_now: false,
         })
         .await
         .expect("switch to Mirror");
@@ -1394,4 +1398,211 @@ async fn update_binding_persists_sync_mode_delete_policy_and_reconciles_safely()
         fs::read(root_a.join("cloud_only.txt")).expect("read downloaded"),
         b"remote-bytes"
     );
+}
+
+#[tokio::test]
+async fn coordinator_forwards_upload_and_download_progress_events() {
+    let clock = Arc::new(FakeClock::new(1_766_802_000));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("Progress-Vault")
+        .await
+        .expect("create channel");
+
+    let dir_a = TempDir::new().expect("dir_a");
+    let payload = b"0123456789abcdef".repeat(256);
+    write_file(dir_a.path(), "lesson.bin", &payload);
+    let store_a = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db_a"));
+    let coord_a = build_coordinator(Arc::clone(&transport), store_a, Arc::clone(&clock), 801);
+    let b_a = coord_a
+        .add_binding(
+            dir_a.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Courses")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add b_a");
+
+    let mut rx_a = coord_a.subscribe();
+    let _ = coord_a.sync_binding(b_a.binding_id).await.expect("upload");
+    let mut saw_upload_progress = false;
+    while let Ok(ev) = rx_a.try_recv() {
+        if ev.binding_id == b_a.binding_id
+            && matches!(
+                ev.event,
+                SyncEvent::Progress {
+                    rel_path,
+                    done,
+                    total,
+                } if rel_path.as_str() == "lesson.bin" && done == total && total == payload.len() as u64
+            )
+        {
+            saw_upload_progress = true;
+        }
+    }
+    assert!(
+        saw_upload_progress,
+        "MultiBindingCoordinator must forward upload SyncEvent::Progress ticks to subscribers"
+    );
+
+    let dir_b = TempDir::new().expect("dir_b");
+    let store_b = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db_b"));
+    let coord_b = build_coordinator(Arc::clone(&transport), store_b, Arc::clone(&clock), 802);
+    let b_b = coord_b
+        .add_binding(
+            dir_b.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Courses")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add b_b");
+
+    let mut rx_b = coord_b.subscribe();
+    let _ = coord_b
+        .sync_binding(b_b.binding_id)
+        .await
+        .expect("download");
+    let mut saw_download_progress = false;
+    while let Ok(ev) = rx_b.try_recv() {
+        if ev.binding_id == b_b.binding_id
+            && matches!(
+                ev.event,
+                SyncEvent::Progress {
+                    rel_path,
+                    done,
+                    total,
+                } if rel_path.as_str() == "lesson.bin" && done == total && total == payload.len() as u64
+            )
+        {
+            saw_download_progress = true;
+        }
+    }
+    assert!(
+        saw_download_progress,
+        "MultiBindingCoordinator must forward download SyncEvent::Progress ticks to subscribers"
+    );
+}
+
+#[tokio::test]
+async fn evict_verified_files_deletes_local_copy_flips_to_cloud_only_and_never_deletes_remote() {
+    let clock = Arc::new(FakeClock::new(1_766_803_000));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("Evict-Vault")
+        .await
+        .expect("create channel");
+    let root = TempDir::new().expect("root");
+    write_file(root.path(), "course.zip", b"verified-backup-bytes");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let coord = build_coordinator(Arc::clone(&transport), Arc::clone(&store), clock, 901);
+    let b = coord
+        .add_binding(
+            root.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Courses")),
+            SyncMode::Mirror,
+            DeletePolicy::Mirror,
+        )
+        .expect("add binding");
+    let _ = coord
+        .sync_binding(b.binding_id)
+        .await
+        .expect("initial sync");
+    let deletes_before = transport.deleted_msg_ids().len();
+
+    let updated = coord
+        .update_binding(tgtrunk_model::BindingUpdate {
+            binding_id: b.binding_id,
+            sync_mode: SyncMode::OnDemand,
+            delete_policy: DeletePolicy::Mirror,
+            remote_prefix: Some(rel("Courses")),
+            evict_synced_local_now: true,
+        })
+        .await
+        .expect("switch to OnDemand + evict");
+    assert_eq!(updated.sync_mode, SyncMode::OnDemand);
+    assert!(!root.path().join("course.zip").exists());
+    assert!(root.path().is_dir(), "local_root must remain intact");
+
+    // Even with DeletePolicy::Mirror set, zero remote deletes may occur.
+    let _ = coord
+        .sync_binding(b.binding_id)
+        .await
+        .expect("sync after eviction");
+    assert_eq!(transport.deleted_msg_ids().len(), deletes_before);
+    assert!(
+        store
+            .binding_store(b.binding_id)
+            .get_synced_file_by_path(&rel("course.zip"))
+            .expect("get")
+            .is_some(),
+        "remote index record must stay intact for CloudOnly display and re-download"
+    );
+}
+
+#[tokio::test]
+async fn eviction_safety_gate_never_deletes_unsynced_uploading_modified_or_over_2gb_files() {
+    let clock = Arc::new(FakeClock::new(1_766_804_000));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("Safety-Vault")
+        .await
+        .expect("create channel");
+    let root = TempDir::new().expect("root");
+    write_file(root.path(), "a_synced.bin", b"synced-ok");
+    write_file(root.path(), "c_uploading.bin", b"uploading-now");
+    write_file(root.path(), "d_modified.bin", b"original");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let coord = build_coordinator(Arc::clone(&transport), Arc::clone(&store), clock, 902);
+    let b = coord
+        .add_binding(
+            root.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Safe")),
+            SyncMode::OnDemand,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add binding");
+    let _ = coord
+        .sync_binding(b.binding_id)
+        .await
+        .expect("initial sync");
+
+    // Add (b) unsynced queued, modify (d) locally, mark (c) as actively transferring, and (e) >2 GiB record.
+    write_file(root.path(), "b_unsynced.bin", b"not-yet-uploaded");
+    write_file(root.path(), "d_modified.bin", b"modified-local-content");
+    write_file(root.path(), "e_huge.bin", b"stub-over-2gb");
+    store
+        .binding_store(b.binding_id)
+        .upsert_synced_file(&tgtrunk_model::FileEntry {
+            node_id: tgtrunk_model::NodeId::new(),
+            rel_path: rel("e_huge.bin"),
+            name: "e_huge.bin".to_owned(),
+            size: 2_u64 * 1024 * 1024 * 1024 + 1,
+            mtime: 0,
+            sha256: tgtrunk_model::Sha256Hex::parse(&"f".repeat(64)).unwrap(),
+            msg_id: Some(tgtrunk_model::MessageId::new(999)),
+            remote_file_id: None,
+            device_id: tgtrunk_model::DeviceId::new(),
+        })
+        .expect("seed huge record");
+
+    let mut active = std::collections::HashSet::new();
+    active.insert(rel("c_uploading.bin"));
+    let summary = coord
+        .evict_binding_local_files(b.binding_id, &active)
+        .expect("evict");
+    assert_eq!(summary.evicted_files, 1);
+    assert_eq!(summary.kept_unsynced_files, 4);
+    assert!(!root.path().join("a_synced.bin").exists());
+    assert!(root.path().join("b_unsynced.bin").exists());
+    assert!(root.path().join("c_uploading.bin").exists());
+    assert!(root.path().join("d_modified.bin").exists());
+    assert!(root.path().join("e_huge.bin").exists());
 }

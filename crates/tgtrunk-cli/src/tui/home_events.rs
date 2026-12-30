@@ -170,11 +170,12 @@ fn handle_left_click(
             None
         }
         HomeHitTarget::LiveSyncAllBtn | HomeHitTarget::OfflineRetry => Some(Action::TriggerSyncAll),
-        HomeHitTarget::LiveSyncPauseAllBtn => state
-            .bindings
-            .first()
-            .map(|b| Action::TogglePauseBinding(b.binding.binding_id)),
-        HomeHitTarget::LiveSyncClearDoneBtn => Some(Action::TransferClearDone),
+        HomeHitTarget::LiveSyncPauseAllBtn => {
+            (!state.bindings.is_empty()).then_some(Action::TogglePauseAllBindings)
+        }
+        HomeHitTarget::LiveSyncClearDoneBtn => {
+            (!state.transfers.completed.is_empty()).then_some(Action::TransferClearDone)
+        }
         HomeHitTarget::TransferInProgPause(i) => Some(Action::TransferTogglePause(i)),
         HomeHitTarget::TransferInProgCancel(i) => Some(Action::TransferCancelInProg(i)),
         HomeHitTarget::TransferQueuedCancel(i) => Some(Action::TransferCancelQueued(i)),
@@ -219,6 +220,7 @@ fn handle_left_click(
                 Action::OpenExternal(shown)
             }),
         HomeHitTarget::FolderSync(bid) => Some(Action::TriggerSyncBinding(bid)),
+        HomeHitTarget::FolderFreeSpace(bid) => Some(Action::EvictBindingLocalFiles(bid)),
         HomeHitTarget::FolderSettings(bid) => Some(Action::OpenSyncSettings(bid)),
         HomeHitTarget::SortHeader(col) => {
             ws.toggle_sort(col);
@@ -345,8 +347,18 @@ fn execute_context_item(idx: usize, state: &AppState, ws: &mut WorkspaceState) -
             .map(Action::TriggerSyncBinding)
             .or(Some(Action::TriggerSyncAll)),
         4 => row.map(|r| Action::CopyPath(full_row_path(r))),
-        5 => bid.map(Action::OpenSyncSettings),
-        6 => {
+        5 => {
+            if let Some(r) = row {
+                Some(Action::EvictSingleFile {
+                    binding_id: r.binding_id,
+                    rel_path: r.rel_path.clone(),
+                })
+            } else {
+                bid.map(Action::EvictBindingLocalFiles)
+            }
+        }
+        6 => bid.map(Action::OpenSyncSettings),
+        7 => {
             if let Some(target_bid) = bid {
                 ws.overlay = WorkspaceOverlay::ConfirmRemove(target_bid);
             }

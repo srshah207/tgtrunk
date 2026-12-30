@@ -16,7 +16,8 @@ use super::state::{AppState, ConnectionStatus};
 use super::text_fit::truncate_end;
 use super::theme::ThemeTokens;
 use super::transfers::{
-    ActiveTransfer, TransferDirection, TransferPhase, format_eta, format_speed,
+    ActiveTransfer, TransferDirection, TransferPhase, compute_sync_progress, format_eta,
+    format_speed,
 };
 use super::widgets::pluralize;
 use super::workspace::WorkspaceState;
@@ -55,15 +56,16 @@ pub fn render(
     let queued = state.transfers.queued_items();
     let completed = &state.transfers.completed;
     let issues = &state.transfers.issues;
+    let snap = compute_sync_progress(&state.bindings, &state.transfers);
 
-    // Idle empty state when nothing is transferring, queued, or errored.
+    // Zero-Contradiction Guard: NEVER render "All folders are up to date" while pending > 0.
     if in_progress.is_empty() && queued.is_empty() && issues.is_empty() && completed.is_empty() {
-        render_idle_state(
-            f,
-            Rect::new(inner.x, y, inner.width, inner.bottom().saturating_sub(y)),
-            ws,
-            t,
-        );
+        let fallback_area = Rect::new(inner.x, y, inner.width, inner.bottom().saturating_sub(y));
+        if snap.pending_count > 0 || snap.any_in_flight {
+            render_preparing_fallback(f, fallback_area, snap.pending_count, ws, t);
+        } else {
+            render_idle_state(f, fallback_area, ws, t);
+        }
         return;
     }
 
@@ -241,30 +243,41 @@ fn render_kpi_row(f: &mut Frame<'_>, area: Rect, state: &AppState, t: &ThemeToke
     let cols = Layout::horizontal([C::Fill(1), C::Fill(1), C::Fill(1)])
         .spacing(2)
         .split(area);
-    let in_prog = state.transfers.in_progress_items().len();
-    let queued = state.transfers.queued_items().len();
-    let (done, total) = state.transfers.total_bytes_summary();
+    let snap = compute_sync_progress(&state.bindings, &state.transfers);
     let conn_lbl = match state.connection_status() {
         ConnectionStatus::Offline { .. } => ("● Offline", t.warn),
         ConnectionStatus::Connecting => ("● Connecting…", t.muted),
         _ => ("● Connected", t.ok),
     };
+    let speed_sub = if snap.has_uploading {
+        "↑ Uploading to Telegram"
+    } else if snap.has_downloading {
+        "↓ Downloading from Telegram"
+    } else if snap.has_hashing {
+        "Preparing files…"
+    } else if snap.pending_count > 0 || snap.any_in_flight {
+        "Queued for sync"
+    } else {
+        "Idle"
+    };
     let cards = [
         (
             "TRANSFER SPEED",
-            format_speed(state.transfers.total_speed_bps()),
-            if in_prog > 0 {
-                "↑ Transferring"
-            } else {
-                "Idle"
-            }
-            .to_owned(),
+            format_speed(snap.speed_bps),
+            speed_sub.to_owned(),
             t.accent_hover,
         ),
         (
             "ACTIVE QUEUE",
-            format!("{} active · {} queued", in_prog, queued),
-            format!("{} of {}", HumanBytes(done), HumanBytes(total)),
+            format!(
+                "{} active · {} queued",
+                snap.active_count, snap.queued_count
+            ),
+            format!(
+                "{} of {}",
+                HumanBytes(snap.bytes_done),
+                HumanBytes(snap.bytes_total)
+            ),
             t.muted,
         ),
         (
@@ -333,17 +346,21 @@ fn render_progress_item(
     .split(rows[0]);
     let glyph = if item.phase == TransferPhase::Paused {
         "⏸"
+    } else if item.phase == TransferPhase::Hashing {
+        "…"
     } else if item.direction == TransferDirection::Upload {
         "↑"
     } else {
         "↓"
     };
+    let title_str = if item.phase == TransferPhase::Hashing {
+        format!("{glyph} {} · Preparing (hashing)…", item.file_name)
+    } else {
+        format!("{glyph} {}", item.file_name)
+    };
     f.render_widget(
         Paragraph::new(Line::styled(
-            truncate_end(
-                &format!("{glyph} {}", item.file_name),
-                usize::from(top[0].width),
-            ),
+            truncate_end(&title_str, usize::from(top[0].width)),
             Style::default()
                 .fg(t.text)
                 .bg(t.card_bg)
@@ -412,6 +429,61 @@ fn render_progress_item(
             Style::default().fg(t.muted).bg(t.card_bg),
         )),
         rows[2],
+    );
+}
+
+fn render_preparing_fallback(
+    f: &mut Frame<'_>,
+    area: Rect,
+    pending_count: usize,
+    ws: &mut WorkspaceState,
+    t: &ThemeTokens,
+) {
+    if area.height < 4 {
+        return;
+    }
+    let mid = area.y + area.height / 2;
+    let spinner = throbber_widgets_tui::Throbber::default()
+        .throbber_style(Style::default().fg(t.accent_hover).bg(t.surface));
+    let msg = if pending_count > 0 {
+        format!(
+            "Scanning and preparing {}…",
+            pluralize(pending_count, "pending file", "pending files")
+        )
+    } else {
+        "Scanning and preparing files…".to_owned()
+    };
+    let line_w = (msg.chars().count() as u16)
+        .saturating_add(2)
+        .min(area.width);
+    let sx = area.x + area.width.saturating_sub(line_w) / 2;
+    f.render_stateful_widget(
+        spinner,
+        Rect::new(sx, mid.saturating_sub(1), 2, 1),
+        &mut ws.throbber,
+    );
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            truncate_end(&msg, usize::from(area.width.saturating_sub(2))),
+            Style::default()
+                .fg(t.text)
+                .bg(t.surface)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Rect::new(
+            sx.saturating_add(2),
+            mid.saturating_sub(1),
+            line_w.saturating_sub(2),
+            1,
+        ),
+    );
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            "Byte progress and speed appear as soon as transfers start.",
+            Style::default().fg(t.muted).bg(t.surface),
+        ))
+        .alignment(Alignment::Center),
+        Rect::new(area.x, mid, area.width, 1),
     );
 }
 

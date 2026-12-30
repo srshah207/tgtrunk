@@ -149,6 +149,14 @@ impl FileSystem for SharedFileSystem {
         self.0.sha256_file(rel_path)
     }
 
+    fn sha256_file_with_progress(
+        &self,
+        rel_path: &RelPath,
+        on_progress: &mut (dyn FnMut(u64, u64) + Send),
+    ) -> Result<Sha256Hex, TgTrunkError> {
+        self.0.sha256_file_with_progress(rel_path, on_progress)
+    }
+
     fn commit_staged_file(
         &self,
         staged_path: &Path,
@@ -177,6 +185,10 @@ impl FileSystem for SharedFileSystem {
 
     fn remove_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
         self.0.remove_file(rel_path)
+    }
+
+    fn evict_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        self.0.evict_file(rel_path)
     }
 
     fn validate_rel_path(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
@@ -673,7 +685,67 @@ where
         if switched_to_mirror {
             self.watch_reload.notify_one();
         }
+        if update.evict_synced_local_now && updated.sync_mode == SyncMode::OnDemand {
+            let _ = self.evict_binding_local_files(updated.binding_id, &HashSet::new())?;
+        }
         Ok(updated)
+    }
+
+    /// Safely evicts verified local copies inside a binding's folder without deleting remote files.
+    pub fn evict_binding_local_files(
+        &self,
+        binding_id: BindingId,
+        active_transfer_paths: &HashSet<RelPath>,
+    ) -> Result<tgtrunk_model::EvictionSummary, TgTrunkError> {
+        self.evict_inner(binding_id, active_transfer_paths, None)
+    }
+
+    /// Safely evicts one verified local file without deleting its Telegram backup.
+    pub fn evict_single_file(
+        &self,
+        binding_id: BindingId,
+        rel_path: &RelPath,
+        active_transfer_paths: &HashSet<RelPath>,
+    ) -> Result<tgtrunk_model::EvictionSummary, TgTrunkError> {
+        self.evict_inner(binding_id, active_transfer_paths, Some(rel_path))
+    }
+
+    fn evict_inner(
+        &self,
+        binding_id: BindingId,
+        active_transfer_paths: &HashSet<RelPath>,
+        only_rel: Option<&RelPath>,
+    ) -> Result<tgtrunk_model::EvictionSummary, TgTrunkError> {
+        let binding = self
+            .workspace_store
+            .get_binding(binding_id)?
+            .ok_or_else(|| TgTrunkError::NotFound(format!("binding '{binding_id}' not found")))?;
+        let local_root = binding.local_root.as_deref().ok_or_else(|| {
+            TgTrunkError::InvalidState(format!(
+                "mount-only binding '{binding_id}' has no local folder root"
+            ))
+        })?;
+        let fs_arc = (self.fs_factory)(local_root);
+        let store = self.workspace_store.binding_store(binding_id);
+        let summary = crate::eviction::evict_verified_local_files(
+            binding_id,
+            binding.sync_mode,
+            local_root,
+            fs_arc.as_ref(),
+            store.as_ref(),
+            active_transfer_paths,
+            only_rel,
+        )?;
+        let _ = self.events.send(BindingEvent {
+            binding_id,
+            channel_id: binding.channel_id,
+            event: SyncEvent::EvictionCompleted {
+                evicted_files: summary.evicted_files,
+                freed_bytes: summary.freed_bytes,
+                kept_unsynced_files: summary.kept_unsynced_files,
+            },
+        });
+        Ok(summary)
     }
 
     /// Updates `sync_mode`/`delete_policy` while preserving `local_dismissed_nodes`.

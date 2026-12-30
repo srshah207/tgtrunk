@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use walkdir::WalkDir;
 
 use crate::echo_guard::EchoGuard;
-use crate::hash::{copy_and_hash_file, sha256_path};
+use crate::hash::{copy_and_hash_file, sha256_path, sha256_path_with_progress};
 use crate::naming::validate_segment_for_current_os;
 
 const EMPTY_FILE_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -173,6 +173,14 @@ impl FileSystem for LocalFs {
         sha256_path(&self.absolute_path(rel_path))
     }
 
+    fn sha256_file_with_progress(
+        &self,
+        rel_path: &RelPath,
+        on_progress: &mut (dyn FnMut(u64, u64) + Send),
+    ) -> Result<Sha256Hex, TgTrunkError> {
+        sha256_path_with_progress(&self.absolute_path(rel_path), on_progress)
+    }
+
     fn commit_staged_file(
         &self,
         staged_path: &Path,
@@ -293,6 +301,12 @@ impl FileSystem for LocalFs {
         }
     }
 
+    fn evict_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+        // FLOW: Register suppression BEFORE unlink so async `notify` Remove events never trigger deletes.
+        self.echo_guard.mark_evicting(rel_path);
+        self.remove_file(rel_path)
+    }
+
     fn validate_rel_path(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
         for segment in rel_path.segments() {
             validate_segment_for_current_os(segment)?;
@@ -403,6 +417,10 @@ fn watch_desktop(
                     Some(&canonical_root),
                     path,
                 ) {
+                    // Anti-delete-loop guard: ignore Remove events from safe local evictions.
+                    if echo_guard.is_evicting(&rel) {
+                        continue;
+                    }
                     // Hash only when an echo entry is active so normal edits stay unlocked and zero-overhead.
                     if echo_guard.has_active_entry(&rel)
                         && let Ok(hash) = sha256_path(path)
@@ -488,6 +506,33 @@ mod tests {
                 fs_adapter.validate_rel_path(&ok),
                 Err(TgTrunkError::UnsupportedOs { .. })
             ));
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn watcher_ignores_remove_event_for_evicted_path() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).expect("mkdir");
+        let rel = RelPath::parse("course.zip").expect("rel");
+        fs::write(root.join("course.zip"), b"remote-backed").expect("write");
+        let guard = Arc::new(EchoGuard::with_ttl(Duration::from_secs(3)));
+        let fs_adapter = LocalFs::new(root.clone(), guard);
+        let mut rx = fs_adapter.watch(Duration::from_millis(40)).expect("watch");
+        std::thread::sleep(Duration::from_millis(80));
+        fs_adapter.evict_file(&rel).expect("evict");
+        assert!(!root.join("course.zip").exists());
+        assert!(root.is_dir(), "local_root must remain intact");
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        while std::time::Instant::now() < deadline {
+            if let Ok(batch) = rx.try_recv() {
+                assert!(
+                    !batch.iter().any(|p| p == &rel),
+                    "watcher must ignore remove event for evicted path, got {batch:?}"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }

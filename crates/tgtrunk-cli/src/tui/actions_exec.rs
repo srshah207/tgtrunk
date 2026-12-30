@@ -98,6 +98,19 @@ pub async fn dispatch_action(
         Action::TogglePauseBinding(id) => mutate_binding(id, state, ctx, |b| {
             b.paused = !b.paused;
         }),
+        Action::TogglePauseAllBindings => {
+            let pause_target = !state.all_paused();
+            let ids: Vec<BindingId> = state
+                .bindings
+                .iter()
+                .map(|b| b.binding.binding_id)
+                .collect();
+            for id in ids {
+                mutate_binding(id, state, ctx, |b| {
+                    b.paused = pause_target;
+                });
+            }
+        }
         Action::ToggleBindingSyncMode(id) => mutate_binding(id, state, ctx, |b| {
             b.sync_mode = match b.sync_mode {
                 SyncMode::Mirror => SyncMode::OnDemand,
@@ -153,6 +166,57 @@ pub async fn dispatch_action(
         Action::ConfirmBlockedDeletes(id) => {
             if let Some(c) = &ctx.coordinator {
                 backend::spawn_confirm_deletes(Arc::clone(c), id, ctx.msg_tx.clone());
+            }
+        }
+        Action::EvictBindingLocalFiles(id) => {
+            if let Some(c) = &ctx.coordinator {
+                let active = active_transfer_paths_for(id, state);
+                backend::spawn_evict_binding(Arc::clone(c), id, active, ctx.msg_tx.clone());
+            } else {
+                state.record_warning("Telegram not connected yet", now_unix());
+            }
+        }
+        Action::EvictSingleFile {
+            binding_id,
+            rel_path,
+        } => {
+            let is_synced = state.file_rows.iter().any(|r| {
+                r.binding_id == binding_id
+                    && r.rel_path == rel_path
+                    && r.status == super::state::FileStatusKind::Synced
+                    && r.msg_id.is_some()
+            });
+            if !is_synced {
+                views.workspace.toasts.push(
+                    "Can't free space yet — waiting for Telegram backup to finish",
+                    super::toast::ToastTone::Warn,
+                    std::time::Instant::now(),
+                );
+            } else if let Some(c) = &ctx.coordinator {
+                let active = active_transfer_paths_for(binding_id, state);
+                backend::spawn_evict_single_file(
+                    Arc::clone(c),
+                    binding_id,
+                    rel_path,
+                    active,
+                    ctx.msg_tx.clone(),
+                );
+            } else {
+                state.record_warning("Telegram not connected yet", now_unix());
+            }
+        }
+        Action::EvictAllCloudOnly => {
+            if let Some(c) = &ctx.coordinator {
+                let ids: Vec<BindingId> = state
+                    .bindings
+                    .iter()
+                    .filter(|b| b.binding.sync_mode == SyncMode::OnDemand)
+                    .map(|b| b.binding.binding_id)
+                    .collect();
+                for id in ids {
+                    let active = active_transfer_paths_for(id, state);
+                    backend::spawn_evict_binding(Arc::clone(c), id, active, ctx.msg_tx.clone());
+                }
             }
         }
         Action::SubmitAddFolder => submit_add_folder(state, views, ctx),
@@ -481,6 +545,22 @@ fn reveal_in_explorer(target: &str) -> std::io::Result<()> {
             "reveal unavailable on this OS",
         ))
     }
+}
+
+fn active_transfer_paths_for(
+    binding_id: BindingId,
+    state: &AppState,
+) -> std::collections::HashSet<tgtrunk_model::RelPath> {
+    state
+        .transfers
+        .active
+        .iter()
+        .filter(|t| t.binding_id == binding_id)
+        .filter_map(|t| {
+            t.id.split_once(':')
+                .and_then(|(_, rel)| tgtrunk_model::RelPath::parse(rel).ok())
+        })
+        .collect()
 }
 
 fn mutate_binding(

@@ -1,6 +1,6 @@
 //! Live TUI view bundle, screen rendering, hit-testing, and cached `local.db` loaders.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,8 +8,8 @@ use ratatui::Frame;
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Wrap};
 use tgtrunk_model::{
-    BindingId, BindingStatus, ChannelId, ChannelRecord, DeletePolicy, RelPath, SyncMode,
-    WorkspaceStore,
+    BindingId, BindingStatus, ChannelId, ChannelRecord, DeletePolicy, FileEntry, NodeId,
+    QueueJobKind, RelPath, SyncMode, TransferDirection, WorkspaceStore,
 };
 use tgtrunk_store::SqliteWorkspaceStore;
 use tgtrunk_transport_tdlib::TdlibTransport;
@@ -20,6 +20,7 @@ use super::actions::{Action, HitRegistry, HitTarget};
 use super::activity;
 use super::add_folder::{self, AddFolderState, ChannelOption};
 use super::backend::{CliCoordinator, RuntimeMsg, dir_size_bytes};
+use super::file_index::{LocalFileMeta, scan_local_folder_meta};
 use super::files::{self, FilesViewState};
 use super::folders::{self, FoldersViewState};
 use super::onboarding::{self, OnboardingChannel, OnboardingState};
@@ -28,8 +29,12 @@ use super::quick_look::{self, QuickLookContent, QuickLookHits};
 use super::settings::{SettingsViewState, TechnicalPaths};
 use super::settings_macos::{self, MacSettingsHits, MacSettingsTab};
 use super::spotlight::{self, SpotlightHits};
-use super::state::{ActiveScreen, AppState, FileRow, FileStatusKind};
+use super::state::{ActiveScreen, AppState};
+#[cfg(test)]
+use super::state::{FileRow, FileStatusKind};
 use super::theme::{ThemeTokens, detect_term_profile};
+use super::transfers::{ActiveTransfer, TransferPhase};
+use super::workspace::leaf_folder_name;
 use super::workspace::{self, WorkspaceState};
 
 pub struct UiViews {
@@ -85,7 +90,11 @@ pub struct PreviewInputKey {
 
 pub struct CachedSnapshot {
     pub bindings: Vec<BindingStatus>,
-    pub file_rows: Vec<FileRow>,
+    pub remote_files: HashMap<BindingId, Vec<FileEntry>>,
+    pub os_skipped: HashMap<BindingId, HashSet<NodeId>>,
+    pub local_dismissed: HashMap<BindingId, HashSet<NodeId>>,
+    pub local_scans: HashMap<BindingId, Vec<(RelPath, LocalFileMeta)>>,
+    pub pending_queue_items: Vec<ActiveTransfer>,
     pub dismissed_counts: HashMap<BindingId, usize>,
     pub paused_delete_files: HashMap<BindingId, Vec<String>>,
 }
@@ -125,7 +134,11 @@ impl LiveContext {
     }
 
     pub fn reload_cached_sync(&self, state: &mut AppState, views: &mut UiViews) {
-        if let Some(snap) = load_cached_snapshot(&self.ws, self.coordinator.as_deref()) {
+        if let Some(snap) = load_cached_snapshot_inner(&self.ws, self.coordinator.as_deref(), false)
+        {
+            for b in &snap.bindings {
+                state.file_index.mark_scanning(b.binding.binding_id);
+            }
             apply_cached_snapshot(snap, state, views);
         }
     }
@@ -176,14 +189,27 @@ pub fn load_cached_snapshot(
     ws: &SqliteWorkspaceStore,
     coordinator: Option<&CliCoordinator>,
 ) -> Option<CachedSnapshot> {
+    load_cached_snapshot_inner(ws, coordinator, true)
+}
+
+fn load_cached_snapshot_inner(
+    ws: &SqliteWorkspaceStore,
+    coordinator: Option<&CliCoordinator>,
+    scan_local_disk: bool,
+) -> Option<CachedSnapshot> {
     let bindings = match coordinator {
         Some(coord) => coord.list_statuses().ok()?,
         None => load_statuses_from_store(ws).ok()?,
     };
     let mut paused_delete_files = HashMap::new();
-    if let Some(coord) = coordinator {
-        for st in &bindings {
-            let bid = st.binding.binding_id;
+    let mut remote_files = HashMap::new();
+    let mut os_skipped = HashMap::new();
+    let mut local_dismissed = HashMap::new();
+    let mut local_scans = HashMap::new();
+    let mut pending_queue_items = Vec::new();
+    for st in &bindings {
+        let bid = st.binding.binding_id;
+        if let Some(coord) = coordinator {
             let files: Vec<String> = coord
                 .list_blocked_delete_paths(bid)
                 .into_iter()
@@ -193,20 +219,97 @@ pub fn load_cached_snapshot(
                 paused_delete_files.insert(bid, files);
             }
         }
+        let bs = ws.binding_store(bid);
+        let synced = bs.list_synced_files().unwrap_or_default();
+        let skipped = bs.list_os_skipped().unwrap_or_default();
+        let dismissed = bs.list_local_dismissed().unwrap_or_default();
+        let folder_name = leaf_folder_name(st.binding.local_root.as_deref());
+        let remote_subfolder = st
+            .binding
+            .remote_prefix
+            .as_ref()
+            .map_or_else(|| "/".to_owned(), |p| format!("/{p}"));
+        if let Ok(jobs) = bs.list_pending_jobs() {
+            for job in jobs {
+                let direction = match job.kind {
+                    QueueJobKind::Upload => TransferDirection::Upload,
+                    QueueJobKind::Download => TransferDirection::Download,
+                    _ => continue,
+                };
+                let local_path = st
+                    .binding
+                    .local_root
+                    .as_ref()
+                    .map_or_else(PathBuf::new, |r| r.join(job.rel_path.as_str()));
+                let bytes_total = if direction == TransferDirection::Upload {
+                    std::fs::metadata(&local_path).map_or(0, |m| m.len())
+                } else {
+                    synced
+                        .iter()
+                        .find(|f| f.rel_path == job.rel_path)
+                        .map_or(0, |f| f.size)
+                };
+                let file_name = job
+                    .rel_path
+                    .file_name()
+                    .unwrap_or_else(|| job.rel_path.as_str())
+                    .to_owned();
+                pending_queue_items.push(ActiveTransfer {
+                    id: ActiveTransfer::key(bid, job.rel_path.as_str()),
+                    binding_id: bid,
+                    file_name,
+                    local_path,
+                    folder_name: folder_name.clone(),
+                    channel_title: st.channel_title.clone(),
+                    remote_subfolder: remote_subfolder.clone(),
+                    direction,
+                    phase: TransferPhase::Queued,
+                    bytes_done: 0,
+                    bytes_total,
+                    speed_bps: 0,
+                    eta_secs: None,
+                    error_reason: job.last_error,
+                });
+            }
+        }
+        remote_files.insert(bid, synced);
+        os_skipped.insert(bid, skipped);
+        local_dismissed.insert(bid, dismissed);
+        if scan_local_disk && let Some(root) = st.binding.local_root.as_deref() {
+            local_scans.insert(bid, scan_local_folder_meta(root));
+        }
     }
-    let file_rows = build_file_rows(ws, &bindings);
     let dismissed_counts = dismissed_counts(ws, &bindings);
     Some(CachedSnapshot {
         bindings,
-        file_rows,
+        remote_files,
+        os_skipped,
+        local_dismissed,
+        local_scans,
+        pending_queue_items,
         dismissed_counts,
         paused_delete_files,
     })
 }
 
 pub fn apply_cached_snapshot(snap: CachedSnapshot, state: &mut AppState, views: &mut UiViews) {
+    let in_flight: HashSet<BindingId> = snap
+        .bindings
+        .iter()
+        .filter(|b| b.sync_in_flight)
+        .map(|b| b.binding.binding_id)
+        .collect();
     state.bindings = snap.bindings;
-    state.file_rows = snap.file_rows;
+    state.file_index.remote_files = snap.remote_files;
+    state.file_index.os_skipped = snap.os_skipped;
+    state.file_index.local_dismissed = snap.local_dismissed;
+    for (bid, entries) in snap.local_scans {
+        state.file_index.set_local_scan(bid, entries);
+    }
+    state
+        .transfers
+        .reconcile_db_queue(snap.pending_queue_items, &in_flight);
+    state.refresh_file_index_rows();
     views.folders.dismissed_counts = snap.dismissed_counts;
     views.activity.paused_delete_files = snap.paused_delete_files;
 }
@@ -239,6 +342,8 @@ pub fn load_statuses_from_store(ws: &SqliteWorkspaceStore) -> anyhow::Result<Vec
     Ok(out)
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn build_file_rows(ws: &SqliteWorkspaceStore, statuses: &[BindingStatus]) -> Vec<FileRow> {
     let mut rows = Vec::new();
     for st in statuses {

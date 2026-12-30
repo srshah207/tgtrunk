@@ -18,12 +18,13 @@ use super::text_fit::{truncate_end, truncate_filename, truncate_middle};
 use super::theme::ThemeTokens;
 use super::widgets::render_progress_track;
 
-pub const CONTEXT_MENU_ITEMS: [&str; 7] = [
+pub const CONTEXT_MENU_ITEMS: [&str; 8] = [
     "Quick Look            Space",
     "Open Locally          Enter",
     "Reveal in Explorer    Ctrl+O",
     "Sync Now              R",
     "Copy Path             Ctrl+C",
+    "Free Up Local Space",
     "Settings…",
     "Remove from Sync…     Del",
 ];
