@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tgtrunk_model::{BindingId, DeletePolicy, SyncBinding, SyncMode, WorkspaceStore};
+use tgtrunk_model::{BindingId, DeletePolicy, RelPath, SyncBinding, SyncMode, WorkspaceStore};
 
 use super::actions::Action;
 use super::backend::{self, RuntimeMsg, clear_dir_contents};
@@ -131,8 +131,15 @@ pub async fn dispatch_action(
                     };
                 }
             }
+            if let Some(c) = &ctx.coordinator {
+                if pause_target {
+                    c.pause_all_transfers();
+                } else {
+                    c.resume_all_transfers();
+                }
+            }
             let msg = if pause_target {
-                "Paused all sync folders (in-flight upload finishes safely)"
+                "Paused all sync folders (stopping active transfers)"
             } else {
                 "Resumed all sync folders"
             };
@@ -185,7 +192,7 @@ pub async fn dispatch_action(
                     super::toast::ToastTone::Ok,
                     std::time::Instant::now(),
                 );
-                backend::spawn_sync_all(Arc::clone(c), ctx.msg_tx.clone());
+                backend::spawn_sync_all_user(Arc::clone(c), ctx.msg_tx.clone());
             }
             None => state.record_warning("Telegram not connected yet", now_unix()),
         },
@@ -413,12 +420,12 @@ pub async fn dispatch_action(
             );
         }
         Action::TransferTogglePause(idx) => {
-            let id = state
+            let target = state
                 .transfers
                 .in_progress_items()
                 .get(idx)
-                .map(|x| x.id.clone());
-            if let Some(id) = id {
+                .map(|x| (x.id.clone(), x.binding_id));
+            if let Some((id, bid)) = target {
                 state.transfers.toggle_pause_item(&id);
                 let now_paused = state
                     .transfers
@@ -426,8 +433,17 @@ pub async fn dispatch_action(
                     .iter()
                     .find(|x| x.id == id)
                     .is_some_and(|x| x.phase == super::transfers::TransferPhase::Paused);
+                if let Some(c) = &ctx.coordinator
+                    && let Some(rel) = transfer_rel_path(&id)
+                {
+                    if now_paused {
+                        c.pause_transfer(bid, &rel);
+                    } else {
+                        c.resume_transfer(bid, &rel);
+                    }
+                }
                 let msg = if now_paused {
-                    "Paused in view (in-flight upload finishes safely)"
+                    "Paused transfer (stopped; resume restarts at 0%)"
                 } else {
                     "Resumed transfer"
                 };
@@ -439,23 +455,43 @@ pub async fn dispatch_action(
             }
         }
         Action::TransferCancelInProg(idx) => {
-            let id = state
+            let target = state
                 .transfers
                 .in_progress_items()
                 .get(idx)
-                .map(|x| x.id.clone());
-            if let Some(id) = id {
+                .map(|x| (x.id.clone(), x.binding_id));
+            if let Some((id, bid)) = target {
+                if let Some(c) = &ctx.coordinator
+                    && let Some(rel) = transfer_rel_path(&id)
+                {
+                    c.cancel_transfer(bid, &rel);
+                }
                 state.transfers.cancel_item(&id);
+                views.workspace.toasts.push(
+                    "Cancelled — click Sync All to upload later",
+                    super::toast::ToastTone::Ok,
+                    std::time::Instant::now(),
+                );
             }
         }
         Action::TransferCancelQueued(idx) => {
-            let id = state
+            let target = state
                 .transfers
                 .queued_items()
                 .get(idx)
-                .map(|x| x.id.clone());
-            if let Some(id) = id {
+                .map(|x| (x.id.clone(), x.binding_id));
+            if let Some((id, bid)) = target {
+                if let Some(c) = &ctx.coordinator
+                    && let Some(rel) = transfer_rel_path(&id)
+                {
+                    c.cancel_transfer(bid, &rel);
+                }
                 state.transfers.cancel_item(&id);
+                views.workspace.toasts.push(
+                    "Cancelled — click Sync All to upload later",
+                    super::toast::ToastTone::Ok,
+                    std::time::Instant::now(),
+                );
             }
         }
         Action::TransferRetry(idx) => {
@@ -685,4 +721,9 @@ async fn handle_sign_out(state: &mut AppState, views: &mut UiViews, ctx: &mut Li
             state.record_warning(format!("Sign out failed: {err}"), now_unix());
         }
     }
+}
+
+fn transfer_rel_path(id: &str) -> Option<RelPath> {
+    let (_, raw) = id.split_once(':')?;
+    RelPath::parse(raw).ok()
 }

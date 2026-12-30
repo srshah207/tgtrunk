@@ -184,6 +184,7 @@ pub struct TransferTracker {
     pub completed: VecDeque<ActiveTransfer>,
     pub issues: VecDeque<ActiveTransfer>,
     estimators: HashMap<String, ProgressBar>,
+    batch_completed_bytes: u64,
 }
 
 impl TransferTracker {
@@ -231,19 +232,48 @@ impl TransferTracker {
     }
 
     pub fn overall_pct(&self) -> Option<u8> {
-        // Show percentage strictly once real network upload/download bytes are in flight.
-        let (done, total) = self.network_bytes_summary();
+        // Hide % until real network bytes begin; once started, track smooth full-batch progress.
+        let (done, total) = self.batch_bytes_if_started()?;
         (total > 0).then(|| ((done.saturating_mul(100)) / total).min(100) as u8)
     }
 
-    /// Network-only `(done, total)` matching `overall_pct()` identically; falls back to `(0, queued_total)`.
+    /// Full-batch `(done, total)` matching `overall_pct()` identically; falls back to `(0, pending_total)`.
     pub fn total_bytes_summary(&self) -> (u64, u64) {
-        let (net_done, net_total) = self.network_bytes_summary();
-        if net_total > 0 {
-            return (net_done, net_total);
+        if let Some(pair) = self.batch_bytes_if_started() {
+            return pair;
         }
-        let pending_total = self
+        let pending_total = self.pending_bytes_total();
+        (0, pending_total)
+    }
+
+    fn batch_bytes_if_started(&self) -> Option<(u64, u64)> {
+        let (net_done, net_total) = self.network_bytes_summary();
+        if net_total == 0 && self.batch_completed_bytes == 0 {
+            return None;
+        }
+        let done = self.batch_completed_bytes.saturating_add(net_done);
+        let remaining_total = self
             .active
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.phase,
+                    TransferPhase::Uploading
+                        | TransferPhase::Downloading
+                        | TransferPhase::Hashing
+                        | TransferPhase::Paused
+                        | TransferPhase::Queued
+                )
+            })
+            .fold(0_u64, |acc, item| acc.saturating_add(item.bytes_total));
+        Some((
+            done,
+            self.batch_completed_bytes.saturating_add(remaining_total),
+        ))
+    }
+
+    fn pending_bytes_total(&self) -> u64 {
+        self.active
             .iter()
             .filter(|t| {
                 matches!(
@@ -251,8 +281,7 @@ impl TransferTracker {
                     TransferPhase::Hashing | TransferPhase::Paused | TransferPhase::Queued
                 )
             })
-            .fold(0_u64, |acc, item| acc.saturating_add(item.bytes_total));
-        (0, pending_total)
+            .fold(0_u64, |acc, item| acc.saturating_add(item.bytes_total))
     }
 
     fn network_bytes_summary(&self) -> (u64, u64) {
@@ -378,9 +407,14 @@ impl TransferTracker {
             done.phase = TransferPhase::Completed;
             done.bytes_done = done.bytes_total;
             done.eta_secs = Some(0);
+            self.batch_completed_bytes =
+                self.batch_completed_bytes.saturating_add(done.bytes_total);
             self.completed.push_front(done);
             while self.completed.len() > MAX_COMPLETED_HISTORY {
                 self.completed.pop_back();
+            }
+            if self.active.is_empty() {
+                self.batch_completed_bytes = 0;
             }
         }
     }
@@ -427,6 +461,9 @@ impl TransferTracker {
     pub fn cancel_item(&mut self, id: &str) {
         self.estimators.remove(id);
         self.active.retain(|x| x.id != id);
+        if self.active.is_empty() {
+            self.batch_completed_bytes = 0;
+        }
     }
 
     pub fn retry_issue(&mut self, id: &str) -> Option<BindingId> {

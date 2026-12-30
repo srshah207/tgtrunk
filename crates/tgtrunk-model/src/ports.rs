@@ -51,6 +51,27 @@ pub trait Transport: Send + Sync {
         caption: &str,
         progress: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<RemoteMessage, TgTrunkError>;
+    /// Uploads a raw document with cooperative cancellation (aborts wire upload when signal fires `true`).
+    async fn upload_document_cancellable(
+        &self,
+        channel_id: ChannelId,
+        path: &Path,
+        file_name: &str,
+        caption: &str,
+        progress: Option<mpsc::Sender<TransferProgress>>,
+        _cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<RemoteMessage, TgTrunkError> {
+        self.upload_document(channel_id, path, file_name, caption, progress)
+            .await
+    }
+    /// Best-effort abort/removal of a pending outgoing message (e.g. stale restart or Pause/Cancel).
+    async fn abort_pending_upload(
+        &self,
+        channel_id: ChannelId,
+        msg_id: MessageId,
+    ) -> Result<(), TgTrunkError> {
+        self.delete_messages(channel_id, &[msg_id]).await
+    }
     async fn upload_bytes(
         &self,
         channel_id: ChannelId,

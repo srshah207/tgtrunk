@@ -53,7 +53,7 @@ use tgtrunk_model::{ChannelId, ChannelSummary, RemoteUpdate, Transport};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tokio::sync::broadcast;
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 const TDLIB_DB_KEY_BYTES: usize = 32;
@@ -953,6 +953,7 @@ impl TdlibTransport {
         path: &Path,
         caption: &str,
         progress: Option<mpsc::Sender<TransferProgress>>,
+        cancel: Option<watch::Receiver<bool>>,
     ) -> Result<RemoteMessage, TgTrunkError> {
         self.pending_sends.ensure_open()?;
         // Re-attach to already-pending local TDLib uploads so restarts never duplicate or hide progress.
@@ -1002,23 +1003,18 @@ impl TdlibTransport {
                     total = keeper.info.size,
                     "re-attached to existing TDLib pending upload"
                 );
-                let _poll_guard = (keeper.file_id > 0).then(|| {
+                let poll_guard = (keeper.file_id > 0).then(|| {
                     spawn_upload_poller(self.client_id, Arc::clone(&self.progress), keeper.file_id)
                 });
-                let key = SendKey {
-                    chat_id: channel_id.get(),
-                    message_id: keeper.info.msg_id.get(),
-                };
-                let rx = self.pending_sends.register(key)?;
-                return rx.await.unwrap_or_else(|_| {
-                    Err(TgTrunkError::Transport(RECEIVE_LOOP_CLOSED_MSG.to_owned()))
-                });
+                return self
+                    .await_pending_send(channel_id, keeper.info.msg_id.get(), poll_guard, cancel)
+                    .await;
             }
             return self
-                .send_fresh_document(channel_id, path, caption, Some(progress_tx))
+                .send_fresh_document(channel_id, path, caption, Some(progress_tx), cancel)
                 .await;
         }
-        self.send_fresh_document(channel_id, path, caption, None)
+        self.send_fresh_document(channel_id, path, caption, None, cancel)
             .await
     }
 
@@ -1028,9 +1024,11 @@ impl TdlibTransport {
         path: &Path,
         caption: &str,
         progress: Option<mpsc::Sender<TransferProgress>>,
+        cancel: Option<watch::Receiver<bool>>,
     ) -> Result<RemoteMessage, TgTrunkError> {
         let progress_guard = progress.map(|tx| self.progress.register_upload(path, tx));
         let content = document_input_content(path, caption);
+        tracing::info!(file = %path.file_name().unwrap_or_default().to_string_lossy(), "calling TDLib send_message");
         let MessageEnum::Message(sent) =
             functions::send_message(channel_id.get(), None, None, None, content, self.client_id)
                 .await
@@ -1052,17 +1050,37 @@ impl TdlibTransport {
         }
 
         // Poll `get_file` every 500ms as an authoritative fallback when push `Update::File` stays silent.
-        let _poll_guard = bound_file_id
+        let poll_guard = bound_file_id
             .map(|fid| spawn_upload_poller(self.client_id, Arc::clone(&self.progress), fid));
 
-        // Wait for TDLib to replace the temp id; `PendingSends` buffers early updates across this gap.
+        self.await_pending_send(channel_id, sent.id, poll_guard, cancel)
+            .await
+    }
+
+    async fn await_pending_send(
+        &self,
+        channel_id: ChannelId,
+        message_id: i64,
+        poll_guard: Option<AbortOnDrop>,
+        mut cancel: Option<watch::Receiver<bool>>,
+    ) -> Result<RemoteMessage, TgTrunkError> {
+        // Wait for TDLib to replace temp id; `PendingSends` buffers early updates across this gap.
         let key = SendKey {
             chat_id: channel_id.get(),
-            message_id: sent.id,
+            message_id,
         };
         let rx = self.pending_sends.register(key)?;
-        rx.await
-            .unwrap_or_else(|_| Err(TgTrunkError::Transport(RECEIVE_LOOP_CLOSED_MSG.to_owned())))
+        tokio::select! {
+            res = rx => res.unwrap_or_else(|_| Err(TgTrunkError::Transport(RECEIVE_LOOP_CLOSED_MSG.to_owned()))),
+            () = wait_for_abort_signal(cancel.as_mut()) => {
+                drop(poll_guard);
+                tracing::info!(message_id, "aborting TDLib pending upload on user request");
+                if let Err(err) = self.delete_messages(channel_id, &[MessageId::new(message_id)]).await {
+                    tracing::warn!(message_id, error = %err, "failed to delete aborted TDLib pending upload");
+                }
+                Err(TgTrunkError::Cancelled)
+            }
+        }
     }
 
     async fn fetch_local_pending_uploads(
@@ -1097,6 +1115,23 @@ impl TdlibTransport {
     }
 }
 
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn wait_for_abort_signal(cancel: Option<&mut watch::Receiver<bool>>) {
+    let Some(rx) = cancel else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        // Dropped sender means caller stopped caring; do not abort an in-flight upload spuriously.
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn spawn_upload_poller(
     client_id: i32,
@@ -1105,6 +1140,7 @@ fn spawn_upload_poller(
 ) -> AbortOnDrop {
     AbortOnDrop(tokio::spawn(async move {
         let mut logged_first = false;
+        let mut logged_finalizing = false;
         let mut interval = tokio::time::interval(Duration::from_millis(500));
         interval.tick().await;
         loop {
@@ -1125,6 +1161,14 @@ fn spawn_upload_poller(
                         );
                     }
                     let done = file.remote.is_uploading_completed;
+                    if done && !logged_finalizing {
+                        logged_finalizing = true;
+                        tracing::info!(
+                            file_id,
+                            uploaded = file.remote.uploaded_size,
+                            "TDLib upload bytes reached 100%; waiting for Telegram message commit"
+                        );
+                    }
                     progress.on_file_update(&file);
                     if done {
                         break;
@@ -1319,6 +1363,11 @@ fn spawn_receive_thread(
                         }
                     }
                     Update::MessageSendSucceeded(ok) => {
+                        tracing::info!(
+                            old_msg_id = ok.old_message_id,
+                            new_msg_id = ok.message.id,
+                            "TDLib MessageSendSucceeded"
+                        );
                         let key = SendKey {
                             chat_id: ok.message.chat_id,
                             message_id: ok.old_message_id,
@@ -1326,6 +1375,11 @@ fn spawn_receive_thread(
                         close_pending.0.resolve(key, Ok(map_message(&ok.message)));
                     }
                     Update::MessageSendFailed(failed) => {
+                        tracing::warn!(
+                            old_msg_id = failed.old_message_id,
+                            code = failed.error.code,
+                            "TDLib MessageSendFailed"
+                        );
                         let key = SendKey {
                             chat_id: failed.message.chat_id,
                             message_id: failed.old_message_id,
@@ -1552,7 +1606,20 @@ impl Transport for TdlibTransport {
         progress: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<RemoteMessage, TgTrunkError> {
         // Pass user file directly via `InputFile::Local` so bytes are never copied or edited in place.
-        self.send_document_and_wait(channel_id, path, caption, progress)
+        self.send_document_and_wait(channel_id, path, caption, progress, None)
+            .await
+    }
+
+    async fn upload_document_cancellable(
+        &self,
+        channel_id: ChannelId,
+        path: &Path,
+        _file_name: &str,
+        caption: &str,
+        progress: Option<mpsc::Sender<TransferProgress>>,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> Result<RemoteMessage, TgTrunkError> {
+        self.send_document_and_wait(channel_id, path, caption, progress, cancel)
             .await
     }
 
@@ -1564,7 +1631,7 @@ impl Transport for TdlibTransport {
         caption: &str,
     ) -> Result<RemoteMessage, TgTrunkError> {
         let (_temp_dir, temp_path) = stage_temp_bytes_in_dir(&self.files_dir, bytes, file_name)?;
-        self.send_document_and_wait(channel_id, &temp_path, caption, None)
+        self.send_document_and_wait(channel_id, &temp_path, caption, None, None)
             .await
     }
 
@@ -1998,6 +2065,26 @@ fn extract_pending_uploads_page(
     (items, oldest_id, saw_sending)
 }
 
+/// Picks highest-progress keeper (tie-break earliest msg) and marks remaining as duplicates.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn pick_keeper_and_dups(mut matches: Vec<PendingUploadRecord>) -> PendingUploadDecision {
+    if matches.is_empty() {
+        return PendingUploadDecision::default();
+    }
+    matches.sort_by(|a, b| {
+        b.info
+            .uploaded_bytes
+            .cmp(&a.info.uploaded_bytes)
+            .then_with(|| a.info.msg_id.cmp(&b.info.msg_id))
+    });
+    let keeper = matches.remove(0);
+    let duplicate_msg_ids = matches.into_iter().map(|m| m.info.msg_id).collect();
+    PendingUploadDecision {
+        keeper: Some(keeper),
+        duplicate_msg_ids,
+    }
+}
+
 /// Matches identical pending uploads by path + size + SHA-256 (ignoring restarted `NodeId`).
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn select_pending_upload_match(
@@ -2009,7 +2096,7 @@ fn select_pending_upload_match(
         return PendingUploadDecision::default();
     };
     let target_norm = normalize_progress_path(target_path);
-    let mut matches: Vec<PendingUploadRecord> = pending
+    let matches = pending
         .iter()
         .filter(|cand| {
             let Some(cand_cap) = cand.info.caption.as_deref().and_then(CaptionV1::decode) else {
@@ -2026,22 +2113,41 @@ fn select_pending_upload_match(
         })
         .cloned()
         .collect();
-    if matches.is_empty() {
-        return PendingUploadDecision::default();
+    pick_keeper_and_dups(matches)
+}
+
+/// Fast zero-hash restart match by path + size + mtime; flags edited-on-disk pending msgs stale.
+#[cfg(test)]
+fn find_resumable_pending_by_meta(
+    pending: &[PendingUploadRecord],
+    target_path: &Path,
+    size: u64,
+    mtime: i64,
+) -> PendingUploadDecision {
+    let target_norm = normalize_progress_path(target_path);
+    let mut matching = Vec::new();
+    let mut stale_ids = Vec::new();
+    for cand in pending {
+        if cand.info.local_path.as_os_str().is_empty()
+            || normalize_progress_path(&cand.info.local_path) != target_norm
+        {
+            continue;
+        }
+        let matches_meta = cand
+            .info
+            .caption
+            .as_deref()
+            .and_then(CaptionV1::decode)
+            .is_some_and(|cap| cap.size == size && cap.mtime == mtime);
+        if matches_meta {
+            matching.push(cand.clone());
+        } else {
+            stale_ids.push(cand.info.msg_id);
+        }
     }
-    // Keep highest uploaded progress (tie-break earliest message) to avoid throwing away sent bytes.
-    matches.sort_by(|a, b| {
-        b.info
-            .uploaded_bytes
-            .cmp(&a.info.uploaded_bytes)
-            .then_with(|| a.info.msg_id.cmp(&b.info.msg_id))
-    });
-    let keeper = matches.remove(0);
-    let duplicate_msg_ids = matches.into_iter().map(|m| m.info.msg_id).collect();
-    PendingUploadDecision {
-        keeper: Some(keeper),
-        duplicate_msg_ids,
-    }
+    let mut decision = pick_keeper_and_dups(matching);
+    decision.duplicate_msg_ids.extend(stale_ids);
+    decision
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -3481,6 +3587,91 @@ mod tests {
                     .keeper
                     .is_none()
             );
+        }
+
+        #[test]
+        fn find_resumable_pending_by_meta_matches_size_and_mtime_and_flags_stale() {
+            let sha = tgtrunk_model::Sha256Hex::parse(&"c".repeat(64)).expect("sha");
+            let dev = tgtrunk_model::DeviceId::new();
+            let make_cap = |size: u64, mtime: i64| {
+                tgtrunk_model::CaptionV1 {
+                    node_id: tgtrunk_model::NodeId::new(),
+                    name: "algo.zip".to_owned(),
+                    size,
+                    sha256: sha.clone(),
+                    mtime,
+                    device_id: dev,
+                    path: Some(tgtrunk_model::RelPath::parse("Algo/algo.zip").expect("rel")),
+                }
+                .encode()
+            };
+            let pending = vec![
+                PendingUploadRecord {
+                    file_id: 40,
+                    info: tgtrunk_model::PendingUploadInfo {
+                        msg_id: MessageId::new(2001),
+                        local_path: PathBuf::from(r"D:\Courses\algo.zip"),
+                        caption: Some(make_cap(1_000, 500)),
+                        size: 1_000,
+                        uploaded_bytes: 800,
+                    },
+                },
+                PendingUploadRecord {
+                    file_id: 41,
+                    info: tgtrunk_model::PendingUploadInfo {
+                        msg_id: MessageId::new(2002),
+                        local_path: PathBuf::from(r"D:\Courses\algo.zip"),
+                        caption: Some(make_cap(1_000, 500)),
+                        size: 1_000,
+                        uploaded_bytes: 100,
+                    },
+                },
+            ];
+            let hit = find_resumable_pending_by_meta(
+                &pending,
+                Path::new(r"D:\Courses\algo.zip"),
+                1_000,
+                500,
+            );
+            assert_eq!(hit.keeper.expect("keeper").file_id, 40);
+            assert_eq!(hit.duplicate_msg_ids, vec![MessageId::new(2002)]);
+
+            // Edited mtime must discard BOTH stale pending uploads instead of attaching.
+            let stale = find_resumable_pending_by_meta(
+                &pending,
+                Path::new(r"D:\Courses\algo.zip"),
+                1_000,
+                501,
+            );
+            assert!(stale.keeper.is_none());
+            assert_eq!(
+                stale.duplicate_msg_ids,
+                vec![MessageId::new(2001), MessageId::new(2002)]
+            );
+        }
+
+        #[test]
+        fn wait_for_abort_signal_returns_only_on_true() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("rt");
+            rt.block_on(async {
+                let (tx, mut rx) = tokio::sync::watch::channel(false);
+                let sender = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let _ = tx.send(false);
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let _ = tx.send(true);
+                });
+                tokio::time::timeout(
+                    Duration::from_millis(200),
+                    wait_for_abort_signal(Some(&mut rx)),
+                )
+                .await
+                .expect("must wake on true");
+                let _ = sender.await;
+            });
         }
     }
 

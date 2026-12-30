@@ -71,8 +71,25 @@ pub fn spawn_preview_binding(
 }
 
 pub fn spawn_sync_all(coordinator: Arc<CliCoordinator>, tx: mpsc::Sender<RuntimeMsg>) {
+    spawn_sync_all_inner(coordinator, tx, false);
+}
+
+pub fn spawn_sync_all_user(coordinator: Arc<CliCoordinator>, tx: mpsc::Sender<RuntimeMsg>) {
+    spawn_sync_all_inner(coordinator, tx, true);
+}
+
+fn spawn_sync_all_inner(
+    coordinator: Arc<CliCoordinator>,
+    tx: mpsc::Sender<RuntimeMsg>,
+    clear_skips: bool,
+) {
     tokio::spawn(async move {
-        match coordinator.sync_all().await {
+        let res = if clear_skips {
+            coordinator.sync_all_user_requested().await
+        } else {
+            coordinator.sync_all().await
+        };
+        match res {
             Ok(outcomes) => {
                 let failed = outcomes.iter().filter(|(_, r)| r.is_err()).count();
                 let msg = if failed == 0 {

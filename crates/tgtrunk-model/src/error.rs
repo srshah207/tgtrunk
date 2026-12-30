@@ -56,4 +56,7 @@ pub enum TgTrunkError {
 
     #[error("background daemon unavailable: {0}")]
     DaemonUnavailable(String),
+
+    #[error("transfer cancelled")]
+    Cancelled,
 }

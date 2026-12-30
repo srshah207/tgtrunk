@@ -513,8 +513,8 @@ fn network_speed_and_overall_pct_exclude_hashing_disk_reads() {
     );
     assert_eq!(
         snap.overall_pct,
-        Some(10),
-        "overall pct must match active upload pct, not blend Hashing 100%"
+        Some(5),
+        "overall pct must measure full batch (100 / 2000 MiB = 5%), never blending Hashing 100% done"
     );
 }
 
@@ -604,8 +604,8 @@ fn bytes_summary_matches_network_overall_pct_when_hashing_and_queued_coexist() {
     ));
     let snap = super::transfers::compute_sync_progress(&s.bindings, &s.transfers);
     assert_eq!(snap.bytes_done, 100 * mib);
-    assert_eq!(snap.bytes_total, 1_000 * mib);
-    assert_eq!(snap.overall_pct, Some(10));
+    assert_eq!(snap.bytes_total, 1_700 * mib);
+    assert_eq!(snap.overall_pct, Some(5));
     assert_eq!(snap.speed_bps, 4 * mib);
 }
 
@@ -775,4 +775,64 @@ fn live_sync_never_panics_when_in_progress_exceeds_viewport_height() {
     let wide = buf_text(&draw(156, 44, &s, &mut v, &t));
     assert!(wide.contains("IN PROGRESS (11)") && wide.contains("algo_00.mp4"));
     let _ = draw(80, 24, &s, &mut v, &t);
+}
+
+#[test]
+fn finalizing_label_shown_at_100_percent_while_waiting_for_commit() {
+    let t = graphite();
+    let (mut s, mut v, bid) = app_with_binding(1, true);
+    let total = 1_600 * 1_048_576_u64;
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "java2.zip",
+        TransferPhase::Uploading,
+        total,
+        total,
+        0,
+        None,
+    ));
+    v.workspace.scope = WorkspaceScope::LiveSync;
+    let txt = buf_text(&draw(120, 32, &s, &mut v, &t));
+    assert!(
+        txt.contains("Finalizing on Telegram…") && !txt.contains("calculating…"),
+        "100% upload awaiting MessageSendSucceeded must show Finalizing label:\n{txt}"
+    );
+}
+
+#[test]
+fn overall_pct_tracks_full_batch_bytes_smoothly_across_completed_and_queued() {
+    let (mut s, _, bid) = app_with_binding(2, true);
+    let mib = 1_048_576_u64;
+    s.transfers.seed_queue(vec![
+        mk_transfer(
+            bid,
+            "done.zip",
+            TransferPhase::Queued,
+            0,
+            100 * mib,
+            0,
+            None,
+        ),
+        mk_transfer(bid, "up.zip", TransferPhase::Queued, 0, 100 * mib, 0, None),
+        mk_transfer(bid, "q.zip", TransferPhase::Queued, 0, 200 * mib, 0, None),
+    ]);
+    s.transfers
+        .mark_completed(&ActiveTransfer::key(bid, "done.zip"));
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "up.zip",
+        TransferPhase::Uploading,
+        50 * mib,
+        100 * mib,
+        4 * mib,
+        Some(12),
+    ));
+    let snap = super::transfers::compute_sync_progress(&s.bindings, &s.transfers);
+    assert_eq!(
+        snap.overall_pct,
+        Some(37),
+        "150 MiB / 400 MiB full batch must report 37%, not active-only 50%"
+    );
+    assert_eq!(snap.bytes_done, 150 * mib);
+    assert_eq!(snap.bytes_total, 400 * mib);
 }

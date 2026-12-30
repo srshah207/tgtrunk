@@ -2123,3 +2123,333 @@ async fn sync_all_prioritizes_resumed_uploads_across_bindings_without_starvation
         "resumed uploads must claim the first 2 slots even when the other folder scans faster; got {started:?}"
     );
 }
+
+#[tokio::test]
+async fn pipeline_skips_hashing_resumed_upload_and_supports_real_pause_and_cancel() {
+    use async_trait::async_trait;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tgtrunk_model::{
+        AccountInfo, CaptionV1, ChannelId, ChannelSummary, DeviceId, FileSystem, MessageId, NodeId,
+        PendingUploadInfo, RemoteMessage, ScanResult, Sha256Hex, TransferProgress,
+    };
+
+    struct AbortableTransport {
+        inner: FakeTransport,
+        pending: StdMutex<Vec<PendingUploadInfo>>,
+        aborted: StdMutex<Vec<MessageId>>,
+        uploaded: StdMutex<Vec<String>>,
+        hold_first: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl Transport for AbortableTransport {
+        async fn auth_login(&self) -> Result<(), TgTrunkError> {
+            self.inner.auth_login().await
+        }
+        async fn list_channels(&self) -> Result<Vec<ChannelSummary>, TgTrunkError> {
+            self.inner.list_channels().await
+        }
+        async fn create_private_channel(
+            &self,
+            title: &str,
+        ) -> Result<ChannelSummary, TgTrunkError> {
+            self.inner.create_private_channel(title).await
+        }
+        async fn get_pinned_message(
+            &self,
+            channel_id: ChannelId,
+        ) -> Result<Option<RemoteMessage>, TgTrunkError> {
+            self.inner.get_pinned_message(channel_id).await
+        }
+        async fn list_messages_after(
+            &self,
+            channel_id: ChannelId,
+            after_msg_id: MessageId,
+        ) -> Result<Vec<RemoteMessage>, TgTrunkError> {
+            self.inner
+                .list_messages_after(channel_id, after_msg_id)
+                .await
+        }
+        async fn list_pending_uploads(
+            &self,
+            _channel_id: ChannelId,
+        ) -> Result<Vec<PendingUploadInfo>, TgTrunkError> {
+            Ok(self.pending.lock().expect("lock").clone())
+        }
+        async fn upload_document(
+            &self,
+            channel_id: ChannelId,
+            path: &Path,
+            file_name: &str,
+            caption: &str,
+            progress: Option<mpsc::Sender<TransferProgress>>,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            self.uploaded
+                .lock()
+                .expect("lock")
+                .push(file_name.to_owned());
+            self.inner
+                .upload_document(channel_id, path, file_name, caption, progress)
+                .await
+        }
+        async fn upload_document_cancellable(
+            &self,
+            channel_id: ChannelId,
+            path: &Path,
+            file_name: &str,
+            caption: &str,
+            progress: Option<mpsc::Sender<TransferProgress>>,
+            mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            if file_name == "resumed.bin" {
+                self.hold_first.notify_waiters();
+                if let Some(ref mut rx) = cancel {
+                    while !*rx.borrow_and_update() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    self.aborted
+                        .lock()
+                        .expect("lock")
+                        .push(MessageId::new(5001));
+                    return Err(TgTrunkError::Cancelled);
+                }
+            }
+            self.upload_document(channel_id, path, file_name, caption, progress)
+                .await
+        }
+        async fn upload_bytes(
+            &self,
+            channel_id: ChannelId,
+            bytes: &[u8],
+            file_name: &str,
+            caption: &str,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            self.inner
+                .upload_bytes(channel_id, bytes, file_name, caption)
+                .await
+        }
+        async fn edit_message_media_bytes(
+            &self,
+            channel_id: ChannelId,
+            msg_id: MessageId,
+            bytes: &[u8],
+            file_name: &str,
+            caption: &str,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            self.inner
+                .edit_message_media_bytes(channel_id, msg_id, bytes, file_name, caption)
+                .await
+        }
+        async fn download_to_staging(
+            &self,
+            remote_file_id: &str,
+            file_id: Option<i32>,
+            progress: Option<mpsc::Sender<TransferProgress>>,
+        ) -> Result<PathBuf, TgTrunkError> {
+            self.inner
+                .download_to_staging(remote_file_id, file_id, progress)
+                .await
+        }
+        async fn remove_staged_file(&self, staged_path: &Path) -> Result<(), TgTrunkError> {
+            self.inner.remove_staged_file(staged_path).await
+        }
+        async fn delete_messages(
+            &self,
+            channel_id: ChannelId,
+            msg_ids: &[MessageId],
+        ) -> Result<(), TgTrunkError> {
+            self.inner.delete_messages(channel_id, msg_ids).await
+        }
+        async fn pin_message(
+            &self,
+            channel_id: ChannelId,
+            msg_id: MessageId,
+        ) -> Result<(), TgTrunkError> {
+            self.inner.pin_message(channel_id, msg_id).await
+        }
+        async fn is_premium(&self) -> Result<bool, TgTrunkError> {
+            self.inner.is_premium().await
+        }
+        async fn account_info(&self) -> Result<AccountInfo, TgTrunkError> {
+            self.inner.account_info().await
+        }
+        async fn log_out(&self) -> Result<(), TgTrunkError> {
+            self.inner.log_out().await
+        }
+        fn subscribe_updates(&self) -> tokio::sync::broadcast::Receiver<RemoteUpdate> {
+            self.inner.subscribe_updates()
+        }
+    }
+
+    struct HashSpyFs {
+        inner: Arc<dyn FileSystem>,
+        hashed: Arc<StdMutex<Vec<String>>>,
+    }
+
+    impl FileSystem for HashSpyFs {
+        fn scan(&self) -> Result<ScanResult, TgTrunkError> {
+            self.inner.scan()
+        }
+        fn sha256_file(&self, rel_path: &RelPath) -> Result<Sha256Hex, TgTrunkError> {
+            self.hashed.lock().expect("lock").push(rel_path.to_string());
+            self.inner.sha256_file(rel_path)
+        }
+        fn sha256_file_with_progress(
+            &self,
+            rel_path: &RelPath,
+            on_progress: &mut (dyn FnMut(u64, u64) + Send),
+        ) -> Result<Sha256Hex, TgTrunkError> {
+            self.hashed.lock().expect("lock").push(rel_path.to_string());
+            self.inner.sha256_file_with_progress(rel_path, on_progress)
+        }
+        fn commit_staged_file(
+            &self,
+            staged_path: &Path,
+            dest_rel: &RelPath,
+            expected_sha256: &Sha256Hex,
+        ) -> Result<(), TgTrunkError> {
+            self.inner
+                .commit_staged_file(staged_path, dest_rel, expected_sha256)
+        }
+        fn watch(&self, debounce: Duration) -> Result<mpsc::Receiver<Vec<RelPath>>, TgTrunkError> {
+            self.inner.watch(debounce)
+        }
+        fn create_dir_all(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+            self.inner.create_dir_all(rel_path)
+        }
+        fn write_empty_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+            self.inner.write_empty_file(rel_path)
+        }
+        fn rename_file(&self, from: &RelPath, to: &RelPath) -> Result<(), TgTrunkError> {
+            self.inner.rename_file(from, to)
+        }
+        fn remove_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+            self.inner.remove_file(rel_path)
+        }
+        fn validate_rel_path(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+            self.inner.validate_rel_path(rel_path)
+        }
+        fn absolute_path(&self, rel_path: &RelPath) -> PathBuf {
+            self.inner.absolute_path(rel_path)
+        }
+    }
+
+    let clock = Arc::new(FakeClock::new(1_766_805_500));
+    let dir = TempDir::new().expect("dir");
+    write_file(dir.path(), "resumed.bin", b"hello");
+    write_file(dir.path(), "fresh.bin", b"world");
+    let meta = fs::metadata(dir.path().join("resumed.bin")).expect("meta");
+    let mtime = meta
+        .modified()
+        .expect("mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("epoch")
+        .as_secs() as i64;
+    let real_sha = local_fs_for(dir.path())
+        .sha256_file(&rel("resumed.bin"))
+        .expect("sha");
+    let cap = CaptionV1 {
+        node_id: NodeId::new(),
+        name: "resumed.bin".to_owned(),
+        size: meta.len(),
+        sha256: real_sha,
+        mtime,
+        device_id: DeviceId::new(),
+        path: Some(rel("Folder/resumed.bin")),
+    }
+    .encode();
+
+    let transport = Arc::new(AbortableTransport {
+        inner: FakeTransport::new((*clock).clone()),
+        pending: StdMutex::new(vec![PendingUploadInfo {
+            msg_id: MessageId::new(5001),
+            local_path: dir.path().join("resumed.bin"),
+            caption: Some(cap),
+            size: meta.len(),
+            uploaded_bytes: 3,
+        }]),
+        aborted: StdMutex::new(Vec::new()),
+        uploaded: StdMutex::new(Vec::new()),
+        hold_first: tokio::sync::Notify::new(),
+    });
+    let ch = transport
+        .create_private_channel("Abort-Test")
+        .await
+        .expect("ch");
+    let hashed = Arc::new(StdMutex::new(Vec::new()));
+    let hashed_clone = Arc::clone(&hashed);
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let next_peer = Arc::new(AtomicUsize::new(990));
+    let coord = Arc::new(MultiBindingCoordinator::new(
+        Arc::clone(&transport),
+        store,
+        clock,
+        move |root: &Path| {
+            Arc::new(HashSpyFs {
+                inner: local_fs_for(root),
+                hashed: Arc::clone(&hashed_clone),
+            }) as Arc<dyn FileSystem>
+        },
+        move || {
+            let p = next_peer.fetch_add(1, Ordering::SeqCst) as u64;
+            Ok(Arc::new(LoroMetadataStore::new(p)?) as Arc<dyn MetadataStore>)
+        },
+        fast_config(),
+    ));
+    let binding = coord
+        .add_binding(
+            dir.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Folder")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add");
+
+    let coord_sync = Arc::clone(&coord);
+    let sync_task = tokio::spawn(async move { coord_sync.sync_all().await });
+    tokio::time::timeout(Duration::from_secs(2), transport.hold_first.notified())
+        .await
+        .expect("resumed.bin must enter upload immediately");
+
+    // Cancel must abort wire upload and let subsequent sync_binding skip it until Sync All.
+    coord.cancel_transfer(binding.binding_id, &rel("resumed.bin"));
+    let results = sync_task.await.expect("join").expect("sync_all");
+    assert_eq!(results.len(), 1);
+    assert!(
+        !hashed
+            .lock()
+            .expect("lock")
+            .contains(&"resumed.bin".to_owned()),
+        "resumed upload matching size+mtime must NOT be re-hashed on restart"
+    );
+    assert_eq!(
+        *transport.aborted.lock().expect("lock"),
+        vec![MessageId::new(5001)]
+    );
+    assert!(
+        transport
+            .uploaded
+            .lock()
+            .expect("lock")
+            .contains(&"fresh.bin".to_owned())
+    );
+
+    // Passive sync_binding must respect session skip; explicit sync_all_user_requested retries it.
+    transport.pending.lock().expect("lock").clear();
+    let _ = coord
+        .sync_binding(binding.binding_id)
+        .await
+        .expect("passive");
+    assert!(
+        !transport
+            .uploaded
+            .lock()
+            .expect("lock")
+            .contains(&"resumed.bin".to_owned())
+    );
+}

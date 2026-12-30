@@ -8,9 +8,9 @@ use std::time::Duration;
 use tgtrunk_model::{
     AccountInfo, AppState, BindingEvent, BindingId, BindingStatus, BindingUpdate, ChannelId,
     ChannelRecord, Clock, DeletePolicy, DeviceId, DryRunPreview, FileEntry, FileSystem, LocalStore,
-    MessageId, MetadataStore, NodeId, QueueJob, QueueJobId, QueueJobKind, RelPath, ScanResult,
-    Sha256Hex, SyncBinding, SyncEvent, SyncMode, TgTrunkError, Transport, WorkspaceStore,
-    strip_verbatim_prefix,
+    MessageId, MetadataStore, NodeId, PendingUploadInfo, QueueJob, QueueJobId, QueueJobKind,
+    RelPath, ScanResult, Sha256Hex, SyncBinding, SyncEvent, SyncMode, TgTrunkError, Transport,
+    WorkspaceStore, strip_verbatim_prefix,
 };
 use tgtrunk_sync::{
     LocalFileInput, LocalState, MAX_FILE_BYTES_FREE, MAX_FILE_BYTES_PREMIUM, PlanOptions,
@@ -21,7 +21,7 @@ use tokio::task::JoinSet;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
-use crate::concurrency::TransferConcurrencyLimiter;
+use crate::concurrency::PipelineLimiters;
 use crate::engine::{
     ChannelRuntime, EngineConfig, EventSink, REMOTE_UPDATE_COALESCE, SNAPSHOT_HEADER, SyncSummary,
     TgTrunkEngine, empty_sha256, is_delta_message, read_and_remove_staged, recv_fs_event,
@@ -237,7 +237,7 @@ pub struct MultiBindingCoordinator<T, W, C, FFactory, MFactory> {
     channels: Arc<StdMutex<HashMap<ChannelId, Arc<ChannelSession>>>>,
     bindings: Arc<StdMutex<BindingRuntimeMap<T, C>>>,
     watch_reload: Arc<Notify>,
-    transfer_limiter: Arc<TransferConcurrencyLimiter>,
+    pipeline: PipelineLimiters,
 }
 
 impl<T, W, C, FFactory, MFactory> MultiBindingCoordinator<T, W, C, FFactory, MFactory>
@@ -257,9 +257,7 @@ where
         base_config: EngineConfig,
     ) -> Self {
         let (events, _) = broadcast::channel(COORDINATOR_EVENT_CAPACITY);
-        let transfer_limiter = Arc::new(TransferConcurrencyLimiter::new(
-            base_config.max_concurrent_uploads,
-        ));
+        let pipeline = PipelineLimiters::new(base_config.max_concurrent_uploads);
         Self {
             transport,
             workspace_store,
@@ -271,17 +269,70 @@ where
             channels: Arc::new(StdMutex::new(HashMap::new())),
             bindings: Arc::new(StdMutex::new(HashMap::new())),
             watch_reload: Arc::new(Notify::new()),
-            transfer_limiter,
+            pipeline,
         }
     }
 
     pub fn max_parallel_transfers(&self) -> usize {
-        self.transfer_limiter.limit()
+        self.pipeline.limit()
     }
 
     /// Updates the shared Telegram-safe transfer limit (`1..=4`) live across all bindings.
     pub fn set_max_parallel_transfers(&self, limit: usize) -> usize {
-        self.transfer_limiter.set_limit(limit)
+        self.pipeline.set_limit(limit)
+    }
+
+    pub fn pause_transfer(&self, binding_id: BindingId, rel_path: &RelPath) {
+        if let Ok(runtimes) = self.lock_bindings()
+            && let Some(rt) = runtimes.get(&binding_id)
+        {
+            rt.engine.pause_transfer(rel_path);
+        }
+    }
+
+    pub fn resume_transfer(&self, binding_id: BindingId, rel_path: &RelPath) {
+        if let Ok(runtimes) = self.lock_bindings()
+            && let Some(rt) = runtimes.get(&binding_id)
+        {
+            rt.engine.resume_transfer(rel_path);
+        }
+    }
+
+    pub fn cancel_transfer(&self, binding_id: BindingId, rel_path: &RelPath) {
+        if let Ok(runtimes) = self.lock_bindings()
+            && let Some(rt) = runtimes.get(&binding_id)
+        {
+            rt.engine.cancel_transfer(rel_path);
+        }
+    }
+
+    pub fn pause_all_transfers(&self) {
+        if let Ok(runtimes) = self.lock_bindings() {
+            for rt in runtimes.values() {
+                rt.engine.pause_all_transfers();
+            }
+        }
+    }
+
+    pub fn resume_all_transfers(&self) {
+        if let Ok(runtimes) = self.lock_bindings() {
+            for rt in runtimes.values() {
+                rt.engine.resume_all_transfers();
+            }
+        }
+    }
+
+    /// Explicit user `Sync All`: clears session-cancelled skips across all bindings and syncs.
+    pub async fn sync_all_user_requested(
+        &self,
+    ) -> Result<Vec<(BindingId, Result<SyncSummary, TgTrunkError>)>, TgTrunkError> {
+        if let Ok(runtimes) = self.lock_bindings() {
+            for rt in runtimes.values() {
+                rt.engine.clear_session_skips();
+                rt.engine.resume_all_transfers();
+            }
+        }
+        self.sync_all().await
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<BindingEvent> {
@@ -868,26 +919,26 @@ where
             .filter(|b| !b.paused)
             .collect();
         // Inspect local pending uploads once per channel so resumed files reserve slots before hashing.
-        let mut pending_by_channel: HashMap<ChannelId, HashMap<String, u64>> = HashMap::new();
+        let mut pending_by_channel: HashMap<ChannelId, Vec<PendingUploadInfo>> = HashMap::new();
         for binding in &bindings {
             if pending_by_channel.contains_key(&binding.channel_id) {
                 continue;
             }
-            let map = crate::concurrency::pending_bytes_by_path(
-                self.transport
-                    .list_pending_uploads(binding.channel_id)
-                    .await
-                    .unwrap_or_default(),
-            );
-            pending_by_channel.insert(binding.channel_id, map);
+            let list = self
+                .transport
+                .list_pending_uploads(binding.channel_id)
+                .await
+                .unwrap_or_default();
+            pending_by_channel.insert(binding.channel_id, list);
         }
 
         let mut plan = Vec::with_capacity(bindings.len());
         for binding in bindings {
-            let pending_map = pending_by_channel
+            let pending_list = pending_by_channel
                 .get(&binding.channel_id)
                 .cloned()
                 .unwrap_or_default();
+            let pending_map = crate::concurrency::pending_bytes_by_path(pending_list.clone());
             let root_key = binding
                 .local_root
                 .as_deref()
@@ -904,26 +955,26 @@ where
                         max_resumed = max_resumed.max(uploaded);
                         guards.insert(
                             path_key.clone(),
-                            self.transfer_limiter.reserve_resumed(path_key.clone()),
+                            self.pipeline.upload.reserve_resumed(path_key.clone()),
                         );
                     }
                 }
             }
-            plan.push((max_resumed, binding.binding_id, pending_map, guards));
+            plan.push((max_resumed, binding.binding_id, pending_list, guards));
         }
         plan.sort_by_key(|(max_resumed, _, _, _)| std::cmp::Reverse(*max_resumed));
 
         let mut join_set = JoinSet::new();
         let mut results = Vec::new();
-        for (_, bid, pending_map, guards) in plan {
+        for (_, bid, pending_list, guards) in plan {
             match self.ensure_binding_engine(bid) {
                 Ok(engine) => {
-                    // Run folders concurrently so they share the global `1..=4` transfer limiter.
+                    // Run folders concurrently so they share the global `1..=4` pipeline limiters.
                     join_set.spawn(async move {
                         (
                             bid,
                             engine
-                                .sync_once_with_resumed(Some(pending_map), guards)
+                                .sync_once_with_resumed(Some(pending_list), guards)
                                 .await,
                         )
                     });
@@ -1174,7 +1225,7 @@ where
             Arc::clone(&session.runtime),
             filter,
             Some(sink),
-            Arc::clone(&self.transfer_limiter),
+            self.pipeline.clone(),
         );
 
         let mut runtimes = self.lock_bindings()?;

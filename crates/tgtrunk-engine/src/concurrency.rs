@@ -19,6 +19,38 @@ pub fn clamp_parallel_transfers(limit: usize) -> usize {
     limit.clamp(MIN_PARALLEL_TRANSFERS, MAX_PARALLEL_TRANSFERS)
 }
 
+/// Three coupled `1..=4` gates for the 2-stage pipeline:
+/// Stage 1 (`hash`) -> Ready buffer (`ready`, max `N`) -> Stage 2 (`upload`).
+#[derive(Clone)]
+pub(crate) struct PipelineLimiters {
+    pub(crate) hash: Arc<TransferConcurrencyLimiter>,
+    pub(crate) ready: Arc<TransferConcurrencyLimiter>,
+    pub(crate) upload: Arc<TransferConcurrencyLimiter>,
+}
+
+impl PipelineLimiters {
+    pub(crate) fn new(initial: usize) -> Self {
+        let clamped = clamp_parallel_transfers(initial);
+        Self {
+            hash: Arc::new(TransferConcurrencyLimiter::new(clamped)),
+            ready: Arc::new(TransferConcurrencyLimiter::new(clamped)),
+            upload: Arc::new(TransferConcurrencyLimiter::new(clamped)),
+        }
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.upload.limit()
+    }
+
+    /// Updates hash, ready-buffer, and upload caps together so live setting changes stay aligned.
+    pub(crate) fn set_limit(&self, next: usize) -> usize {
+        let clamped = clamp_parallel_transfers(next);
+        let _ = self.hash.set_limit(clamped);
+        let _ = self.ready.set_limit(clamped);
+        self.upload.set_limit(clamped)
+    }
+}
+
 /// Groups pending uploads by normalized local path, keeping the highest `uploaded_bytes`.
 pub(crate) fn pending_bytes_by_path(items: Vec<PendingUploadInfo>) -> HashMap<String, u64> {
     items

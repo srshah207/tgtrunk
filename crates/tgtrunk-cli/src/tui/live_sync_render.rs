@@ -424,15 +424,28 @@ fn render_progress_item(
         gauge_row[2],
     );
 
-    let meta = format!(
-        "  {} / {} · {} · {} · {} → # {}",
-        HumanBytes(item.bytes_done),
-        HumanBytes(item.bytes_total),
-        format_speed(item.speed_bps),
-        format_eta(item.eta_secs),
-        item.folder_name,
-        item.channel_title,
-    );
+    let meta = if item.phase == TransferPhase::Uploading
+        && item.bytes_total > 0
+        && item.bytes_done >= item.bytes_total
+    {
+        format!(
+            "  {} / {} · Finalizing on Telegram… · {} → # {}",
+            HumanBytes(item.bytes_done),
+            HumanBytes(item.bytes_total),
+            item.folder_name,
+            item.channel_title,
+        )
+    } else {
+        format!(
+            "  {} / {} · {} · {} · {} → # {}",
+            HumanBytes(item.bytes_done),
+            HumanBytes(item.bytes_total),
+            format_speed(item.speed_bps),
+            format_eta(item.eta_secs),
+            item.folder_name,
+            item.channel_title,
+        )
+    };
     f.render_widget(
         Paragraph::new(Line::styled(
             truncate_end(&meta, usize::from(rows[2].width)),

@@ -256,8 +256,9 @@ fn file_row_status_is_strictly_per_file_and_aggregate_counts_live_on_cards_sideb
         home.contains("↑ 24") || home.contains("Live Sync"),
         "sidebar missing Live Sync:\n{home}"
     );
+    // WHY: full-batch overall_pct is 510MB / (1.5GB active + 1.2GB queued) = 18%, not single-file 34%.
     assert!(
-        home.contains("Syncing 34% · 24 left"),
+        home.contains("Syncing 18% · 24 left"),
         "footer pill missing progress:\n{home}"
     );
     assert!(

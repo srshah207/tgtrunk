@@ -10,22 +10,22 @@ use std::time::{Duration, UNIX_EPOCH};
 use tgtrunk_model::{
     AppState, CaptionV1, ChannelId, Clock, DeletePolicy, DeviceId, FileEntry, FileSystem,
     IMMUTABLE_SNAPSHOT_KIND, ImmutableSnapshotCaption, LocalStore, MessageId, MetadataStore,
-    NodeId, QueueJobId, QueueJobKind, QueuedTransferItem, RelPath, RemoteMessage, RemoteUpdate,
-    Sha256Hex, SyncEvent, SyncMode, SyncSide, TgTrunkError, TransferDirection, TransferProgress,
-    Transport, TreeSnapshot, format_immutable_snapshot_name,
+    NodeId, PendingUploadInfo, QueueJobId, QueueJobKind, QueuedTransferItem, RelPath,
+    RemoteMessage, RemoteUpdate, Sha256Hex, SyncEvent, SyncMode, SyncSide, TgTrunkError,
+    TransferDirection, TransferProgress, Transport, TreeSnapshot, format_immutable_snapshot_name,
 };
 use tgtrunk_sync::{
     LocalFileInput, LocalState, MAX_FILE_BYTES_FREE, MAX_FILE_BYTES_PREMIUM, PlanOptions,
     SyncAction, plan_sync,
 };
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::concurrency::{
-    DEFAULT_PARALLEL_TRANSFERS, MAX_PARALLEL_TRANSFERS, ResumeReservationGuard,
-    TransferConcurrencyLimiter, normalized_local_path_key, pending_bytes_by_path,
+    DEFAULT_PARALLEL_TRANSFERS, MAX_PARALLEL_TRANSFERS, PipelineLimiters, ResumeReservationGuard,
+    normalized_local_path_key, pending_bytes_by_path,
 };
 use crate::snapshot_protocol::{
     classify_snapshot_message, hash_version_vector, plan_recovery_messages,
@@ -167,11 +167,28 @@ impl ChannelRuntime {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferCommand {
+    Run,
+    Pause,
+    Cancel,
+}
+
+struct TransferControl {
+    cmd_tx: watch::Sender<TransferCommand>,
+    abort_tx: watch::Sender<bool>,
+    size: u64,
+    mtime: i64,
+}
+
 struct BindingRuntimeState {
     blocked_deletes: Vec<SyncAction>,
     last_full_hash_audit: Instant,
     recent_self_msg_ids: HashSet<MessageId>,
     recent_self_msg_order: VecDeque<MessageId>,
+    transfer_controls: HashMap<RelPath, TransferControl>,
+    session_skipped: HashMap<RelPath, (u64, i64)>,
+    paused_all: bool,
 }
 
 impl BindingRuntimeState {
@@ -181,6 +198,9 @@ impl BindingRuntimeState {
             last_full_hash_audit: Instant::now(),
             recent_self_msg_ids: HashSet::new(),
             recent_self_msg_order: VecDeque::new(),
+            transfer_controls: HashMap::new(),
+            session_skipped: HashMap::new(),
+            paused_all: false,
         }
     }
 
@@ -334,6 +354,7 @@ impl ConfirmedDelete {
     }
 }
 
+#[derive(Clone)]
 struct PendingUpload {
     job_id: QueueJobId,
     node_id: NodeId,
@@ -341,7 +362,78 @@ struct PendingUpload {
     old_msg_id: Option<MessageId>,
     size: u64,
     mtime: i64,
-    sha256: Sha256Hex,
+    sha256: Option<Sha256Hex>,
+    reuse_caption: Option<String>,
+    is_resumed: bool,
+}
+
+enum PipelineOutcome {
+    Finished {
+        item: Box<PendingUpload>,
+        file_name: String,
+        result: Result<RemoteMessage, TgTrunkError>,
+    },
+    Cancelled {
+        rel_path: RelPath,
+    },
+}
+
+struct ClassifiedLocal {
+    local_state: LocalState,
+    resuming_uploads: Vec<(u64, PendingUpload)>,
+    new_uploads: Vec<(RelPath, u64, i64)>,
+    stale_pending_ids: Vec<MessageId>,
+}
+
+async fn wait_if_paused(cmd_rx: &mut watch::Receiver<TransferCommand>) -> TransferCommand {
+    loop {
+        let cmd = *cmd_rx.borrow_and_update();
+        if cmd != TransferCommand::Pause {
+            return cmd;
+        }
+        if cmd_rx.changed().await.is_err() {
+            return TransferCommand::Cancel;
+        }
+    }
+}
+
+fn find_pending_for_local_meta(
+    pending: &[PendingUploadInfo],
+    abs_path: &Path,
+    size: u64,
+    mtime: i64,
+) -> (
+    Option<(PendingUploadInfo, CaptionV1, String)>,
+    Vec<MessageId>,
+) {
+    let target_key = normalized_local_path_key(abs_path);
+    let mut matching: Vec<(PendingUploadInfo, CaptionV1, String)> = Vec::new();
+    let mut stale_ids = Vec::new();
+    for cand in pending {
+        if cand.local_path.as_os_str().is_empty()
+            || normalized_local_path_key(&cand.local_path) != target_key
+        {
+            continue;
+        }
+        let Some(raw_cap) = cand.caption.as_deref() else {
+            continue;
+        };
+        let Some(cap) = CaptionV1::decode(raw_cap) else {
+            continue;
+        };
+        if cap.size == size && cap.mtime == mtime {
+            matching.push((cand.clone(), cap, raw_cap.to_owned()));
+        } else {
+            stale_ids.push(cand.msg_id);
+        }
+    }
+    matching.sort_by(|a, b| {
+        b.0.uploaded_bytes
+            .cmp(&a.0.uploaded_bytes)
+            .then_with(|| a.0.msg_id.cmp(&b.0.msg_id))
+    });
+    let keeper = matching.into_iter().next();
+    (keeper, stale_ids)
 }
 
 struct PendingDownload {
@@ -478,7 +570,7 @@ pub struct TgTrunkEngine<T, M, L, F, C> {
     binding_state: Arc<StdMutex<BindingRuntimeState>>,
     sync_in_flight: Arc<AtomicBool>,
     active_transfers: Arc<AtomicUsize>,
-    transfer_limiter: Arc<TransferConcurrencyLimiter>,
+    pipeline: PipelineLimiters,
 }
 
 impl<T, M, L, F, C> Clone for TgTrunkEngine<T, M, L, F, C> {
@@ -499,7 +591,7 @@ impl<T, M, L, F, C> Clone for TgTrunkEngine<T, M, L, F, C> {
             binding_state: Arc::clone(&self.binding_state),
             sync_in_flight: Arc::clone(&self.sync_in_flight),
             active_transfers: Arc::clone(&self.active_transfers),
-            transfer_limiter: Arc::clone(&self.transfer_limiter),
+            pipeline: self.pipeline.clone(),
         }
     }
 }
@@ -520,9 +612,7 @@ where
         clock: C,
         config: EngineConfig,
     ) -> Self {
-        let limiter = Arc::new(TransferConcurrencyLimiter::new(
-            config.max_concurrent_uploads,
-        ));
+        let pipeline = PipelineLimiters::new(config.max_concurrent_uploads);
         Self::new_with_shared_channel(
             Arc::new(transport),
             Arc::new(meta),
@@ -533,7 +623,7 @@ where
             Arc::new(ChannelRuntime::new()),
             SubtreeFilter::default(),
             None,
-            limiter,
+            pipeline,
         )
     }
 
@@ -548,7 +638,7 @@ where
         channel_runtime: Arc<ChannelRuntime>,
         remote_prefix: SubtreeFilter,
         event_sink: Option<EventSink>,
-        transfer_limiter: Arc<TransferConcurrencyLimiter>,
+        pipeline: PipelineLimiters,
     ) -> Self {
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let initial_policy = (config.sync_mode, config.delete_policy);
@@ -568,7 +658,111 @@ where
             binding_state: Arc::new(StdMutex::new(BindingRuntimeState::new())),
             sync_in_flight: Arc::new(AtomicBool::new(false)),
             active_transfers: Arc::new(AtomicUsize::new(0)),
-            transfer_limiter,
+            pipeline,
+        }
+    }
+
+    pub fn pause_transfer(&self, rel_path: &RelPath) {
+        if let Ok(state) = self.binding_state.lock()
+            && let Some(ctrl) = state.transfer_controls.get(rel_path)
+        {
+            let _ = ctrl.cmd_tx.send(TransferCommand::Pause);
+            let _ = ctrl.abort_tx.send(true);
+            tracing::info!(rel_path = %rel_path, "sync stage: pause requested");
+        }
+    }
+
+    pub fn resume_transfer(&self, rel_path: &RelPath) {
+        if let Ok(state) = self.binding_state.lock()
+            && let Some(ctrl) = state.transfer_controls.get(rel_path)
+        {
+            let _ = ctrl.cmd_tx.send(TransferCommand::Run);
+            tracing::info!(rel_path = %rel_path, "sync stage: resume requested");
+        }
+    }
+
+    pub fn cancel_transfer(&self, rel_path: &RelPath) {
+        if let Ok(mut state) = self.binding_state.lock() {
+            let meta = state.transfer_controls.get(rel_path).map(|c| {
+                let _ = c.cmd_tx.send(TransferCommand::Cancel);
+                let _ = c.abort_tx.send(true);
+                (c.size, c.mtime)
+            });
+            if let Some(m) = meta {
+                state.session_skipped.insert(rel_path.clone(), m);
+            }
+            tracing::info!(rel_path = %rel_path, "sync stage: cancel requested");
+        }
+    }
+
+    pub fn pause_all_transfers(&self) {
+        if let Ok(mut state) = self.binding_state.lock() {
+            state.paused_all = true;
+            for ctrl in state.transfer_controls.values() {
+                let _ = ctrl.cmd_tx.send(TransferCommand::Pause);
+                let _ = ctrl.abort_tx.send(true);
+            }
+            tracing::info!("sync stage: pause_all requested");
+        }
+    }
+
+    pub fn resume_all_transfers(&self) {
+        if let Ok(mut state) = self.binding_state.lock() {
+            state.paused_all = false;
+            for ctrl in state.transfer_controls.values() {
+                if *ctrl.cmd_tx.borrow() == TransferCommand::Pause {
+                    let _ = ctrl.cmd_tx.send(TransferCommand::Run);
+                }
+            }
+            tracing::info!("sync stage: resume_all requested");
+        }
+    }
+
+    pub fn clear_session_skips(&self) {
+        if let Ok(mut state) = self.binding_state.lock() {
+            state.session_skipped.clear();
+        }
+    }
+
+    fn register_transfer_control(
+        &self,
+        rel_path: &RelPath,
+        size: u64,
+        mtime: i64,
+    ) -> watch::Receiver<TransferCommand> {
+        let paused_all = self.binding_state.lock().is_ok_and(|s| s.paused_all);
+        let initial = if paused_all {
+            TransferCommand::Pause
+        } else {
+            TransferCommand::Run
+        };
+        let (cmd_tx, cmd_rx) = watch::channel(initial);
+        let (abort_tx, _) = watch::channel(false);
+        if let Ok(mut state) = self.binding_state.lock() {
+            state.transfer_controls.insert(
+                rel_path.clone(),
+                TransferControl {
+                    cmd_tx,
+                    abort_tx,
+                    size,
+                    mtime,
+                },
+            );
+        }
+        cmd_rx
+    }
+
+    fn replace_abort_tx(&self, rel_path: &RelPath, abort_tx: watch::Sender<bool>) {
+        if let Ok(mut state) = self.binding_state.lock()
+            && let Some(ctrl) = state.transfer_controls.get_mut(rel_path)
+        {
+            ctrl.abort_tx = abort_tx;
+        }
+    }
+
+    fn unregister_transfer_control(&self, rel_path: &RelPath) {
+        if let Ok(mut state) = self.binding_state.lock() {
+            state.transfer_controls.remove(rel_path);
         }
     }
 
@@ -662,13 +856,14 @@ where
 
     pub(crate) async fn sync_once_with_resumed(
         &self,
-        preloaded_pending: Option<HashMap<String, u64>>,
+        preloaded_pending: Option<Vec<PendingUploadInfo>>,
         mut resume_guards: HashMap<String, ResumeReservationGuard>,
     ) -> Result<SyncSummary, TgTrunkError> {
         let _guard = self.sync_lock.lock().await;
         let Some(mut active) = self.load_active_context()? else {
             return Ok(SyncSummary::default());
         };
+        tracing::info!(channel = active.channel_id.get(), "sync stage: start");
         let mut summary = SyncSummary::default();
         self.sync_in_flight.store(true, Ordering::SeqCst);
         self.emit(SyncEvent::Started);
@@ -688,6 +883,10 @@ where
             self.revalidate_os_skipped(&remote)?;
             (prepared, remote)
         };
+        tracing::info!(
+            remote_files = remote.files.len(),
+            "sync stage: remote_state_ready"
+        );
 
         let is_premium = self.transport.is_premium().await?;
         let size_limit = if is_premium {
@@ -695,10 +894,51 @@ where
         } else {
             MAX_FILE_BYTES_FREE
         };
+        let remote_by_path: HashMap<RelPath, FileEntry> = remote
+            .files
+            .iter()
+            .map(|entry| (entry.rel_path.clone(), entry.clone()))
+            .collect();
+        let remote_dirs_by_path: HashMap<RelPath, NodeId> = remote
+            .dirs
+            .iter()
+            .map(|entry| (entry.rel_path.clone(), entry.node_id))
+            .collect();
+
+        let pending_infos = match preloaded_pending {
+            Some(list) => list,
+            None => self
+                .transport
+                .list_pending_uploads(active.channel_id)
+                .await
+                .unwrap_or_default(),
+        };
+        tracing::info!(
+            pending_count = pending_infos.len(),
+            "sync stage: pending_uploads_checked"
+        );
+
         let synced = self.local_store.list_synced_files()?;
-        let mut local = self
-            .build_local_state(&synced, size_limit, &mut summary)
+        let classified = self
+            .classify_local_state(
+                &synced,
+                &remote_by_path,
+                &pending_infos,
+                size_limit,
+                true,
+                &mut summary,
+            )
             .await?;
+        for stale_id in classified.stale_pending_ids {
+            if let Err(err) = self
+                .transport
+                .abort_pending_upload(active.channel_id, stale_id)
+                .await
+            {
+                tracing::warn!(msg_id = stale_id.get(), error = %err, "failed to abort stale TDLib upload");
+            }
+        }
+        let mut local = classified.local_state;
 
         let (sync_mode, delete_policy) = self.current_policy()?;
         if sync_mode == SyncMode::Mirror && delete_policy == DeletePolicy::KeepRemote {
@@ -715,30 +955,24 @@ where
         let plan = plan_sync(&local, &remote, &synced, &plan_opts);
         summary.warnings.extend(plan.warnings);
 
-        let remote_by_path: HashMap<RelPath, FileEntry> = remote
-            .files
-            .iter()
-            .map(|entry| (entry.rel_path.clone(), entry.clone()))
-            .collect();
-        let remote_dirs_by_path: HashMap<RelPath, NodeId> = remote
-            .dirs
-            .iter()
-            .map(|entry| (entry.rel_path.clone(), entry.node_id))
-            .collect();
         let mut commits = CommitState::load(self.local_store.as_ref())?;
-        let buckets = ExecutionBuckets::partition(plan.actions);
-        // Seed all planned uploads/downloads immediately so Live Sync shows real totals on frame 1.
-        let mut seeded = Vec::with_capacity(buckets.uploads.len() + buckets.downloads.len());
-        for action in &buckets.uploads {
-            if let SyncAction::UploadNew { rel_path, size, .. }
-            | SyncAction::UploadEdit { rel_path, size, .. } = action
-            {
-                seeded.push(QueuedTransferItem {
-                    rel_path: rel_path.clone(),
-                    total: *size,
-                    direction: TransferDirection::Upload,
-                });
-            }
+        let mut buckets = ExecutionBuckets::partition(plan.actions);
+        let pending_by_path = pending_bytes_by_path(pending_infos);
+        let pipeline_items = self.build_upload_pipeline_items(
+            classified.resuming_uploads,
+            std::mem::take(&mut buckets.uploads),
+            classified.new_uploads,
+            &pending_by_path,
+            &mut commits,
+        )?;
+        // Seed full batch immediately so Live Sync shows accurate totals and never flashes empty.
+        let mut seeded = Vec::with_capacity(pipeline_items.len() + buckets.downloads.len());
+        for item in &pipeline_items {
+            seeded.push(QueuedTransferItem {
+                rel_path: item.rel_path.clone(),
+                total: item.size,
+                direction: TransferDirection::Upload,
+            });
         }
         for action in &buckets.downloads {
             if let SyncAction::Download { rel_path, .. } = action {
@@ -750,20 +984,7 @@ where
             }
         }
         if !seeded.is_empty() {
-            // Clear any finished Hashing phase on all planned uploads immediately (even beyond join_set cap).
-            let queued_resets: Vec<(RelPath, u64, TransferDirection)> = seeded
-                .iter()
-                .filter(|it| it.direction == TransferDirection::Upload)
-                .map(|it| (it.rel_path.clone(), it.total, it.direction))
-                .collect();
             self.emit(SyncEvent::QueueSeeded { items: seeded });
-            for (rel_path, total, direction) in queued_resets {
-                self.emit(SyncEvent::WaitingForSlot {
-                    rel_path,
-                    total,
-                    direction,
-                });
-            }
         }
 
         let skipped_dir_prefixes = {
@@ -780,20 +1001,10 @@ where
             )?;
             skipped
         };
-        let pending_by_path = match preloaded_pending {
-            Some(map) => map,
-            None => pending_bytes_by_path(
-                self.transport
-                    .list_pending_uploads(active.channel_id)
-                    .await
-                    .unwrap_or_default(),
-            ),
-        };
-        self.execute_concurrent_uploads(
+        self.execute_upload_pipeline(
             active.channel_id,
             active.state.device_id,
-            buckets.uploads,
-            &pending_by_path,
+            pipeline_items,
             &mut resume_guards,
             &mut commits,
             &mut summary,
@@ -879,8 +1090,16 @@ where
         };
         let synced = self.local_store.list_synced_files()?;
         let local = self
-            .build_local_state(&synced, size_limit, &mut summary)
-            .await?;
+            .classify_local_state(
+                &synced,
+                &HashMap::new(),
+                &[],
+                size_limit,
+                false,
+                &mut summary,
+            )
+            .await?
+            .local_state;
         let (sync_mode, delete_policy) = self.current_policy()?;
         let plan_opts = PlanOptions {
             mode: sync_mode,
@@ -1398,12 +1617,15 @@ where
         })
     }
 
-    async fn build_local_state(
+    async fn classify_local_state(
         &self,
         synced: &[FileEntry],
+        remote_by_path: &HashMap<RelPath, FileEntry>,
+        pending_infos: &[PendingUploadInfo],
         size_limit: u64,
+        allow_deferred_uploads: bool,
         summary: &mut SyncSummary,
-    ) -> Result<LocalState, TgTrunkError> {
+    ) -> Result<ClassifiedLocal, TgTrunkError> {
         let scan = self.fs.scan()?;
         for symlink in scan.skipped_symlinks {
             let reason = format!("skipped symlink '{}'", symlink.display());
@@ -1427,7 +1649,12 @@ where
         let mut dirs = Vec::new();
         let mut files = Vec::new();
         let mut to_hash = Vec::new();
+        let mut resuming_uploads = Vec::new();
+        let mut new_uploads = Vec::new();
+        let mut stale_pending_ids = Vec::new();
         let zero_hash = empty_sha256()?;
+        let mut skip_snapshot = self.lock_binding_state()?.session_skipped.clone();
+        let mut skips_changed = false;
 
         for entry in scan.entries {
             if entry.is_dir {
@@ -1444,7 +1671,6 @@ where
                 continue;
             }
             if entry.size > size_limit {
-                // Skip hashing oversized files; planner emits SkipTooLarge directly from size.
                 files.push(LocalFileInput {
                     rel_path: entry.rel_path,
                     size: entry.size,
@@ -1452,6 +1678,13 @@ where
                     sha256: None,
                 });
                 continue;
+            }
+            if let Some(&(s, m)) = skip_snapshot.get(&entry.rel_path) {
+                if s == entry.size && m == entry.mtime {
+                    continue;
+                }
+                skip_snapshot.remove(&entry.rel_path);
+                skips_changed = true;
             }
             if !full_hash_audit_due
                 && let Some(prev) = synced_by_path.get(&entry.rel_path)
@@ -1466,19 +1699,68 @@ where
                 });
                 continue;
             }
+            let abs = self.fs.absolute_path(&entry.rel_path);
+            let (resumable, stale) =
+                find_pending_for_local_meta(pending_infos, &abs, entry.size, entry.mtime);
+            stale_pending_ids.extend(stale);
+            if allow_deferred_uploads
+                && !full_hash_audit_due
+                && !synced_by_path.contains_key(&entry.rel_path)
+                && !remote_by_path.contains_key(&entry.rel_path)
+            {
+                if let Some((info, cap, raw_cap)) = resumable {
+                    tracing::info!(
+                        rel_path = %entry.rel_path,
+                        uploaded = info.uploaded_bytes,
+                        total = entry.size,
+                        "sync stage: resume_attach_no_hash"
+                    );
+                    resuming_uploads.push((
+                        info.uploaded_bytes,
+                        PendingUpload {
+                            job_id: QueueJobId::new(0),
+                            node_id: cap.node_id,
+                            rel_path: entry.rel_path,
+                            old_msg_id: None,
+                            size: entry.size,
+                            mtime: entry.mtime,
+                            sha256: Some(cap.sha256),
+                            reuse_caption: Some(raw_cap),
+                            is_resumed: true,
+                        },
+                    ));
+                } else {
+                    new_uploads.push((entry.rel_path, entry.size, entry.mtime));
+                }
+                continue;
+            }
             to_hash.push((entry.rel_path, entry.size, entry.mtime));
         }
 
+        if skips_changed {
+            self.lock_binding_state()?.session_skipped = skip_snapshot;
+        }
+        tracing::info!(
+            resuming = resuming_uploads.len(),
+            new_uploads = new_uploads.len(),
+            to_hash = to_hash.len(),
+            stale = stale_pending_ids.len(),
+            "sync stage: metadata_scanned"
+        );
         self.hash_local_files(to_hash, &mut files).await?;
         if full_hash_audit_due {
             self.lock_binding_state()?.last_full_hash_audit = Instant::now();
         }
-
-        Ok(LocalState {
-            dirs,
-            files,
-            os_skipped_nodes: self.local_store.list_os_skipped()?,
-            local_dismissed_nodes: self.local_store.list_local_dismissed()?,
+        Ok(ClassifiedLocal {
+            local_state: LocalState {
+                dirs,
+                files,
+                os_skipped_nodes: self.local_store.list_os_skipped()?,
+                local_dismissed_nodes: self.local_store.list_local_dismissed()?,
+            },
+            resuming_uploads,
+            new_uploads,
+            stale_pending_ids,
         })
     }
 
@@ -1498,10 +1780,9 @@ where
                 .collect();
             self.emit(SyncEvent::QueueSeeded { items: queued });
         }
-        let limit = self.config.max_concurrent_hashes.max(1);
         let mut hash_tasks = JoinSet::new();
         for (rel_path, size, mtime) in to_hash {
-            while hash_tasks.len() >= limit {
+            while hash_tasks.len() >= self.pipeline.hash.limit() {
                 if let Some(joined) = hash_tasks.join_next().await {
                     let hashed = joined.map_err(|err| {
                         TgTrunkError::Filesystem(format!("hash task join failed: {err}"))
@@ -1512,7 +1793,9 @@ where
             let fs_adapter = Arc::clone(&self.fs);
             let events = self.events.clone();
             let event_sink = self.event_sink.clone();
+            let hash_limiter = Arc::clone(&self.pipeline.hash);
             hash_tasks.spawn(async move {
+                let _hash_permit = hash_limiter.acquire().await;
                 let rel_for_task = rel_path.clone();
                 let rel_for_ev = rel_path.clone();
                 let digest = tokio::task::spawn_blocking(move || {
@@ -1700,19 +1983,26 @@ where
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_concurrent_uploads(
+    fn build_upload_pipeline_items(
         &self,
-        channel_id: ChannelId,
-        device_id: DeviceId,
-        actions: Vec<SyncAction>,
+        resuming_uploads: Vec<(u64, PendingUpload)>,
+        planned_actions: Vec<SyncAction>,
+        new_uploads: Vec<(RelPath, u64, i64)>,
         pending_by_path: &HashMap<String, u64>,
-        resume_guards: &mut HashMap<String, ResumeReservationGuard>,
         commits: &mut CommitState,
-        summary: &mut SyncSummary,
-    ) -> Result<(), TgTrunkError> {
-        let mut pending = Vec::with_capacity(actions.len());
-        for action in actions {
+    ) -> Result<Vec<PendingUpload>, TgTrunkError> {
+        let mut items: Vec<(bool, u64, PendingUpload)> = Vec::new();
+        for (uploaded, mut item) in resuming_uploads {
+            item.job_id = commits.pending_jobs.enqueue_if_absent(
+                self.local_store.as_ref(),
+                QueueJobKind::Upload,
+                Some(item.node_id),
+                &item.rel_path,
+                item.old_msg_id,
+            )?;
+            items.push((true, uploaded, item));
+        }
+        for action in planned_actions {
             let (node_id, rel_path, old_msg_id, size, mtime, sha256) = match action {
                 SyncAction::UploadNew {
                     rel_path,
@@ -1737,113 +2027,307 @@ where
                 &rel_path,
                 old_msg_id,
             )?;
-            pending.push(PendingUpload {
-                job_id,
-                node_id,
-                rel_path,
-                old_msg_id,
-                size,
-                mtime,
-                sha256,
-            });
+            let key = normalized_local_path_key(&self.fs.absolute_path(&rel_path));
+            let resumed = pending_by_path.get(&key).copied();
+            items.push((
+                resumed.is_some(),
+                resumed.unwrap_or(0),
+                PendingUpload {
+                    job_id,
+                    node_id,
+                    rel_path,
+                    old_msg_id,
+                    size,
+                    mtime,
+                    sha256: Some(sha256),
+                    reuse_caption: None,
+                    is_resumed: false,
+                },
+            ));
         }
-        // Prioritize already-resuming TDLib uploads (highest uploaded bytes first) over fresh files.
+        for (rel_path, size, mtime) in new_uploads {
+            let node_id = NodeId::new();
+            let job_id = commits.pending_jobs.enqueue_if_absent(
+                self.local_store.as_ref(),
+                QueueJobKind::Upload,
+                Some(node_id),
+                &rel_path,
+                None,
+            )?;
+            let key = normalized_local_path_key(&self.fs.absolute_path(&rel_path));
+            let resumed = pending_by_path.get(&key).copied();
+            items.push((
+                resumed.is_some(),
+                resumed.unwrap_or(0),
+                PendingUpload {
+                    job_id,
+                    node_id,
+                    rel_path,
+                    old_msg_id: None,
+                    size,
+                    mtime,
+                    sha256: None,
+                    reuse_caption: None,
+                    is_resumed: false,
+                },
+            ));
+        }
+        // Resumed uploads (highest uploaded bytes first) always precede fresh items.
+        items.sort_by_key(|(is_res, uploaded, _)| (!*is_res, std::cmp::Reverse(*uploaded)));
+        Ok(items.into_iter().map(|(_, _, item)| item).collect())
+    }
+
+    async fn execute_upload_pipeline(
+        &self,
+        channel_id: ChannelId,
+        device_id: DeviceId,
+        pending: Vec<PendingUpload>,
+        resume_guards: &mut HashMap<String, ResumeReservationGuard>,
+        commits: &mut CommitState,
+        summary: &mut SyncSummary,
+    ) -> Result<(), TgTrunkError> {
         let planned_keys: HashSet<String> = pending
             .iter()
             .map(|p| normalized_local_path_key(&self.fs.absolute_path(&p.rel_path)))
             .collect();
         resume_guards.retain(|key, _| planned_keys.contains(key));
-        pending.sort_by_key(|item| {
-            let key = normalized_local_path_key(&self.fs.absolute_path(&item.rel_path));
-            let resumed = pending_by_path.get(&key).copied();
-            (resumed.is_none(), std::cmp::Reverse(resumed.unwrap_or(0)))
-        });
 
         let mut join_set = JoinSet::new();
-        for item in pending {
-            // Bound spawned tasks to the hard Telegram-safe ceiling; `transfer_limiter` enforces the live 1..=4 cap.
-            while join_set.len() >= MAX_PARALLEL_TRANSFERS {
-                if let Some(joined) = join_set.join_next().await {
-                    let (done, file_name, result) = joined.map_err(|err| {
-                        TgTrunkError::Transport(format!("upload task panicked: {err}"))
-                    })?;
-                    self.commit_upload_result(done, file_name, result, device_id, commits, summary)
-                        .await?;
-                }
-            }
-            let transport = Arc::clone(&self.transport);
-            let fs_adapter = Arc::clone(&self.fs);
-            let events = self.events.clone();
-            let event_sink = self.event_sink.clone();
-            let remote_prefix = self.remote_prefix.clone();
-            let active_transfers = Arc::clone(&self.active_transfers);
-            let transfer_limiter = Arc::clone(&self.transfer_limiter);
+        for mut item in pending {
+            let engine = self.clone();
             let path_key = normalized_local_path_key(&self.fs.absolute_path(&item.rel_path));
             let resume_guard = resume_guards.remove(&path_key);
+            let mut cmd_rx = self.register_transfer_control(&item.rel_path, item.size, item.mtime);
             join_set.spawn(async move {
-                emit_to(
-                    &events,
-                    event_sink.as_deref(),
-                    SyncEvent::WaitingForSlot {
-                        rel_path: item.rel_path.clone(),
-                        total: item.size,
-                        direction: TransferDirection::Upload,
-                    },
-                );
-                let _permit = transfer_limiter
-                    .acquire_for_key(resume_guard.as_ref().map(|_| path_key.as_str()))
-                    .await;
-                drop(resume_guard);
-                let _transfer_guard = ActiveTransferGuard::enter(&active_transfers);
-                let file_name = file_name_of(&item.rel_path);
-                let caption_path = match remote_prefix.apply(&item.rel_path) {
-                    Ok(path) => path,
-                    Err(err) => return (item, file_name, Err(err)),
-                };
-                let caption = CaptionV1 {
-                    node_id: item.node_id,
-                    name: file_name.clone(),
-                    size: item.size,
-                    sha256: item.sha256.clone(),
-                    mtime: item.mtime,
-                    device_id,
-                    path: Some(caption_path),
-                }
-                .encode();
-                let abs_path = fs_adapter.absolute_path(&item.rel_path);
-                // Emit 0-byte upload start so UI leaves "Preparing (hashing)... 100%" immediately.
-                emit_to(
-                    &events,
-                    event_sink.as_deref(),
-                    SyncEvent::Progress {
-                        rel_path: item.rel_path.clone(),
-                        done: 0,
-                        total: item.size,
-                    },
-                );
-                let (progress_tx, progress_handle) =
-                    spawn_progress_forwarder(events, event_sink, item.rel_path.clone());
-                let result = transport
-                    .upload_document(
+                let rel_key = item.rel_path.clone();
+                let outcome = engine
+                    .run_pipeline_item(
                         channel_id,
-                        &abs_path,
-                        &file_name,
-                        &caption,
-                        Some(progress_tx),
+                        device_id,
+                        &mut item,
+                        path_key,
+                        resume_guard,
+                        &mut cmd_rx,
                     )
                     .await;
-                let _ = progress_handle.await;
-                (item, file_name, result)
+                engine.unregister_transfer_control(&rel_key);
+                outcome
             });
         }
 
         while let Some(joined) = join_set.join_next().await {
-            let (done, file_name, result) = joined
-                .map_err(|err| TgTrunkError::Transport(format!("upload task panicked: {err}")))?;
-            self.commit_upload_result(done, file_name, result, device_id, commits, summary)
-                .await?;
+            match joined
+                .map_err(|err| TgTrunkError::Transport(format!("upload task panicked: {err}")))?
+            {
+                PipelineOutcome::Finished {
+                    item,
+                    file_name,
+                    result,
+                } => {
+                    self.commit_upload_result(
+                        *item, file_name, result, device_id, commits, summary,
+                    )
+                    .await?;
+                }
+                PipelineOutcome::Cancelled { rel_path } => {
+                    tracing::info!(rel_path = %rel_path, "sync stage: upload_cancelled");
+                }
+            }
         }
         Ok(())
+    }
+
+    async fn run_pipeline_item(
+        &self,
+        channel_id: ChannelId,
+        device_id: DeviceId,
+        item: &mut PendingUpload,
+        path_key: String,
+        resume_guard: Option<ResumeReservationGuard>,
+        cmd_rx: &mut watch::Receiver<TransferCommand>,
+    ) -> PipelineOutcome {
+        let ready_permit = if item.is_resumed {
+            None
+        } else {
+            Some(self.pipeline.ready.acquire().await)
+        };
+        if wait_if_paused(cmd_rx).await == TransferCommand::Cancel {
+            self.mark_session_skipped(&item.rel_path, item.size, item.mtime);
+            return PipelineOutcome::Cancelled {
+                rel_path: item.rel_path.clone(),
+            };
+        }
+
+        // Stage 1: Hash only when not already resuming a TDLib upload or pre-hashed edit.
+        if item.sha256.is_none() {
+            let hash_permit = self.pipeline.hash.acquire().await;
+            let fs_adapter = Arc::clone(&self.fs);
+            let events = self.events.clone();
+            let event_sink = self.event_sink.clone();
+            let rel_for_task = item.rel_path.clone();
+            let rel_for_ev = item.rel_path.clone();
+            tracing::info!(rel_path = %item.rel_path, size = item.size, "sync stage: hash_start");
+            let hashed = tokio::task::spawn_blocking(move || {
+                let mut on_progress = |done: u64, total: u64| {
+                    emit_to(
+                        &events,
+                        event_sink.as_deref(),
+                        SyncEvent::Preparing {
+                            rel_path: rel_for_ev.clone(),
+                            done,
+                            total,
+                        },
+                    );
+                };
+                fs_adapter.sha256_file_with_progress(&rel_for_task, &mut on_progress)
+            })
+            .await;
+            drop(hash_permit);
+            let digest = match hashed {
+                Ok(Ok(d)) => d,
+                Ok(Err(err)) => {
+                    return PipelineOutcome::Finished {
+                        item: Box::new(item.clone()),
+                        file_name: file_name_of(&item.rel_path),
+                        result: Err(err),
+                    };
+                }
+                Err(err) => {
+                    return PipelineOutcome::Finished {
+                        item: Box::new(item.clone()),
+                        file_name: file_name_of(&item.rel_path),
+                        result: Err(TgTrunkError::Filesystem(format!(
+                            "hash task panicked: {err}"
+                        ))),
+                    };
+                }
+            };
+            tracing::info!(rel_path = %item.rel_path, "sync stage: hash_done");
+            item.sha256 = Some(digest);
+            emit_to(
+                &self.events,
+                self.event_sink.as_deref(),
+                SyncEvent::WaitingForSlot {
+                    rel_path: item.rel_path.clone(),
+                    total: item.size,
+                    direction: TransferDirection::Upload,
+                },
+            );
+        }
+
+        // Stage 2: Acquire upload slot, then release ready_permit so Stage 1 can hash the next file.
+        let _upload_permit = self
+            .pipeline
+            .upload
+            .acquire_for_key(resume_guard.as_ref().map(|_| path_key.as_str()))
+            .await;
+        drop(resume_guard);
+        drop(ready_permit);
+        let _transfer_guard = ActiveTransferGuard::enter(&self.active_transfers);
+
+        let file_name = file_name_of(&item.rel_path);
+        let caption_path = match self.remote_prefix.apply(&item.rel_path) {
+            Ok(p) => p,
+            Err(err) => {
+                return PipelineOutcome::Finished {
+                    item: Box::new(item.clone()),
+                    file_name,
+                    result: Err(err),
+                };
+            }
+        };
+        let abs_path = self.fs.absolute_path(&item.rel_path);
+        let mut reuse_caption = item.reuse_caption.take();
+        let sha256 = item
+            .sha256
+            .clone()
+            .unwrap_or_else(|| empty_sha256().expect("const empty sha"));
+
+        loop {
+            if wait_if_paused(cmd_rx).await == TransferCommand::Cancel {
+                self.mark_session_skipped(&item.rel_path, item.size, item.mtime);
+                return PipelineOutcome::Cancelled {
+                    rel_path: item.rel_path.clone(),
+                };
+            }
+            let (abort_tx, abort_rx) = watch::channel(false);
+            self.replace_abort_tx(&item.rel_path, abort_tx);
+            let caption = reuse_caption.clone().unwrap_or_else(|| {
+                CaptionV1 {
+                    node_id: item.node_id,
+                    name: file_name.clone(),
+                    size: item.size,
+                    sha256: sha256.clone(),
+                    mtime: item.mtime,
+                    device_id,
+                    path: Some(caption_path.clone()),
+                }
+                .encode()
+            });
+            tracing::info!(
+                rel_path = %item.rel_path,
+                resumed = reuse_caption.is_some(),
+                size = item.size,
+                "sync stage: upload_enter"
+            );
+            emit_to(
+                &self.events,
+                self.event_sink.as_deref(),
+                SyncEvent::Progress {
+                    rel_path: item.rel_path.clone(),
+                    done: 0,
+                    total: item.size,
+                },
+            );
+            let (progress_tx, progress_handle) = spawn_progress_forwarder(
+                self.events.clone(),
+                self.event_sink.clone(),
+                item.rel_path.clone(),
+            );
+            let result = self
+                .transport
+                .upload_document_cancellable(
+                    channel_id,
+                    &abs_path,
+                    &file_name,
+                    &caption,
+                    Some(progress_tx),
+                    Some(abort_rx),
+                )
+                .await;
+            let _ = progress_handle.await;
+            match result {
+                Err(TgTrunkError::Cancelled) => match *cmd_rx.borrow() {
+                    TransferCommand::Pause => {
+                        reuse_caption = None;
+                        continue;
+                    }
+                    TransferCommand::Cancel => {
+                        self.mark_session_skipped(&item.rel_path, item.size, item.mtime);
+                        return PipelineOutcome::Cancelled {
+                            rel_path: item.rel_path.clone(),
+                        };
+                    }
+                    TransferCommand::Run => continue,
+                },
+                other => {
+                    tracing::info!(rel_path = %item.rel_path, ok = other.is_ok(), "sync stage: upload_done");
+                    return PipelineOutcome::Finished {
+                        item: Box::new(item.clone()),
+                        file_name,
+                        result: other,
+                    };
+                }
+            }
+        }
+    }
+
+    fn mark_session_skipped(&self, rel_path: &RelPath, size: u64, mtime: i64) {
+        if let Ok(mut state) = self.binding_state.lock() {
+            state
+                .session_skipped
+                .insert(rel_path.clone(), (size, mtime));
+        }
     }
 
     async fn commit_upload_result(
@@ -1857,6 +2341,12 @@ where
     ) -> Result<(), TgTrunkError> {
         match result {
             Ok(remote_msg) => {
+                let Some(sha256) = item.sha256 else {
+                    return Err(TgTrunkError::InvalidState(format!(
+                        "missing sha256 on completed upload '{}'",
+                        item.rel_path
+                    )));
+                };
                 self.record_self_msg_id(remote_msg.msg_id)?;
                 let entry = FileEntry {
                     node_id: item.node_id,
@@ -1864,7 +2354,7 @@ where
                     name: file_name,
                     size: item.size,
                     mtime: item.mtime,
-                    sha256: item.sha256,
+                    sha256,
                     msg_id: Some(remote_msg.msg_id),
                     remote_file_id: remote_msg.remote_file_id,
                     device_id,
@@ -1968,7 +2458,7 @@ where
             let events = self.events.clone();
             let event_sink = self.event_sink.clone();
             let active_transfers = Arc::clone(&self.active_transfers);
-            let transfer_limiter = Arc::clone(&self.transfer_limiter);
+            let transfer_limiter = Arc::clone(&self.pipeline.upload);
             join_set.spawn(async move {
                 emit_to(
                     &events,
