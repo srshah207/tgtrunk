@@ -590,6 +590,16 @@ pub struct TransferProgress {
     pub total: u64,
 }
 
+/// Local unsent document upload already tracked by the transport (e.g. resumed across restarts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingUploadInfo {
+    pub msg_id: MessageId,
+    pub local_path: PathBuf,
+    pub caption: Option<String>,
+    pub size: u64,
+    pub uploaded_bytes: u64,
+}
+
 /// Direction of a queued or active file transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransferDirection {

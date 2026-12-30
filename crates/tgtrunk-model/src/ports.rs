@@ -15,9 +15,9 @@ use crate::error::TgTrunkError;
 use crate::mount_types::{MountRootConfig, VirtualMountEntry};
 use crate::types::{
     AccountInfo, AppState, BindingId, BindingStatus, ChannelId, ChannelRecord, ChannelSummary,
-    DeletePolicy, DeviceId, DryRunPreview, FileEntry, MessageId, NodeId, QueueJob, QueueJobId,
-    QueueJobKind, RelPath, RemoteMessage, RemoteUpdate, ScanResult, Sha256Hex, SyncBinding,
-    SyncMode, TransferProgress, TreeSnapshot, UiPreferences,
+    DeletePolicy, DeviceId, DryRunPreview, FileEntry, MessageId, NodeId, PendingUploadInfo,
+    QueueJob, QueueJobId, QueueJobKind, RelPath, RemoteMessage, RemoteUpdate, ScanResult,
+    Sha256Hex, SyncBinding, SyncMode, TransferProgress, TreeSnapshot, UiPreferences,
 };
 
 /// Remote channel transport port (implemented by `tgtrunk-transport-tdlib` and test fakes).
@@ -36,6 +36,13 @@ pub trait Transport: Send + Sync {
         channel_id: ChannelId,
         after_msg_id: MessageId,
     ) -> Result<Vec<RemoteMessage>, TgTrunkError>;
+    /// Lists local unsent document uploads already resumed by the transport across restarts.
+    async fn list_pending_uploads(
+        &self,
+        _channel_id: ChannelId,
+    ) -> Result<Vec<PendingUploadInfo>, TgTrunkError> {
+        Ok(Vec::new())
+    }
     async fn upload_document(
         &self,
         channel_id: ChannelId,

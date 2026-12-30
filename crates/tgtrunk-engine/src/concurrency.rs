@@ -1,10 +1,13 @@
 //! GOAL: Telegram-safe dynamic concurrency cap shared across all bindings (`1..=4`, default `2`).
-//! FLOW: `MultiBindingCoordinator` holds one `Arc<TransferConcurrencyLimiter>` -> engines call `acquire().await`.
-//! INVARIANT: Effective limit is always clamped to `1..=4` so uploads never exceed Telegram safe limits.
+//! FLOW: `MultiBindingCoordinator` holds one `Arc<TransferConcurrencyLimiter>` -> engines call `acquire_for_key().await`.
+//! INVARIANT: Effective limit is always clamped to `1..=4`; resumed uploads reserve slots so fresh files never starve them.
 
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use tgtrunk_model::{PendingUploadInfo, strip_verbatim_prefix};
 use tokio::sync::Notify;
 
 pub const MIN_PARALLEL_TRANSFERS: usize = 1;
@@ -16,10 +19,47 @@ pub fn clamp_parallel_transfers(limit: usize) -> usize {
     limit.clamp(MIN_PARALLEL_TRANSFERS, MAX_PARALLEL_TRANSFERS)
 }
 
+/// Groups pending uploads by normalized local path, keeping the highest `uploaded_bytes`.
+pub(crate) fn pending_bytes_by_path(items: Vec<PendingUploadInfo>) -> HashMap<String, u64> {
+    items
+        .into_iter()
+        .filter(|p| !p.local_path.as_os_str().is_empty())
+        .fold(HashMap::new(), |mut acc, p| {
+            let key = normalized_local_path_key(&p.local_path);
+            acc.entry(key)
+                .and_modify(|prev: &mut u64| *prev = (*prev).max(p.uploaded_bytes))
+                .or_insert(p.uploaded_bytes);
+            acc
+        })
+}
+
+/// Normalizes a local filesystem path into a stable cross-call key for resume matching.
+pub(crate) fn normalized_local_path_key(path: &Path) -> String {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let stripped = strip_verbatim_prefix(abs);
+    let raw = stripped.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    {
+        raw.replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        raw.trim_end_matches('/').to_owned()
+    }
+}
+
+#[derive(Default)]
+struct LimiterState {
+    active: usize,
+    reserved: HashSet<String>,
+}
+
 /// Shared async gate bounding concurrent uploads/downloads across every folder link.
 pub struct TransferConcurrencyLimiter {
     limit: AtomicUsize,
-    active: Mutex<usize>,
+    state: Mutex<LimiterState>,
     notify: Notify,
 }
 
@@ -27,7 +67,7 @@ impl TransferConcurrencyLimiter {
     pub fn new(initial: usize) -> Self {
         Self {
             limit: AtomicUsize::new(clamp_parallel_transfers(initial)),
-            active: Mutex::new(0),
+            state: Mutex::new(LimiterState::default()),
             notify: Notify::new(),
         }
     }
@@ -44,20 +84,67 @@ impl TransferConcurrencyLimiter {
         clamped
     }
 
+    /// Reserves a slot for an already-resuming upload path until claimed or dropped.
+    pub fn reserve_resumed(self: &Arc<Self>, key: impl Into<String>) -> ResumeReservationGuard {
+        let key = key.into();
+        if let Ok(mut state) = self.state.lock() {
+            state.reserved.insert(key.clone());
+        }
+        ResumeReservationGuard {
+            limiter: Arc::clone(self),
+            key,
+        }
+    }
+
     /// Waits until an active slot is free under the current live limit.
     pub async fn acquire(&self) -> TransferPermit<'_> {
+        self.acquire_for_key(None).await
+    }
+
+    /// Waits for a slot, letting keys reserved for resumed uploads bypass fresh-upload holdbacks.
+    pub async fn acquire_for_key(&self, resume_key: Option<&str>) -> TransferPermit<'_> {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
-            // Register waiter before inspecting `active` so a concurrent drop cannot lose the wakeup.
+            // Register waiter before inspecting `state` so a concurrent drop cannot lose the wakeup.
             notified.as_mut().enable();
-            if let Ok(mut active) = self.active.lock()
-                && *active < self.limit()
-            {
-                *active += 1;
-                return TransferPermit { limiter: self };
+            if let Ok(mut state) = self.state.lock() {
+                let limit = self.limit();
+                let is_reserved = resume_key.is_some_and(|k| state.reserved.contains(k));
+                let reserved_slots = state.reserved.len().min(limit);
+                let can_enter = if is_reserved {
+                    state.active < limit
+                } else {
+                    state.active + reserved_slots < limit
+                };
+                if can_enter {
+                    if let Some(k) = resume_key {
+                        state.reserved.remove(k);
+                    }
+                    state.active += 1;
+                    return TransferPermit { limiter: self };
+                }
             }
             notified.await;
+        }
+    }
+}
+
+/// Releases an unclaimed resume reservation on drop so errors/skips never stall fresh uploads.
+pub struct ResumeReservationGuard {
+    limiter: Arc<TransferConcurrencyLimiter>,
+    key: String,
+}
+
+impl Drop for ResumeReservationGuard {
+    fn drop(&mut self) {
+        let removed = self
+            .limiter
+            .state
+            .lock()
+            .is_ok_and(|mut state| state.reserved.remove(&self.key));
+        if removed {
+            self.limiter.notify.notify_waiters();
         }
     }
 }
@@ -68,9 +155,68 @@ pub struct TransferPermit<'a> {
 
 impl Drop for TransferPermit<'_> {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.limiter.active.lock() {
-            *active = active.saturating_sub(1);
+        if let Ok(mut state) = self.limiter.state.lock() {
+            state.active = state.active.saturating_sub(1);
         }
         self.limiter.notify.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn resumed_reservations_block_fresh_until_claimed_or_dropped() {
+        let limiter = Arc::new(TransferConcurrencyLimiter::new(2));
+        let guard_a = limiter.reserve_resumed("java2");
+        let guard_b = limiter.reserve_resumed("dsa2");
+
+        // Fresh transfer must wait while both slots are reserved by resuming uploads.
+        let lim_fresh = Arc::clone(&limiter);
+        let fresh_task = tokio::spawn(async move {
+            let _permit = lim_fresh.acquire_for_key(Some("dsa1")).await;
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !fresh_task.is_finished(),
+            "fresh must not steal reserved slot"
+        );
+
+        // Claiming both resumed slots succeeds immediately; dropping one releases fresh.
+        let p_a = limiter.acquire_for_key(Some("java2")).await;
+        let p_b = limiter.acquire_for_key(Some("dsa2")).await;
+        drop(guard_a);
+        drop(guard_b);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !fresh_task.is_finished(),
+            "fresh must wait while active == 2"
+        );
+
+        drop(p_a);
+        tokio::time::timeout(Duration::from_millis(200), fresh_task)
+            .await
+            .expect("fresh must run once a slot frees")
+            .expect("join ok");
+        drop(p_b);
+
+        // Unclaimed reservation dropped without acquiring must not leak slots.
+        let leaked = limiter.reserve_resumed("ghost");
+        drop(leaked);
+        let _p1 = tokio::time::timeout(
+            Duration::from_millis(100),
+            limiter.acquire_for_key(Some("x1")),
+        )
+        .await
+        .expect("slot 1 available");
+        let _p2 = tokio::time::timeout(
+            Duration::from_millis(100),
+            limiter.acquire_for_key(Some("x2")),
+        )
+        .await
+        .expect("slot 2 available");
     }
 }

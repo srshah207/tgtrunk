@@ -24,7 +24,8 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::concurrency::{
-    DEFAULT_PARALLEL_TRANSFERS, MAX_PARALLEL_TRANSFERS, TransferConcurrencyLimiter,
+    DEFAULT_PARALLEL_TRANSFERS, MAX_PARALLEL_TRANSFERS, ResumeReservationGuard,
+    TransferConcurrencyLimiter, normalized_local_path_key, pending_bytes_by_path,
 };
 use crate::snapshot_protocol::{
     classify_snapshot_message, hash_version_vector, plan_recovery_messages,
@@ -656,6 +657,14 @@ where
     /// Runs one replay -> scan -> plan -> transfer -> delta/checkpoint pass.
     /// Guard-blocked deletes are stored in memory and never executed automatically.
     pub async fn sync_once(&self) -> Result<SyncSummary, TgTrunkError> {
+        self.sync_once_with_resumed(None, HashMap::new()).await
+    }
+
+    pub(crate) async fn sync_once_with_resumed(
+        &self,
+        preloaded_pending: Option<HashMap<String, u64>>,
+        mut resume_guards: HashMap<String, ResumeReservationGuard>,
+    ) -> Result<SyncSummary, TgTrunkError> {
         let _guard = self.sync_lock.lock().await;
         let Some(mut active) = self.load_active_context()? else {
             return Ok(SyncSummary::default());
@@ -758,14 +767,27 @@ where
             )?;
             skipped
         };
+        let pending_by_path = match preloaded_pending {
+            Some(map) => map,
+            None => pending_bytes_by_path(
+                self.transport
+                    .list_pending_uploads(active.channel_id)
+                    .await
+                    .unwrap_or_default(),
+            ),
+        };
         self.execute_concurrent_uploads(
             active.channel_id,
             active.state.device_id,
             buckets.uploads,
+            &pending_by_path,
+            &mut resume_guards,
             &mut commits,
             &mut summary,
         )
         .await?;
+        // Release any leftover reservations before downloads/conflicts wait on shared slots.
+        resume_guards.clear();
         self.execute_concurrent_downloads(
             buckets.downloads,
             &remote_by_path,
@@ -1665,11 +1687,14 @@ where
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_concurrent_uploads(
         &self,
         channel_id: ChannelId,
         device_id: DeviceId,
         actions: Vec<SyncAction>,
+        pending_by_path: &HashMap<String, u64>,
+        resume_guards: &mut HashMap<String, ResumeReservationGuard>,
         commits: &mut CommitState,
         summary: &mut SyncSummary,
     ) -> Result<(), TgTrunkError> {
@@ -1709,6 +1734,17 @@ where
                 sha256,
             });
         }
+        // Prioritize already-resuming TDLib uploads (highest uploaded bytes first) over fresh files.
+        let planned_keys: HashSet<String> = pending
+            .iter()
+            .map(|p| normalized_local_path_key(&self.fs.absolute_path(&p.rel_path)))
+            .collect();
+        resume_guards.retain(|key, _| planned_keys.contains(key));
+        pending.sort_by_key(|item| {
+            let key = normalized_local_path_key(&self.fs.absolute_path(&item.rel_path));
+            let resumed = pending_by_path.get(&key).copied();
+            (resumed.is_none(), std::cmp::Reverse(resumed.unwrap_or(0)))
+        });
 
         let mut join_set = JoinSet::new();
         for item in pending {
@@ -1729,6 +1765,8 @@ where
             let remote_prefix = self.remote_prefix.clone();
             let active_transfers = Arc::clone(&self.active_transfers);
             let transfer_limiter = Arc::clone(&self.transfer_limiter);
+            let path_key = normalized_local_path_key(&self.fs.absolute_path(&item.rel_path));
+            let resume_guard = resume_guards.remove(&path_key);
             join_set.spawn(async move {
                 emit_to(
                     &events,
@@ -1739,7 +1777,10 @@ where
                         direction: TransferDirection::Upload,
                     },
                 );
-                let _permit = transfer_limiter.acquire().await;
+                let _permit = transfer_limiter
+                    .acquire_for_key(resume_guard.as_ref().map(|_| path_key.as_str()))
+                    .await;
+                drop(resume_guard);
                 let _transfer_guard = ActiveTransferGuard::enter(&active_transfers);
                 let file_name = file_name_of(&item.rel_path);
                 let caption_path = match remote_prefix.apply(&item.rel_path) {

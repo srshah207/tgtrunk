@@ -861,18 +861,72 @@ where
     pub async fn sync_all(
         &self,
     ) -> Result<Vec<(BindingId, Result<SyncSummary, TgTrunkError>)>, TgTrunkError> {
-        let bindings = self.workspace_store.list_bindings()?;
-        let mut join_set = JoinSet::new();
-        let mut results = Vec::new();
-        for binding in bindings {
-            if binding.paused {
+        let bindings: Vec<SyncBinding> = self
+            .workspace_store
+            .list_bindings()?
+            .into_iter()
+            .filter(|b| !b.paused)
+            .collect();
+        // Inspect local pending uploads once per channel so resumed files reserve slots before hashing.
+        let mut pending_by_channel: HashMap<ChannelId, HashMap<String, u64>> = HashMap::new();
+        for binding in &bindings {
+            if pending_by_channel.contains_key(&binding.channel_id) {
                 continue;
             }
-            let bid = binding.binding_id;
+            let map = crate::concurrency::pending_bytes_by_path(
+                self.transport
+                    .list_pending_uploads(binding.channel_id)
+                    .await
+                    .unwrap_or_default(),
+            );
+            pending_by_channel.insert(binding.channel_id, map);
+        }
+
+        let mut plan = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            let pending_map = pending_by_channel
+                .get(&binding.channel_id)
+                .cloned()
+                .unwrap_or_default();
+            let root_key = binding
+                .local_root
+                .as_deref()
+                .map(crate::concurrency::normalized_local_path_key);
+            let mut max_resumed = 0_u64;
+            let mut guards = HashMap::new();
+            if let Some(root_prefix) = root_key.as_deref() {
+                for (path_key, &uploaded) in &pending_map {
+                    let under_root = path_key == root_prefix
+                        || path_key
+                            .strip_prefix(root_prefix)
+                            .is_some_and(|rest| rest.starts_with(['\\', '/']));
+                    if under_root && uploaded > 0 {
+                        max_resumed = max_resumed.max(uploaded);
+                        guards.insert(
+                            path_key.clone(),
+                            self.transfer_limiter.reserve_resumed(path_key.clone()),
+                        );
+                    }
+                }
+            }
+            plan.push((max_resumed, binding.binding_id, pending_map, guards));
+        }
+        plan.sort_by_key(|(max_resumed, _, _, _)| std::cmp::Reverse(*max_resumed));
+
+        let mut join_set = JoinSet::new();
+        let mut results = Vec::new();
+        for (_, bid, pending_map, guards) in plan {
             match self.ensure_binding_engine(bid) {
                 Ok(engine) => {
                     // Run folders concurrently so they share the global `1..=4` transfer limiter.
-                    join_set.spawn(async move { (bid, engine.sync_once().await) });
+                    join_set.spawn(async move {
+                        (
+                            bid,
+                            engine
+                                .sync_once_with_resumed(Some(pending_map), guards)
+                                .await,
+                        )
+                    });
                 }
                 Err(err) => results.push((bid, Err(err))),
             }

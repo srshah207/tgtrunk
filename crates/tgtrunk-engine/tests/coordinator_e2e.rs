@@ -1841,3 +1841,285 @@ async fn sync_all_parallelizes_same_channel_folders_under_shared_limit_of_two() 
         "shared default limit of 2 must overlap uploads across folders without exceeding 2"
     );
 }
+
+#[tokio::test]
+async fn sync_all_prioritizes_resumed_uploads_across_bindings_without_starvation() {
+    use async_trait::async_trait;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tgtrunk_model::{
+        AccountInfo, ChannelId, ChannelSummary, FileSystem, MessageId, PendingUploadInfo,
+        RemoteMessage, ScanResult, Sha256Hex, TransferProgress,
+    };
+
+    struct ResumeOrderTransport {
+        inner: FakeTransport,
+        pending: Vec<PendingUploadInfo>,
+        started_order: StdMutex<Vec<String>>,
+        in_flight: AtomicUsize,
+        entered: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl Transport for ResumeOrderTransport {
+        async fn auth_login(&self) -> Result<(), TgTrunkError> {
+            self.inner.auth_login().await
+        }
+        async fn list_channels(&self) -> Result<Vec<ChannelSummary>, TgTrunkError> {
+            self.inner.list_channels().await
+        }
+        async fn create_private_channel(
+            &self,
+            title: &str,
+        ) -> Result<ChannelSummary, TgTrunkError> {
+            self.inner.create_private_channel(title).await
+        }
+        async fn get_pinned_message(
+            &self,
+            channel_id: ChannelId,
+        ) -> Result<Option<RemoteMessage>, TgTrunkError> {
+            self.inner.get_pinned_message(channel_id).await
+        }
+        async fn list_messages_after(
+            &self,
+            channel_id: ChannelId,
+            after_msg_id: MessageId,
+        ) -> Result<Vec<RemoteMessage>, TgTrunkError> {
+            self.inner
+                .list_messages_after(channel_id, after_msg_id)
+                .await
+        }
+        async fn list_pending_uploads(
+            &self,
+            _channel_id: ChannelId,
+        ) -> Result<Vec<PendingUploadInfo>, TgTrunkError> {
+            Ok(self.pending.clone())
+        }
+        async fn upload_document(
+            &self,
+            channel_id: ChannelId,
+            path: &Path,
+            file_name: &str,
+            caption: &str,
+            progress: Option<mpsc::Sender<TransferProgress>>,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            self.started_order
+                .lock()
+                .expect("lock")
+                .push(file_name.to_owned());
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.entered.notify_waiters();
+            if cur < 2 {
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(200), self.entered.notified()).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let res = self
+                .inner
+                .upload_document(channel_id, path, file_name, caption, progress)
+                .await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            res
+        }
+        async fn upload_bytes(
+            &self,
+            channel_id: ChannelId,
+            bytes: &[u8],
+            file_name: &str,
+            caption: &str,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            self.inner
+                .upload_bytes(channel_id, bytes, file_name, caption)
+                .await
+        }
+        async fn edit_message_media_bytes(
+            &self,
+            channel_id: ChannelId,
+            msg_id: MessageId,
+            bytes: &[u8],
+            file_name: &str,
+            caption: &str,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            self.inner
+                .edit_message_media_bytes(channel_id, msg_id, bytes, file_name, caption)
+                .await
+        }
+        async fn download_to_staging(
+            &self,
+            remote_file_id: &str,
+            file_id: Option<i32>,
+            progress: Option<mpsc::Sender<TransferProgress>>,
+        ) -> Result<PathBuf, TgTrunkError> {
+            self.inner
+                .download_to_staging(remote_file_id, file_id, progress)
+                .await
+        }
+        async fn remove_staged_file(&self, staged_path: &Path) -> Result<(), TgTrunkError> {
+            self.inner.remove_staged_file(staged_path).await
+        }
+        async fn delete_messages(
+            &self,
+            channel_id: ChannelId,
+            msg_ids: &[MessageId],
+        ) -> Result<(), TgTrunkError> {
+            self.inner.delete_messages(channel_id, msg_ids).await
+        }
+        async fn pin_message(
+            &self,
+            channel_id: ChannelId,
+            msg_id: MessageId,
+        ) -> Result<(), TgTrunkError> {
+            self.inner.pin_message(channel_id, msg_id).await
+        }
+        async fn is_premium(&self) -> Result<bool, TgTrunkError> {
+            self.inner.is_premium().await
+        }
+        async fn account_info(&self) -> Result<AccountInfo, TgTrunkError> {
+            self.inner.account_info().await
+        }
+        async fn log_out(&self) -> Result<(), TgTrunkError> {
+            self.inner.log_out().await
+        }
+        fn subscribe_updates(&self) -> tokio::sync::broadcast::Receiver<RemoteUpdate> {
+            self.inner.subscribe_updates()
+        }
+    }
+
+    struct SlowScanFs {
+        inner: Arc<dyn FileSystem>,
+        delay: Duration,
+    }
+
+    impl FileSystem for SlowScanFs {
+        fn scan(&self) -> Result<ScanResult, TgTrunkError> {
+            std::thread::sleep(self.delay);
+            self.inner.scan()
+        }
+        fn sha256_file(&self, rel_path: &RelPath) -> Result<Sha256Hex, TgTrunkError> {
+            self.inner.sha256_file(rel_path)
+        }
+        fn commit_staged_file(
+            &self,
+            staged_path: &Path,
+            dest_rel: &RelPath,
+            expected_sha256: &Sha256Hex,
+        ) -> Result<(), TgTrunkError> {
+            self.inner
+                .commit_staged_file(staged_path, dest_rel, expected_sha256)
+        }
+        fn watch(&self, debounce: Duration) -> Result<mpsc::Receiver<Vec<RelPath>>, TgTrunkError> {
+            self.inner.watch(debounce)
+        }
+        fn create_dir_all(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+            self.inner.create_dir_all(rel_path)
+        }
+        fn write_empty_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+            self.inner.write_empty_file(rel_path)
+        }
+        fn rename_file(&self, from: &RelPath, to: &RelPath) -> Result<(), TgTrunkError> {
+            self.inner.rename_file(from, to)
+        }
+        fn remove_file(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+            self.inner.remove_file(rel_path)
+        }
+        fn validate_rel_path(&self, rel_path: &RelPath) -> Result<(), TgTrunkError> {
+            self.inner.validate_rel_path(rel_path)
+        }
+        fn absolute_path(&self, rel_path: &RelPath) -> PathBuf {
+            self.inner.absolute_path(rel_path)
+        }
+    }
+
+    let clock = Arc::new(FakeClock::new(1_766_805_200));
+    let dir_java = TempDir::new().expect("dir_java");
+    let dir_dsa = TempDir::new().expect("dir_dsa");
+    write_file(dir_java.path(), "java_01.bin", b"j1");
+    write_file(dir_java.path(), "java_02.bin", b"j2");
+    write_file(dir_dsa.path(), "dsa_01.bin", b"d1");
+    write_file(dir_dsa.path(), "dsa_02.bin", b"d2");
+    let slow_java_root = dir_java.path().to_path_buf();
+
+    let transport = Arc::new(ResumeOrderTransport {
+        inner: FakeTransport::new((*clock).clone()),
+        pending: vec![
+            PendingUploadInfo {
+                msg_id: MessageId::new(1001),
+                local_path: dir_java.path().join("java_02.bin"),
+                caption: None,
+                size: 1_620,
+                uploaded_bytes: 952,
+            },
+            PendingUploadInfo {
+                msg_id: MessageId::new(1002),
+                local_path: dir_dsa.path().join("dsa_02.bin"),
+                caption: None,
+                size: 415,
+                uploaded_bytes: 311,
+            },
+        ],
+        started_order: StdMutex::new(Vec::new()),
+        in_flight: AtomicUsize::new(0),
+        entered: tokio::sync::Notify::new(),
+    });
+    let ch = transport
+        .create_private_channel("Resume-Order")
+        .await
+        .expect("ch");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let next_peer = Arc::new(AtomicUsize::new(980));
+    let coord = MultiBindingCoordinator::new(
+        Arc::clone(&transport),
+        store,
+        clock,
+        move |root: &Path| {
+            let fs = local_fs_for(root);
+            if root == slow_java_root.as_path() {
+                Arc::new(SlowScanFs {
+                    inner: fs,
+                    delay: Duration::from_millis(80),
+                }) as Arc<dyn FileSystem>
+            } else {
+                fs
+            }
+        },
+        move || {
+            let p = next_peer.fetch_add(1, Ordering::SeqCst) as u64;
+            Ok(Arc::new(LoroMetadataStore::new(p)?) as Arc<dyn MetadataStore>)
+        },
+        fast_config(),
+    );
+    let _ = coord
+        .add_binding(
+            dir_java.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Java")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add java");
+    let _ = coord
+        .add_binding(
+            dir_dsa.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("DSA")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add dsa");
+
+    let results = coord.sync_all().await.expect("sync_all");
+    for (_, res) in results {
+        res.expect("sync ok");
+    }
+    let started = transport.started_order.lock().expect("lock").clone();
+    assert_eq!(started.len(), 4);
+    let mut first_two = started[..2].to_vec();
+    first_two.sort();
+    assert_eq!(
+        first_two,
+        vec!["dsa_02.bin".to_owned(), "java_02.bin".to_owned()],
+        "resumed uploads must claim the first 2 slots even when the other folder scans faster; got {started:?}"
+    );
+}

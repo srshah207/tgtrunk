@@ -31,8 +31,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use tdlib_rs::enums::{
     AuthorizationState, Chat as ChatEnum, ChatList, ChatMemberStatus, ChatType, Chats as ChatsEnum,
     File as FileEnum, InputFile, InputMessageContent, LogStream, Message as MessageEnum,
-    MessageContent, Messages as MessagesEnum, Supergroup as SupergroupEnum, Update,
-    User as UserEnum,
+    MessageContent, MessageSendingState, Messages as MessagesEnum, Supergroup as SupergroupEnum,
+    Update, User as UserEnum,
 };
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tdlib_rs::functions;
@@ -45,7 +45,8 @@ use tempfile::TempDir;
 use tgtrunk_model::TgTrunkError;
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tgtrunk_model::{
-    AccountInfo, MessageId, RemoteMessage, TransferProgress, strip_verbatim_prefix,
+    AccountInfo, CaptionV1, MessageId, PendingUploadInfo, RemoteMessage, TransferProgress,
+    strip_verbatim_prefix,
 };
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tgtrunk_model::{ChannelId, ChannelSummary, RemoteUpdate, Transport};
@@ -64,6 +65,8 @@ const RECEIVE_LOOP_CLOSED_MSG: &str = "TDLib receive loop closed before upload c
 const BROADCAST_CAPACITY: usize = 256;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 const HISTORY_PAGE_LIMIT: i32 = 100;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+const MAX_PENDING_UPLOAD_PAGES: usize = 5;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 const MAX_CHAT_LOAD_BATCHES: usize = 50;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -952,6 +955,80 @@ impl TdlibTransport {
         progress: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<RemoteMessage, TgTrunkError> {
         self.pending_sends.ensure_open()?;
+        // Re-attach to already-pending local TDLib uploads so restarts never duplicate or hide progress.
+        if let Some(progress_tx) = progress {
+            let pending = self
+                .fetch_local_pending_uploads(channel_id)
+                .await
+                .unwrap_or_else(|err| {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to inspect local TDLib pending uploads; falling back to fresh send"
+                    );
+                    Vec::new()
+                });
+            let decision = select_pending_upload_match(&pending, path, caption);
+            if !decision.duplicate_msg_ids.is_empty() {
+                match self
+                    .delete_messages(channel_id, &decision.duplicate_msg_ids)
+                    .await
+                {
+                    Ok(()) => tracing::info!(
+                        removed = decision.duplicate_msg_ids.len(),
+                        "removed duplicate local TDLib pending uploads"
+                    ),
+                    Err(err) => tracing::warn!(
+                        error = %err,
+                        "failed to remove duplicate local TDLib pending uploads"
+                    ),
+                }
+            }
+            if let Some(keeper) = decision.keeper {
+                let progress_guard = self.progress.register_upload(path, progress_tx);
+                progress_guard.bind_file_id(keeper.file_id);
+                if keeper.info.uploaded_bytes > 0 || keeper.info.size > 0 {
+                    self.progress.record_upload_progress(
+                        path,
+                        keeper.file_id,
+                        keeper.info.uploaded_bytes,
+                        keeper.info.size,
+                        false,
+                        Instant::now(),
+                    );
+                }
+                tracing::info!(
+                    file_id = keeper.file_id,
+                    uploaded = keeper.info.uploaded_bytes,
+                    total = keeper.info.size,
+                    "re-attached to existing TDLib pending upload"
+                );
+                let _poll_guard = (keeper.file_id > 0).then(|| {
+                    spawn_upload_poller(self.client_id, Arc::clone(&self.progress), keeper.file_id)
+                });
+                let key = SendKey {
+                    chat_id: channel_id.get(),
+                    message_id: keeper.info.msg_id.get(),
+                };
+                let rx = self.pending_sends.register(key)?;
+                return rx.await.unwrap_or_else(|_| {
+                    Err(TgTrunkError::Transport(RECEIVE_LOOP_CLOSED_MSG.to_owned()))
+                });
+            }
+            return self
+                .send_fresh_document(channel_id, path, caption, Some(progress_tx))
+                .await;
+        }
+        self.send_fresh_document(channel_id, path, caption, None)
+            .await
+    }
+
+    async fn send_fresh_document(
+        &self,
+        channel_id: ChannelId,
+        path: &Path,
+        caption: &str,
+        progress: Option<mpsc::Sender<TransferProgress>>,
+    ) -> Result<RemoteMessage, TgTrunkError> {
         let progress_guard = progress.map(|tx| self.progress.register_upload(path, tx));
         let content = document_input_content(path, caption);
         let MessageEnum::Message(sent) =
@@ -975,48 +1052,8 @@ impl TdlibTransport {
         }
 
         // Poll `get_file` every 500ms as an authoritative fallback when push `Update::File` stays silent.
-        let _poll_guard = bound_file_id.map(|fid| {
-            let client_id = self.client_id;
-            let progress = Arc::clone(&self.progress);
-            AbortOnDrop(tokio::spawn(async move {
-                let mut logged_first = false;
-                let mut interval = tokio::time::interval(Duration::from_millis(500));
-                interval.tick().await;
-                loop {
-                    interval.tick().await;
-                    match functions::get_file(fid, client_id).await {
-                        Ok(FileEnum::File(file)) => {
-                            if !logged_first {
-                                logged_first = true;
-                                tracing::info!(
-                                    file_id = fid,
-                                    size = file.size,
-                                    expected_size = file.expected_size,
-                                    uploaded = file.remote.uploaded_size,
-                                    active = file.remote.is_uploading_active,
-                                    completed = file.remote.is_uploading_completed,
-                                    local_empty = file.local.path.is_empty(),
-                                    "TDLib get_file upload snapshot"
-                                );
-                            }
-                            let done = file.remote.is_uploading_completed;
-                            progress.on_file_update(&file);
-                            if done {
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                file_id = fid,
-                                code = err.code,
-                                "TDLib get_file upload poll failed"
-                            );
-                            break;
-                        }
-                    }
-                }
-            }))
-        });
+        let _poll_guard = bound_file_id
+            .map(|fid| spawn_upload_poller(self.client_id, Arc::clone(&self.progress), fid));
 
         // Wait for TDLib to replace the temp id; `PendingSends` buffers early updates across this gap.
         let key = SendKey {
@@ -1027,6 +1064,83 @@ impl TdlibTransport {
         rx.await
             .unwrap_or_else(|_| Err(TgTrunkError::Transport(RECEIVE_LOOP_CLOSED_MSG.to_owned())))
     }
+
+    async fn fetch_local_pending_uploads(
+        &self,
+        channel_id: ChannelId,
+    ) -> Result<Vec<PendingUploadRecord>, TgTrunkError> {
+        let mut records = Vec::new();
+        let mut from_message_id = 0_i64;
+        for _ in 0..MAX_PENDING_UPLOAD_PAGES {
+            let MessagesEnum::Messages(page) = functions::get_chat_history(
+                channel_id.get(),
+                from_message_id,
+                0,
+                HISTORY_PAGE_LIMIT,
+                true,
+                self.client_id,
+            )
+            .await
+            .map_err(|err| map_tdlib_error("get_chat_history(only_local)", err))?;
+
+            let (mut page_items, oldest, saw_sending) = extract_pending_uploads_page(page.messages);
+            records.append(&mut page_items);
+            let Some(next_from_id) = oldest else {
+                break;
+            };
+            if !saw_sending || (from_message_id != 0 && next_from_id >= from_message_id) {
+                break;
+            }
+            from_message_id = next_from_id;
+        }
+        Ok(records)
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn spawn_upload_poller(
+    client_id: i32,
+    progress: Arc<TransferProgressRegistry>,
+    file_id: i32,
+) -> AbortOnDrop {
+    AbortOnDrop(tokio::spawn(async move {
+        let mut logged_first = false;
+        let mut interval = tokio::time::interval(Duration::from_millis(500));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            match functions::get_file(file_id, client_id).await {
+                Ok(FileEnum::File(file)) => {
+                    if !logged_first {
+                        logged_first = true;
+                        tracing::info!(
+                            file_id,
+                            size = file.size,
+                            expected_size = file.expected_size,
+                            uploaded = file.remote.uploaded_size,
+                            active = file.remote.is_uploading_active,
+                            completed = file.remote.is_uploading_completed,
+                            local_empty = file.local.path.is_empty(),
+                            "TDLib get_file upload snapshot"
+                        );
+                    }
+                    let done = file.remote.is_uploading_completed;
+                    progress.on_file_update(&file);
+                    if done {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        file_id,
+                        code = err.code,
+                        "TDLib get_file upload poll failed"
+                    );
+                    break;
+                }
+            }
+        }
+    }))
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -1418,6 +1532,14 @@ impl Transport for TdlibTransport {
         }
 
         Ok(collected.into_values().collect())
+    }
+
+    async fn list_pending_uploads(
+        &self,
+        channel_id: ChannelId,
+    ) -> Result<Vec<PendingUploadInfo>, TgTrunkError> {
+        let records = self.fetch_local_pending_uploads(channel_id).await?;
+        Ok(records.into_iter().map(|r| r.info).collect())
     }
 
     async fn upload_document(
@@ -1820,6 +1942,105 @@ pub(crate) fn map_update(update: &Update) -> Option<RemoteUpdate> {
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingUploadRecord {
+    file_id: i32,
+    info: PendingUploadInfo,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PendingUploadDecision {
+    keeper: Option<PendingUploadRecord>,
+    duplicate_msg_ids: Vec<MessageId>,
+}
+
+/// Extracts still-pending document uploads from one `get_chat_history(only_local=true)` page.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn extract_pending_uploads_page(
+    page_messages: Vec<Option<Message>>,
+) -> (Vec<PendingUploadRecord>, Option<i64>, bool) {
+    let mut oldest_id: Option<i64> = None;
+    let mut saw_sending = false;
+    let mut items = Vec::new();
+    for msg in page_messages.into_iter().flatten() {
+        oldest_id = Some(oldest_id.map_or(msg.id, |prev| prev.min(msg.id)));
+        if msg.sending_state.is_some() {
+            saw_sending = true;
+        }
+        if !matches!(msg.sending_state, Some(MessageSendingState::Pending(_))) {
+            continue;
+        }
+        let MessageContent::MessageDocument(doc) = msg.content else {
+            continue;
+        };
+        let file = doc.document.document;
+        let total_raw = if file.size > 0 {
+            file.size
+        } else {
+            file.expected_size
+        };
+        items.push(PendingUploadRecord {
+            file_id: file.id,
+            info: PendingUploadInfo {
+                msg_id: MessageId::new(msg.id),
+                local_path: PathBuf::from(file.local.path),
+                caption: non_empty(doc.caption.text.as_str()),
+                size: u64::try_from(total_raw.max(0)).unwrap_or(0),
+                uploaded_bytes: u64::try_from(file.remote.uploaded_size.max(0)).unwrap_or(0),
+            },
+        });
+    }
+    (items, oldest_id, saw_sending)
+}
+
+/// Matches identical pending uploads by path + size + SHA-256 (ignoring restarted `NodeId`).
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn select_pending_upload_match(
+    pending: &[PendingUploadRecord],
+    target_path: &Path,
+    target_caption: &str,
+) -> PendingUploadDecision {
+    let Some(target_cap) = CaptionV1::decode(target_caption) else {
+        return PendingUploadDecision::default();
+    };
+    let target_norm = normalize_progress_path(target_path);
+    let mut matches: Vec<PendingUploadRecord> = pending
+        .iter()
+        .filter(|cand| {
+            let Some(cand_cap) = cand.info.caption.as_deref().and_then(CaptionV1::decode) else {
+                return false;
+            };
+            if cand_cap.size != target_cap.size || cand_cap.sha256 != target_cap.sha256 {
+                return false;
+            }
+            if cand.info.local_path.as_os_str().is_empty() {
+                cand_cap.path.is_some() && cand_cap.path == target_cap.path
+            } else {
+                normalize_progress_path(&cand.info.local_path) == target_norm
+            }
+        })
+        .cloned()
+        .collect();
+    if matches.is_empty() {
+        return PendingUploadDecision::default();
+    }
+    // Keep highest uploaded progress (tie-break earliest message) to avoid throwing away sent bytes.
+    matches.sort_by(|a, b| {
+        b.info
+            .uploaded_bytes
+            .cmp(&a.info.uploaded_bytes)
+            .then_with(|| a.info.msg_id.cmp(&b.info.msg_id))
+    });
+    let keeper = matches.remove(0);
+    let duplicate_msg_ids = matches.into_iter().map(|m| m.info.msg_id).collect();
+    PendingUploadDecision {
+        keeper: Some(keeper),
+        duplicate_msg_ids,
     }
 }
 
@@ -3111,6 +3332,155 @@ mod tests {
             sort_private_channels(&mut list, &bound);
             let titles: Vec<&str> = list.iter().map(|c| c.title.as_str()).collect();
             assert_eq!(titles, vec!["Vault", "Alpha", "Zeta"]);
+        }
+
+        #[test]
+        fn extract_pending_uploads_page_keeps_only_pending_documents_and_tracks_sending_state() {
+            let mut pending_doc = sample_message(
+                1001,
+                0,
+                false,
+                sample_document_content("java2.zip", 1_620, "", "tgtrunk: 1"),
+            );
+            pending_doc.sending_state = Some(tdlib_rs::enums::MessageSendingState::Pending(
+                tdlib_rs::types::MessageSendingStatePending { sending_id: 7 },
+            ));
+            if let MessageContent::MessageDocument(ref mut doc) = pending_doc.content {
+                doc.document.document.id = 26;
+                doc.document.document.local.path = r"D:\Courses\java2.zip".to_owned();
+                doc.document.document.remote.uploaded_size = 952;
+                doc.document.document.remote.is_uploading_active = true;
+                doc.document.document.remote.is_uploading_completed = false;
+            }
+
+            let mut failed_doc = sample_message(
+                1000,
+                0,
+                false,
+                sample_document_content("bad.zip", 100, "", "tgtrunk: 1"),
+            );
+            failed_doc.sending_state = Some(tdlib_rs::enums::MessageSendingState::Failed(
+                tdlib_rs::types::MessageSendingStateFailed {
+                    error: TdError {
+                        code: 500,
+                        message: "net".to_owned(),
+                    },
+                    can_retry: true,
+                    need_another_sender: false,
+                    need_another_reply_quote: false,
+                    need_drop_reply: false,
+                    required_paid_message_star_count: 0,
+                    retry_after: 0.0,
+                },
+            ));
+
+            let sent_doc = sample_message(
+                900,
+                0,
+                false,
+                sample_document_content("done.zip", 50, "r-1", "tgtrunk: 1"),
+            );
+
+            let (items, oldest, saw_sending) = extract_pending_uploads_page(vec![
+                Some(pending_doc),
+                Some(failed_doc),
+                Some(sent_doc),
+            ]);
+            assert!(saw_sending);
+            assert_eq!(oldest, Some(900));
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].file_id, 26);
+            assert_eq!(items[0].info.msg_id, MessageId::new(1001));
+            assert_eq!(
+                items[0].info.local_path,
+                PathBuf::from(r"D:\Courses\java2.zip")
+            );
+            assert_eq!(items[0].info.size, 1_620);
+            assert_eq!(items[0].info.uploaded_bytes, 952);
+        }
+
+        #[test]
+        fn select_pending_upload_match_picks_highest_uploaded_and_marks_duplicates() {
+            let sha_same = tgtrunk_model::Sha256Hex::parse(&"a".repeat(64)).expect("sha");
+            let sha_diff = tgtrunk_model::Sha256Hex::parse(&"b".repeat(64)).expect("sha");
+            let dev = tgtrunk_model::DeviceId::new();
+            let old_cap = tgtrunk_model::CaptionV1 {
+                node_id: tgtrunk_model::NodeId::new(),
+                name: "java2.zip".to_owned(),
+                size: 1_620,
+                sha256: sha_same.clone(),
+                mtime: 10,
+                device_id: dev,
+                path: Some(tgtrunk_model::RelPath::parse("Java/java2.zip").expect("rel")),
+            }
+            .encode();
+            let restart_cap = tgtrunk_model::CaptionV1 {
+                // Fresh NodeId minted on restart for uncommitted UploadNew must still match.
+                node_id: tgtrunk_model::NodeId::new(),
+                name: "java2.zip".to_owned(),
+                size: 1_620,
+                sha256: sha_same,
+                mtime: 10,
+                device_id: dev,
+                path: Some(tgtrunk_model::RelPath::parse("Java/java2.zip").expect("rel")),
+            }
+            .encode();
+            let modified_cap = tgtrunk_model::CaptionV1 {
+                node_id: tgtrunk_model::NodeId::new(),
+                name: "java2.zip".to_owned(),
+                size: 1_620,
+                sha256: sha_diff,
+                mtime: 11,
+                device_id: dev,
+                path: Some(tgtrunk_model::RelPath::parse("Java/java2.zip").expect("rel")),
+            }
+            .encode();
+
+            let pending = vec![
+                PendingUploadRecord {
+                    file_id: 26,
+                    info: tgtrunk_model::PendingUploadInfo {
+                        msg_id: MessageId::new(1001),
+                        local_path: PathBuf::from(r"D:\Courses\java2.zip"),
+                        caption: Some(old_cap.clone()),
+                        size: 1_620,
+                        uploaded_bytes: 952,
+                    },
+                },
+                PendingUploadRecord {
+                    file_id: 31,
+                    info: tgtrunk_model::PendingUploadInfo {
+                        msg_id: MessageId::new(1002),
+                        local_path: PathBuf::from(r"d:/courses/java2.zip"),
+                        caption: Some(old_cap),
+                        size: 1_620,
+                        uploaded_bytes: 0,
+                    },
+                },
+                PendingUploadRecord {
+                    file_id: 32,
+                    info: tgtrunk_model::PendingUploadInfo {
+                        msg_id: MessageId::new(1003),
+                        local_path: PathBuf::from(r"D:\Courses\java2.zip"),
+                        caption: Some(modified_cap),
+                        size: 1_620,
+                        uploaded_bytes: 1_500,
+                    },
+                },
+            ];
+
+            let decision = select_pending_upload_match(
+                &pending,
+                Path::new(r"D:\Courses\java2.zip"),
+                &restart_cap,
+            );
+            assert_eq!(decision.keeper.expect("keeper").file_id, 26);
+            assert_eq!(decision.duplicate_msg_ids, vec![MessageId::new(1002)]);
+            assert!(
+                select_pending_upload_match(&pending, Path::new(r"D:\Courses\java2.zip"), "plain")
+                    .keeper
+                    .is_none()
+            );
         }
     }
 
