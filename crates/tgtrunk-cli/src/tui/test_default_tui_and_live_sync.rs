@@ -836,3 +836,63 @@ fn overall_pct_tracks_full_batch_bytes_smoothly_across_completed_and_queued() {
     assert_eq!(snap.bytes_done, 150 * mib);
     assert_eq!(snap.bytes_total, 400 * mib);
 }
+
+#[test]
+fn live_sync_distinguishes_upload_and_download_direction_and_colors() {
+    let t = graphite();
+    let (mut s, mut v, bid) = app_with_binding(2, true);
+    let mib = 1_048_576_u64;
+    let mut dl = mk_transfer(
+        bid,
+        "amazon.zip",
+        TransferPhase::Downloading,
+        50 * mib,
+        100 * mib,
+        5 * mib,
+        Some(10),
+    );
+    dl.direction = TransferDirection::Download;
+    let mut q_dl = mk_transfer(
+        bid,
+        "next_dl.zip",
+        TransferPhase::Queued,
+        0,
+        80 * mib,
+        0,
+        None,
+    );
+    q_dl.direction = TransferDirection::Download;
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "up.zip",
+        TransferPhase::Uploading,
+        25 * mib,
+        100 * mib,
+        2 * mib,
+        Some(38),
+    ));
+    s.transfers.record_progress(dl);
+    s.transfers.active.push(q_dl);
+    v.workspace.scope = WorkspaceScope::LiveSync;
+    let buf = draw(120, 34, &s, &mut v, &t);
+    let txt = buf_text(&buf);
+    assert!(txt.contains("↑ up.zip"), "{txt}");
+    assert!(txt.contains("↓ amazon.zip"), "{txt}");
+    assert!(txt.contains("→ # "), "{txt}");
+    assert!(txt.contains("# ") && txt.contains(" → "), "{txt}");
+    assert!(txt.contains("↓ next_dl.zip"), "{txt}");
+    assert!(txt.contains("↑ 1  ↓ 1"), "{txt}");
+    assert!(txt.contains("↑↓ Syncing both ways"), "{txt}");
+    let has_blue = buf
+        .content()
+        .iter()
+        .any(|c| c.symbol() == "─" && c.fg == ratatui::style::Color::Rgb(0x00, 0x71, 0xE3));
+    let has_green = buf
+        .content()
+        .iter()
+        .any(|c| c.symbol() == "─" && c.fg == t.ok);
+    assert!(
+        has_blue && has_green,
+        "upload gauge must use blue and download gauge green"
+    );
+}

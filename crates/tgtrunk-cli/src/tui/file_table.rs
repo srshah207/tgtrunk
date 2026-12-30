@@ -229,10 +229,8 @@ impl<'a> TableData<'a> for FileTableAdapter<'a> {
             _ => {
                 let resolved = resolve_file_status(item, self.transfers);
                 let style = match resolved {
-                    FileSyncStatus::Uploading { .. } | FileSyncStatus::Downloading { .. } => {
-                        styles.status_accent
-                    }
-                    FileSyncStatus::Synced => styles.status_ok,
+                    FileSyncStatus::Uploading { .. } => styles.status_accent,
+                    FileSyncStatus::Downloading { .. } | FileSyncStatus::Synced => styles.status_ok,
                     FileSyncStatus::Paused
                     | FileSyncStatus::Failed
                     | FileSyncStatus::SkippedTooLarge => styles.status_warn,

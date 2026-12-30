@@ -86,6 +86,7 @@ pub(crate) fn normalized_local_path_key(path: &Path) -> String {
 struct LimiterState {
     active: usize,
     reserved: HashSet<String>,
+    priority_waiters: usize,
 }
 
 /// Shared async gate bounding concurrent uploads/downloads across every folder link.
@@ -133,6 +134,34 @@ impl TransferConcurrencyLimiter {
         self.acquire_for_key(None).await
     }
 
+    /// Waits for a slot, letting priority waiters (downloads) jump ahead of queued uploads.
+    pub async fn acquire_priority(&self) -> TransferPermit<'_> {
+        if let Ok(mut state) = self.state.lock() {
+            state.priority_waiters += 1;
+        }
+        let mut guard = PriorityWaiterGuard {
+            limiter: self,
+            active: true,
+        };
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Ok(mut state) = self.state.lock() {
+                let limit = self.limit();
+                let reserved_slots = state.reserved.len().min(limit);
+                if state.active + reserved_slots < limit {
+                    state.priority_waiters = state.priority_waiters.saturating_sub(1);
+                    state.active += 1;
+                    // Disarm before releasing `state` so `Drop` never re-locks on the same thread.
+                    guard.active = false;
+                    return TransferPermit { limiter: self };
+                }
+            }
+            notified.await;
+        }
+    }
+
     /// Waits for a slot, letting keys reserved for resumed uploads bypass fresh-upload holdbacks.
     pub async fn acquire_for_key(&self, resume_key: Option<&str>) -> TransferPermit<'_> {
         loop {
@@ -147,7 +176,7 @@ impl TransferConcurrencyLimiter {
                 let can_enter = if is_reserved {
                     state.active < limit
                 } else {
-                    state.active + reserved_slots < limit
+                    state.priority_waiters == 0 && state.active + reserved_slots < limit
                 };
                 if can_enter {
                     if let Some(k) = resume_key {
@@ -159,6 +188,23 @@ impl TransferConcurrencyLimiter {
             }
             notified.await;
         }
+    }
+}
+
+struct PriorityWaiterGuard<'a> {
+    limiter: &'a TransferConcurrencyLimiter,
+    active: bool,
+}
+
+impl Drop for PriorityWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Ok(mut state) = self.limiter.state.lock() {
+            state.priority_waiters = state.priority_waiters.saturating_sub(1);
+        }
+        self.limiter.notify.notify_waiters();
     }
 }
 
@@ -250,5 +296,33 @@ mod tests {
         )
         .await
         .expect("slot 2 available");
+    }
+
+    #[tokio::test]
+    async fn priority_acquire_jumps_ahead_of_queued_normal_transfer() {
+        let limiter = Arc::new(TransferConcurrencyLimiter::new(1));
+        let held = limiter.acquire().await;
+        let order = Arc::new(Mutex::new(Vec::new()));
+
+        let l1 = Arc::clone(&limiter);
+        let o1 = Arc::clone(&order);
+        let normal = tokio::spawn(async move {
+            let _p = l1.acquire().await;
+            o1.lock().expect("lock").push("upload");
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let l2 = Arc::clone(&limiter);
+        let o2 = Arc::clone(&order);
+        let prio = tokio::spawn(async move {
+            let _p = l2.acquire_priority().await;
+            o2.lock().expect("lock").push("download");
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        drop(held);
+        prio.await.expect("prio");
+        normal.await.expect("normal");
+        assert_eq!(*order.lock().expect("lock"), vec!["download", "upload"]);
     }
 }

@@ -1101,8 +1101,22 @@ impl TdlibTransport {
             .await
             .map_err(|err| map_tdlib_error("get_chat_history(only_local)", err))?;
 
-            let (mut page_items, oldest, saw_sending) = extract_pending_uploads_page(page.messages);
-            records.append(&mut page_items);
+            let (page_items, oldest, saw_sending) = extract_pending_uploads_page(page.messages);
+            let mut orphaned_ids = Vec::new();
+            for item in page_items {
+                if is_orphaned_temp_upload(&item.info.local_path, item.info.local_path.exists()) {
+                    orphaned_ids.push(item.info.msg_id);
+                } else {
+                    records.push(item);
+                }
+            }
+            if !orphaned_ids.is_empty() {
+                tracing::info!(
+                    removed = orphaned_ids.len(),
+                    "removing orphaned local TDLib temp metadata uploads"
+                );
+                let _ = self.delete_messages(channel_id, &orphaned_ids).await;
+            }
             let Some(next_from_id) = oldest else {
                 break;
             };
@@ -1113,6 +1127,14 @@ impl TdlibTransport {
         }
         Ok(records)
     }
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn is_orphaned_temp_upload(path: &Path, exists: bool) -> bool {
+    !exists
+        && path
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with("tgtrunk-tmp-"))
 }
 
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -1132,6 +1154,15 @@ async fn wait_for_abort_signal(cancel: Option<&mut watch::Receiver<bool>>) {
     }
 }
 
+const STALL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn should_log_stall(last_change_at: Instant, last_log_at: Option<Instant>, now: Instant) -> bool {
+    now.saturating_duration_since(last_change_at) >= STALL_HEARTBEAT_INTERVAL
+        && last_log_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= STALL_HEARTBEAT_INTERVAL)
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn spawn_upload_poller(
     client_id: i32,
@@ -1141,6 +1172,9 @@ fn spawn_upload_poller(
     AbortOnDrop(tokio::spawn(async move {
         let mut logged_first = false;
         let mut logged_finalizing = false;
+        let mut last_uploaded: i64 = -1;
+        let mut last_change_at = Instant::now();
+        let mut last_stall_log_at: Option<Instant> = None;
         let mut interval = tokio::time::interval(Duration::from_millis(500));
         interval.tick().await;
         loop {
@@ -1160,6 +1194,12 @@ fn spawn_upload_poller(
                             "TDLib get_file upload snapshot"
                         );
                     }
+                    let now = Instant::now();
+                    if file.remote.uploaded_size != last_uploaded {
+                        last_uploaded = file.remote.uploaded_size;
+                        last_change_at = now;
+                        last_stall_log_at = None;
+                    }
                     let done = file.remote.is_uploading_completed;
                     if done && !logged_finalizing {
                         logged_finalizing = true;
@@ -1169,10 +1209,19 @@ fn spawn_upload_poller(
                             "TDLib upload bytes reached 100%; waiting for Telegram message commit"
                         );
                     }
-                    progress.on_file_update(&file);
-                    if done {
-                        break;
+                    if should_log_stall(last_change_at, last_stall_log_at, now) {
+                        last_stall_log_at = Some(now);
+                        tracing::warn!(
+                            file_id,
+                            uploaded = file.remote.uploaded_size,
+                            size = file.size,
+                            active = file.remote.is_uploading_active,
+                            awaiting_commit = done,
+                            stalled_secs = now.saturating_duration_since(last_change_at).as_secs(),
+                            "TDLib upload stall heartbeat"
+                        );
                     }
+                    progress.on_file_update(&file);
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -1659,6 +1708,17 @@ impl Transport for TdlibTransport {
         file_id: Option<i32>,
         progress: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<PathBuf, TgTrunkError> {
+        self.download_to_staging_cancellable(remote_file_id, file_id, progress, None)
+            .await
+    }
+
+    async fn download_to_staging_cancellable(
+        &self,
+        remote_file_id: &str,
+        file_id: Option<i32>,
+        progress: Option<mpsc::Sender<TransferProgress>>,
+        mut cancel: Option<watch::Receiver<bool>>,
+    ) -> Result<PathBuf, TgTrunkError> {
         let _progress_guard =
             progress.map(|tx| self.progress.register_download(remote_file_id, tx));
         let resolved_file_id = match file_id {
@@ -1672,16 +1732,22 @@ impl Transport for TdlibTransport {
             }
         };
 
-        let FileEnum::File(file) = functions::download_file(
+        let dl_fut = functions::download_file(
             resolved_file_id,
             TDLIB_DOWNLOAD_PRIORITY_MAX,
             0,
             0,
             true,
             self.client_id,
-        )
-        .await
-        .map_err(|err| map_tdlib_error("download_file", err))?;
+        );
+        let FileEnum::File(file) = tokio::select! {
+            res = dl_fut => res.map_err(|err| map_tdlib_error("download_file", err))?,
+            () = wait_for_abort_signal(cancel.as_mut()) => {
+                tracing::info!(file_id = resolved_file_id, "cancelling TDLib download on user request");
+                let _ = functions::cancel_download_file(resolved_file_id, false, self.client_id).await;
+                return Err(TgTrunkError::Cancelled);
+            }
+        };
 
         if file.local.path.is_empty() || !file.local.is_downloading_completed {
             return Err(TgTrunkError::Transport(
@@ -2460,9 +2526,28 @@ mod tests {
             Some("snapshot.loro")
         );
         assert_eq!(fs::read(&path).expect("read staged"), b"snapshot-bytes");
+        assert!(!is_orphaned_temp_upload(&path, true));
 
         drop(temp_guard);
         assert!(!path.exists());
+        assert!(is_orphaned_temp_upload(&path, false));
+        assert!(!is_orphaned_temp_upload(
+            Path::new(r"D:\Courses\lecture.zip"),
+            false
+        ));
+        let t0 = Instant::now();
+        assert!(!should_log_stall(t0, None, t0 + Duration::from_secs(29)));
+        assert!(should_log_stall(t0, None, t0 + Duration::from_secs(30)));
+        assert!(!should_log_stall(
+            t0,
+            Some(t0 + Duration::from_secs(30)),
+            t0 + Duration::from_secs(45)
+        ));
+        assert!(should_log_stall(
+            t0,
+            Some(t0 + Duration::from_secs(30)),
+            t0 + Duration::from_secs(60)
+        ));
     }
 
     #[test]

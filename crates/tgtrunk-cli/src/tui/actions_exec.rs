@@ -351,7 +351,9 @@ pub async fn dispatch_action(
         Action::ToggleExtraPref(key) => match key {
             "metered" => state.extra_prefs.pause_on_metered = !state.extra_prefs.pause_on_metered,
             "notify_done" => {
-                state.extra_prefs.notify_on_complete = !state.extra_prefs.notify_on_complete;
+                let next = state.extra_prefs.desktop_notify_mode.cycle();
+                state.extra_prefs.desktop_notify_mode = next;
+                state.extra_prefs.notify_on_complete = next.is_enabled();
             }
             "warn_2gb" => state.extra_prefs.warn_over_2gb = !state.extra_prefs.warn_over_2gb,
             "animations" => {

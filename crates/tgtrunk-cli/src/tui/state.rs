@@ -148,6 +148,7 @@ pub enum ConnectionStatus {
 pub struct ExtraUiPrefs {
     pub pause_on_metered: bool,
     pub notify_on_complete: bool,
+    pub desktop_notify_mode: super::notifier::DesktopNotifyMode,
     pub warn_over_2gb: bool,
     pub smooth_animations: bool,
     pub default_sync_mode: SyncMode,
@@ -160,6 +161,7 @@ impl Default for ExtraUiPrefs {
         Self {
             pause_on_metered: false,
             notify_on_complete: true,
+            desktop_notify_mode: super::notifier::DesktopNotifyMode::Silent,
             warn_over_2gb: true,
             smooth_animations: true,
             default_sync_mode: SyncMode::Mirror,

@@ -57,11 +57,15 @@ pub fn render_general(
     );
 
     let b2 = MacCard::render(f, cards[2], Some("NOTIFICATIONS"), t);
+    let notify_lbl = format!(
+        "Desktop notifications: {}",
+        s.extra_prefs.desktop_notify_mode.label()
+    );
     toggle_row(
         f,
         Rect::new(b2.x, b2.y, b2.width, 1),
-        "Show toast when sync completes",
-        s.extra_prefs.notify_on_complete,
+        &notify_lbl,
+        s.extra_prefs.desktop_notify_mode.is_enabled(),
         SettingsHitTarget::ToggleNotifyDone,
         hits,
         t,

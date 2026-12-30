@@ -25,6 +25,7 @@ use super::modal_host::ModalKind;
 use super::state::{AppState, ConnectionStatus, FileRow, FileStatusKind};
 use super::text_fit::{display_width, truncate_end, truncate_filename};
 use super::theme::ThemeTokens;
+use super::transfers::TransferDirection;
 use super::widgets::pluralize;
 use super::workspace::{WorkspaceOverlay, WorkspaceScope, WorkspaceState, leaf_folder_name};
 use super::workspace_overlays;
@@ -1035,12 +1036,33 @@ fn render_footer(
     let snap = super::transfers::compute_sync_progress(&state.bindings, &state.transfers);
     let (status_lbl, s_color) = match state.connection_status() {
         ConnectionStatus::Connecting => ("Connecting…".to_owned(), t.muted),
-        ConnectionStatus::Syncing { .. } => match (snap.overall_pct, snap.pending_count) {
-            (Some(pct), p) if p > 0 => (format!("Syncing {pct}% · {p} left"), t.accent),
-            (Some(pct), _) => (format!("Syncing {pct}%"), t.accent),
-            (None, p) if p > 0 => (format!("Syncing · {p} left"), t.accent),
-            _ => ("Syncing".to_owned(), t.accent),
-        },
+        ConnectionStatus::Syncing { .. } => {
+            let dir_suffix = if snap.has_downloading {
+                let in_prog = state.transfers.in_progress_items();
+                let ups = in_prog
+                    .iter()
+                    .filter(|i| i.direction == TransferDirection::Upload)
+                    .count();
+                let dns = in_prog
+                    .iter()
+                    .filter(|i| i.direction == TransferDirection::Download)
+                    .count();
+                if ups > 0 {
+                    format!(" · ↑ {ups}  ↓ {dns}")
+                } else {
+                    format!(" · ↓ {dns}")
+                }
+            } else {
+                String::new()
+            };
+            let lbl = match (snap.overall_pct, snap.pending_count) {
+                (Some(pct), p) if p > 0 => format!("Syncing {pct}%{dir_suffix} · {p} left"),
+                (Some(pct), _) => format!("Syncing {pct}%{dir_suffix}"),
+                (None, p) if p > 0 => format!("Syncing{dir_suffix} · {p} left"),
+                _ => format!("Syncing{dir_suffix}"),
+            };
+            (lbl, t.accent)
+        }
         ConnectionStatus::Synced => ("Synced".to_owned(), t.ok),
         ConnectionStatus::Offline { .. } => ("Offline".to_owned(), t.warn),
     };

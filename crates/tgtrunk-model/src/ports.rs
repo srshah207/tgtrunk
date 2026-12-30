@@ -95,6 +95,17 @@ pub trait Transport: Send + Sync {
         file_id: Option<i32>,
         progress: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<PathBuf, TgTrunkError>;
+    /// Cancellable variant used by the download pipeline for live Pause/Cancel; defaults to blocking call.
+    async fn download_to_staging_cancellable(
+        &self,
+        remote_file_id: &str,
+        file_id: Option<i32>,
+        progress: Option<mpsc::Sender<TransferProgress>>,
+        _cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<PathBuf, TgTrunkError> {
+        self.download_to_staging(remote_file_id, file_id, progress)
+            .await
+    }
     /// Deletes a staged cache copy; adapters must refuse paths outside their staging directory.
     async fn remove_staged_file(&self, staged_path: &Path) -> Result<(), TgTrunkError>;
     async fn delete_messages(

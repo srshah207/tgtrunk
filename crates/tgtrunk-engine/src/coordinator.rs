@@ -1046,6 +1046,25 @@ where
             .map_or_default(|rt| rt.engine.list_blocked_delete_paths())
     }
 
+    /// Returns cached remote `LoroTree` files for one binding without network I/O.
+    pub fn list_remote_files(&self, binding_id: BindingId) -> Vec<FileEntry> {
+        let Ok(Some(binding)) = self.workspace_store.get_binding(binding_id) else {
+            return Vec::new();
+        };
+        let Ok(channels) = self.lock_channels() else {
+            return Vec::new();
+        };
+        let Some(session) = channels.get(&binding.channel_id) else {
+            return Vec::new();
+        };
+        let Ok(snap) = session.meta.to_tree_snapshot() else {
+            return Vec::new();
+        };
+        SubtreeFilter::new(binding.remote_prefix)
+            .filter_snapshot(&snap)
+            .files
+    }
+
     pub async fn account_info(&self) -> Result<AccountInfo, TgTrunkError> {
         self.transport.account_info().await
     }

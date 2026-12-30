@@ -190,6 +190,15 @@ pub fn apply_runtime_msg(
                 .workspace
                 .toasts
                 .push(m.clone(), ToastTone::Ok, Instant::now());
+            #[cfg(not(test))]
+            if state.extra_prefs.notify_on_complete {
+                use super::notifier::NotifierPort as _;
+                let _ = super::notifier::NativeNotifier.notify(
+                    "TgTrunk",
+                    &m,
+                    state.extra_prefs.desktop_notify_mode,
+                );
+            }
             state.record_notice(m, now_unix());
             ctx.schedule_reload();
         }
@@ -200,6 +209,15 @@ pub fn apply_runtime_msg(
                 .workspace
                 .toasts
                 .push(m.clone(), ToastTone::Error, Instant::now());
+            #[cfg(not(test))]
+            {
+                use super::notifier::NotifierPort as _;
+                let _ = super::notifier::NativeNotifier.notify(
+                    "TgTrunk — Attention needed",
+                    &m,
+                    state.extra_prefs.desktop_notify_mode,
+                );
+            }
             state.record_warning(m, now_unix());
             ctx.schedule_reload();
         }

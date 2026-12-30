@@ -24,8 +24,8 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::concurrency::{
-    DEFAULT_PARALLEL_TRANSFERS, MAX_PARALLEL_TRANSFERS, PipelineLimiters, ResumeReservationGuard,
-    normalized_local_path_key, pending_bytes_by_path,
+    DEFAULT_PARALLEL_TRANSFERS, PipelineLimiters, ResumeReservationGuard,
+    TransferConcurrencyLimiter, normalized_local_path_key, pending_bytes_by_path,
 };
 use crate::snapshot_protocol::{
     classify_snapshot_message, hash_version_vector, plan_recovery_messages,
@@ -863,7 +863,7 @@ where
         let Some(mut active) = self.load_active_context()? else {
             return Ok(SyncSummary::default());
         };
-        tracing::info!(channel = active.channel_id.get(), "sync stage: start");
+        tracing::info!(prefix = ?self.remote_prefix.prefix, "sync stage: start");
         let mut summary = SyncSummary::default();
         self.sync_in_flight.store(true, Ordering::SeqCst);
         self.emit(SyncEvent::Started);
@@ -1020,21 +1020,21 @@ where
             &mut summary,
         )
         .await?;
-        let _channel_guard = self.channel_runtime.replay_lock.lock().await;
-        self.execute_conflicts(
-            active.channel_id,
-            active.state.device_id,
-            buckets.conflicts,
-            &remote_by_path,
-            &mut commits,
-            &mut summary,
-        )
-        .await?;
-        self.execute_deletes(buckets.deletes, &mut commits, &mut summary)?;
-
-        self.record_blocked_deletes(plan.blocked_deletes, synced.len(), &mut summary)?;
-        // Refresh shared snapshot hint in one lock acquisition so sibling flushes never go stale.
         {
+            let _channel_guard = self.channel_runtime.replay_lock.lock().await;
+            self.execute_conflicts(
+                active.channel_id,
+                active.state.device_id,
+                buckets.conflicts,
+                &remote_by_path,
+                &mut commits,
+                &mut summary,
+            )
+            .await?;
+            self.execute_deletes(buckets.deletes, &mut commits, &mut summary)?;
+
+            self.record_blocked_deletes(plan.blocked_deletes, synced.len(), &mut summary)?;
+            // Refresh shared snapshot hint in one lock acquisition so sibling flushes never go stale.
             let rt = self.channel_runtime.lock_state()?;
             if let Some(cached) = rt.cached_snapshot.as_ref() {
                 prepared.pinned_msg_id = Some(cached.msg_id);
@@ -1042,6 +1042,7 @@ where
                 prepared.replayed_high_water = rt.replayed_high_water;
             }
         }
+        // WHY: release `replay_lock` BEFORE network delta/checkpoint uploads so siblings can sync immediately.
         self.flush_if_needed(&mut active, &mut prepared, &commits, &mut summary)
             .await?;
         Ok(summary)
@@ -1121,6 +1122,8 @@ where
         // Disarm only once deletes begin so earlier failures never silently lose confirmations.
         restore_guard.blocked = None;
         self.execute_deletes(matched_deletes, &mut commits, &mut summary)?;
+        // INVARIANT: release `replay_lock` before `flush_if_needed` (which locks briefly to export delta).
+        drop(_channel_guard);
         self.flush_if_needed(&mut active, &mut prepared, &commits, &mut summary)
             .await?;
         Ok(summary)
@@ -1378,6 +1381,7 @@ where
         }))
     }
 
+    /// Flushes unsent metadata/superseded deletes. INVARIANT: caller must NOT hold `replay_lock`.
     async fn flush_if_needed(
         &self,
         active: &mut ActiveContext,
@@ -2445,42 +2449,16 @@ where
 
         let mut join_set = JoinSet::new();
         for item in pending {
-            while join_set.len() >= MAX_PARALLEL_TRANSFERS {
-                if let Some(joined) = join_set.join_next().await {
-                    let (done, result) = joined.map_err(|err| {
-                        TgTrunkError::Transport(format!("download task panicked: {err}"))
-                    })?;
-                    self.commit_download_result(done, result, summary)?;
-                }
-            }
-            let transport = Arc::clone(&self.transport);
-            let fs_adapter = Arc::clone(&self.fs);
-            let events = self.events.clone();
-            let event_sink = self.event_sink.clone();
-            let active_transfers = Arc::clone(&self.active_transfers);
-            let transfer_limiter = Arc::clone(&self.pipeline.upload);
+            let engine = self.clone();
+            let mut cmd_rx = self.register_transfer_control(
+                &item.remote_entry.rel_path,
+                item.remote_entry.size,
+                item.remote_entry.mtime,
+            );
             join_set.spawn(async move {
-                emit_to(
-                    &events,
-                    event_sink.as_deref(),
-                    SyncEvent::WaitingForSlot {
-                        rel_path: item.remote_entry.rel_path.clone(),
-                        total: item.remote_entry.size,
-                        direction: TransferDirection::Download,
-                    },
-                );
-                let _permit = transfer_limiter.acquire().await;
-                let _transfer_guard = ActiveTransferGuard::enter(&active_transfers);
-                let res = download_commit_and_cleanup(
-                    transport,
-                    fs_adapter,
-                    events,
-                    event_sink,
-                    item.remote_entry.rel_path.clone(),
-                    item.remote_file_id.clone(),
-                    item.sha256.clone(),
-                )
-                .await;
+                let rel_key = item.remote_entry.rel_path.clone();
+                let res = engine.run_download_item(&item, &mut cmd_rx).await;
+                engine.unregister_transfer_control(&rel_key);
                 (item, res)
             });
         }
@@ -2488,9 +2466,72 @@ where
         while let Some(joined) = join_set.join_next().await {
             let (done, result) = joined
                 .map_err(|err| TgTrunkError::Transport(format!("download task panicked: {err}")))?;
-            self.commit_download_result(done, result, summary)?;
+            match result {
+                Err(TgTrunkError::Cancelled) => {
+                    tracing::info!(
+                        rel_path = %done.remote_entry.rel_path,
+                        "sync stage: download_cancelled"
+                    );
+                }
+                other => self.commit_download_result(done, other, summary)?,
+            }
         }
         Ok(())
+    }
+
+    async fn run_download_item(
+        &self,
+        item: &PendingDownload,
+        cmd_rx: &mut watch::Receiver<TransferCommand>,
+    ) -> Result<(u64, i64), TgTrunkError> {
+        let rel_path = &item.remote_entry.rel_path;
+        emit_to(
+            &self.events,
+            self.event_sink.as_deref(),
+            SyncEvent::WaitingForSlot {
+                rel_path: rel_path.clone(),
+                total: item.remote_entry.size,
+                direction: TransferDirection::Download,
+            },
+        );
+        // Downloads take priority on the next free transfer slot without starving active uploads.
+        let _permit = self.pipeline.upload.acquire_priority().await;
+        let _transfer_guard = ActiveTransferGuard::enter(&self.active_transfers);
+
+        loop {
+            if wait_if_paused(cmd_rx).await == TransferCommand::Cancel {
+                return Err(TgTrunkError::Cancelled);
+            }
+            let (abort_tx, abort_rx) = watch::channel(false);
+            self.replace_abort_tx(rel_path, abort_tx);
+            tracing::info!(
+                rel_path = %rel_path,
+                size = item.remote_entry.size,
+                "sync stage: download_enter"
+            );
+            let res = download_commit_and_cleanup_cancellable(
+                Arc::clone(&self.transport),
+                Arc::clone(&self.fs),
+                self.events.clone(),
+                self.event_sink.clone(),
+                rel_path.clone(),
+                item.remote_file_id.clone(),
+                item.sha256.clone(),
+                Some(Arc::clone(&self.pipeline.hash)),
+                Some(abort_rx),
+            )
+            .await;
+            match res {
+                Err(TgTrunkError::Cancelled) => match *cmd_rx.borrow() {
+                    TransferCommand::Pause | TransferCommand::Run => continue,
+                    TransferCommand::Cancel => return Err(TgTrunkError::Cancelled),
+                },
+                other => {
+                    tracing::info!(rel_path = %rel_path, ok = other.is_ok(), "sync stage: download_done");
+                    return other;
+                }
+            }
+        }
     }
 
     fn commit_download_result(
@@ -2864,8 +2905,14 @@ where
                 self.local_store.clear_pending_meta()?;
                 self.set_meta_unsent(false)?;
             } else {
-                let base_vv = state.last_loro_vv.as_deref().unwrap_or(pre_mutation_vv);
-                let delta_bytes = self.meta.export_delta_since(base_vv)?;
+                let (delta_bytes, pre_upload_vv) = {
+                    let _channel_guard = self.channel_runtime.replay_lock.lock().await;
+                    let base_vv = state.last_loro_vv.as_deref().unwrap_or(pre_mutation_vv);
+                    (
+                        self.meta.export_delta_since(base_vv)?,
+                        self.meta.version_vector(),
+                    )
+                };
                 if !delta_bytes.is_empty() {
                     let device_hex = state.device_id.to_string();
                     let delta_name = format!(
@@ -2885,7 +2932,7 @@ where
                     self.record_self_msg_id(delta_msg.msg_id)?;
                 }
                 // Commit delta baseline and clear pending_meta before compacting so a checkpoint error never re-uploads delta.
-                state.last_loro_vv = Some(self.meta.version_vector());
+                state.last_loro_vv = Some(pre_upload_vv);
                 self.local_store.save_app_state(state)?;
                 self.local_store.clear_pending_meta()?;
                 self.set_meta_unsent(false)?;
@@ -3177,16 +3224,47 @@ async fn download_commit_and_cleanup<T: Transport, F: FileSystem + 'static>(
     remote_file_id: Option<String>,
     expected_sha256: Sha256Hex,
 ) -> Result<(u64, i64), TgTrunkError> {
+    download_commit_and_cleanup_cancellable(
+        transport,
+        fs_adapter,
+        events,
+        event_sink,
+        rel_path,
+        remote_file_id,
+        expected_sha256,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_commit_and_cleanup_cancellable<T: Transport, F: FileSystem + 'static>(
+    transport: Arc<T>,
+    fs_adapter: Arc<F>,
+    events: broadcast::Sender<SyncEvent>,
+    event_sink: Option<EventSink>,
+    rel_path: RelPath,
+    remote_file_id: Option<String>,
+    expected_sha256: Sha256Hex,
+    verify_limiter: Option<Arc<TransferConcurrencyLimiter>>,
+    cancel: Option<watch::Receiver<bool>>,
+) -> Result<(u64, i64), TgTrunkError> {
     let remote_file_id = remote_file_id.ok_or_else(|| {
         TgTrunkError::Transport(format!("missing remote_file_id for '{rel_path}'"))
     })?;
     let (progress_tx, progress_handle) =
         spawn_progress_forwarder(events, event_sink, rel_path.clone());
     let staged_res = transport
-        .download_to_staging(&remote_file_id, None, Some(progress_tx))
+        .download_to_staging_cancellable(&remote_file_id, None, Some(progress_tx), cancel)
         .await;
     let _ = progress_handle.await;
     let staged_path = staged_res?;
+    let _verify_permit = match verify_limiter.as_deref() {
+        Some(lim) => Some(lim.acquire().await),
+        None => None,
+    };
+    tracing::info!(rel_path = %rel_path, "sync stage: verify_start");
     let staged_for_commit = staged_path.clone();
     let rel_for_commit = rel_path.clone();
     let fs_for_commit = Arc::clone(&fs_adapter);
@@ -3196,6 +3274,7 @@ async fn download_commit_and_cleanup<T: Transport, F: FileSystem + 'static>(
     .await
     .map_err(|err| TgTrunkError::Filesystem(format!("commit task panicked: {err}")))
     .and_then(|res| res);
+    tracing::info!(rel_path = %rel_path, ok = commit_res.is_ok(), "sync stage: verify_done");
 
     // Always delete the staged copy even if commit_staged_file failed to prevent cache leaks.
     let remove_res = transport.remove_staged_file(&staged_path).await;

@@ -2576,3 +2576,446 @@ async fn evicted_ondemand_files_download_when_switched_to_mirror_with_keep_remot
         b"cloud-backup"
     );
 }
+
+#[tokio::test]
+async fn sibling_binding_starts_sync_while_delta_upload_is_in_flight() {
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tgtrunk_model::{AccountInfo, ChannelId, ChannelSummary, MessageId, RemoteMessage};
+
+    struct BlockingDeltaTransport {
+        inner: FakeTransport,
+        block_delta: AtomicBool,
+        delta_entered: tokio::sync::Notify,
+        delta_release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl Transport for BlockingDeltaTransport {
+        async fn auth_login(&self) -> Result<(), TgTrunkError> {
+            self.inner.auth_login().await
+        }
+        async fn list_channels(&self) -> Result<Vec<ChannelSummary>, TgTrunkError> {
+            self.inner.list_channels().await
+        }
+        async fn create_private_channel(
+            &self,
+            title: &str,
+        ) -> Result<ChannelSummary, TgTrunkError> {
+            self.inner.create_private_channel(title).await
+        }
+        async fn get_pinned_message(
+            &self,
+            channel_id: ChannelId,
+        ) -> Result<Option<RemoteMessage>, TgTrunkError> {
+            self.inner.get_pinned_message(channel_id).await
+        }
+        async fn list_messages_after(
+            &self,
+            channel_id: ChannelId,
+            after_msg_id: MessageId,
+        ) -> Result<Vec<RemoteMessage>, TgTrunkError> {
+            self.inner
+                .list_messages_after(channel_id, after_msg_id)
+                .await
+        }
+        async fn upload_document(
+            &self,
+            channel_id: ChannelId,
+            path: &Path,
+            file_name: &str,
+            caption: &str,
+            progress: Option<tokio::sync::mpsc::Sender<tgtrunk_model::TransferProgress>>,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            self.inner
+                .upload_document(channel_id, path, file_name, caption, progress)
+                .await
+        }
+        async fn upload_bytes(
+            &self,
+            channel_id: ChannelId,
+            bytes: &[u8],
+            file_name: &str,
+            caption: &str,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            if file_name.starts_with("delta-") && self.block_delta.swap(false, Ordering::AcqRel) {
+                self.delta_entered.notify_waiters();
+                self.delta_release.notified().await;
+            }
+            self.inner
+                .upload_bytes(channel_id, bytes, file_name, caption)
+                .await
+        }
+        async fn edit_message_media_bytes(
+            &self,
+            channel_id: ChannelId,
+            msg_id: MessageId,
+            bytes: &[u8],
+            file_name: &str,
+            caption: &str,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            self.inner
+                .edit_message_media_bytes(channel_id, msg_id, bytes, file_name, caption)
+                .await
+        }
+        async fn download_to_staging(
+            &self,
+            remote_file_id: &str,
+            file_id: Option<i32>,
+            progress: Option<tokio::sync::mpsc::Sender<tgtrunk_model::TransferProgress>>,
+        ) -> Result<std::path::PathBuf, TgTrunkError> {
+            self.inner
+                .download_to_staging(remote_file_id, file_id, progress)
+                .await
+        }
+        async fn remove_staged_file(&self, path: &Path) -> Result<(), TgTrunkError> {
+            self.inner.remove_staged_file(path).await
+        }
+        async fn pin_message(
+            &self,
+            channel_id: ChannelId,
+            msg_id: MessageId,
+        ) -> Result<(), TgTrunkError> {
+            self.inner.pin_message(channel_id, msg_id).await
+        }
+        async fn delete_messages(
+            &self,
+            channel_id: ChannelId,
+            msg_ids: &[MessageId],
+        ) -> Result<(), TgTrunkError> {
+            self.inner.delete_messages(channel_id, msg_ids).await
+        }
+        async fn is_premium(&self) -> Result<bool, TgTrunkError> {
+            self.inner.is_premium().await
+        }
+        async fn account_info(&self) -> Result<AccountInfo, TgTrunkError> {
+            self.inner.account_info().await
+        }
+        async fn log_out(&self) -> Result<(), TgTrunkError> {
+            self.inner.log_out().await
+        }
+        fn subscribe_updates(&self) -> tokio::sync::broadcast::Receiver<RemoteUpdate> {
+            self.inner.subscribe_updates()
+        }
+    }
+
+    let clock = Arc::new(FakeClock::new(1_766_807_000));
+    let transport = Arc::new(BlockingDeltaTransport {
+        inner: FakeTransport::new((*clock).clone()),
+        block_delta: AtomicBool::new(false),
+        delta_entered: tokio::sync::Notify::new(),
+        delta_release: tokio::sync::Notify::new(),
+    });
+    let ch = transport
+        .create_private_channel("NonBlockingDelta")
+        .await
+        .expect("channel");
+    let root_a = TempDir::new().expect("a");
+    let root_b = TempDir::new().expect("b");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let next_peer = Arc::new(std::sync::atomic::AtomicU64::new(970));
+    let coord = Arc::new(MultiBindingCoordinator::new(
+        Arc::clone(&transport),
+        store,
+        clock,
+        local_fs_for,
+        move || {
+            let p = next_peer.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Arc::new(LoroMetadataStore::new(p)?) as Arc<dyn MetadataStore>)
+        },
+        fast_config(),
+    ));
+    let ba = coord
+        .add_binding(
+            root_a.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Alpha")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("ba");
+    let bb = coord
+        .add_binding(
+            root_b.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Beta")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("bb");
+    write_file(root_a.path(), "seed.bin", b"seed");
+    let _ = coord.sync_binding(ba.binding_id).await.expect("seed sync");
+
+    // Second upload triggers delta flush; block it and verify sibling Beta still syncs immediately.
+    write_file(root_a.path(), "second.bin", b"second");
+    transport.block_delta.store(true, Ordering::Release);
+    let coord_a = Arc::clone(&coord);
+    let task_a = tokio::spawn(async move { coord_a.sync_binding(ba.binding_id).await });
+    tokio::time::timeout(Duration::from_secs(2), transport.delta_entered.notified())
+        .await
+        .expect("delta upload must start");
+
+    let beta_res = tokio::time::timeout(Duration::from_secs(2), coord.sync_binding(bb.binding_id))
+        .await
+        .expect("sibling binding must NOT block behind delta upload holding replay_lock");
+    assert!(beta_res.is_ok());
+    transport.delta_release.notify_waiters();
+    assert!(task_a.await.expect("join").is_ok());
+}
+
+#[tokio::test]
+async fn list_remote_files_preserves_evicted_file_after_ondemand_to_mirror_switch() {
+    let clock = Arc::new(FakeClock::new(1_766_807_500));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("KeepVisibleOnSwitch")
+        .await
+        .expect("channel");
+    let root = TempDir::new().expect("root");
+    write_file(root.path(), "amazon.zip", b"course-bytes");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let coord = build_coordinator(Arc::clone(&transport), Arc::clone(&store), clock, 975);
+    let b = coord
+        .add_binding(
+            root.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Amazon_SDE")),
+            SyncMode::OnDemand,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add");
+    let _ = coord.sync_binding(b.binding_id).await.expect("sync");
+    let _ = coord
+        .evict_binding_local_files(b.binding_id, &std::collections::HashSet::new())
+        .expect("evict");
+    let _ = coord
+        .update_binding(tgtrunk_model::BindingUpdate {
+            binding_id: b.binding_id,
+            sync_mode: SyncMode::Mirror,
+            delete_policy: DeletePolicy::KeepRemote,
+            remote_prefix: Some(rel("Amazon_SDE")),
+            evict_synced_local_now: false,
+        })
+        .await
+        .expect("switch");
+
+    let remote = coord.list_remote_files(b.binding_id);
+    assert_eq!(remote.len(), 1);
+    assert_eq!(remote[0].rel_path, rel("amazon.zip"));
+}
+
+#[tokio::test]
+async fn download_pipeline_supports_cancel_via_cancellable_transport() {
+    use async_trait::async_trait;
+    use tgtrunk_model::{
+        AccountInfo, ChannelId, ChannelSummary, MessageId, RemoteMessage, TransferProgress,
+    };
+
+    struct CancelDownloadTransport {
+        inner: FakeTransport,
+        entered: tokio::sync::Notify,
+        cancelled: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Transport for CancelDownloadTransport {
+        async fn auth_login(&self) -> Result<(), TgTrunkError> {
+            self.inner.auth_login().await
+        }
+        async fn list_channels(&self) -> Result<Vec<ChannelSummary>, TgTrunkError> {
+            self.inner.list_channels().await
+        }
+        async fn create_private_channel(
+            &self,
+            title: &str,
+        ) -> Result<ChannelSummary, TgTrunkError> {
+            self.inner.create_private_channel(title).await
+        }
+        async fn get_pinned_message(
+            &self,
+            channel_id: ChannelId,
+        ) -> Result<Option<RemoteMessage>, TgTrunkError> {
+            self.inner.get_pinned_message(channel_id).await
+        }
+        async fn list_messages_after(
+            &self,
+            channel_id: ChannelId,
+            after_msg_id: MessageId,
+        ) -> Result<Vec<RemoteMessage>, TgTrunkError> {
+            self.inner
+                .list_messages_after(channel_id, after_msg_id)
+                .await
+        }
+        async fn upload_document(
+            &self,
+            channel_id: ChannelId,
+            path: &Path,
+            file_name: &str,
+            caption: &str,
+            progress: Option<mpsc::Sender<TransferProgress>>,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            self.inner
+                .upload_document(channel_id, path, file_name, caption, progress)
+                .await
+        }
+        async fn upload_bytes(
+            &self,
+            channel_id: ChannelId,
+            bytes: &[u8],
+            file_name: &str,
+            caption: &str,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            self.inner
+                .upload_bytes(channel_id, bytes, file_name, caption)
+                .await
+        }
+        async fn edit_message_media_bytes(
+            &self,
+            channel_id: ChannelId,
+            msg_id: MessageId,
+            bytes: &[u8],
+            file_name: &str,
+            caption: &str,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            self.inner
+                .edit_message_media_bytes(channel_id, msg_id, bytes, file_name, caption)
+                .await
+        }
+        async fn download_to_staging(
+            &self,
+            remote_file_id: &str,
+            file_id: Option<i32>,
+            progress: Option<mpsc::Sender<TransferProgress>>,
+        ) -> Result<PathBuf, TgTrunkError> {
+            self.inner
+                .download_to_staging(remote_file_id, file_id, progress)
+                .await
+        }
+        async fn download_to_staging_cancellable(
+            &self,
+            remote_file_id: &str,
+            _file_id: Option<i32>,
+            _progress: Option<mpsc::Sender<TransferProgress>>,
+            cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        ) -> Result<PathBuf, TgTrunkError> {
+            self.entered.notify_waiters();
+            if let Some(mut rx) = cancel {
+                while !*rx.borrow_and_update() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+            self.cancelled
+                .lock()
+                .expect("lock")
+                .push(remote_file_id.to_owned());
+            Err(TgTrunkError::Cancelled)
+        }
+        async fn remove_staged_file(&self, staged_path: &Path) -> Result<(), TgTrunkError> {
+            self.inner.remove_staged_file(staged_path).await
+        }
+        async fn delete_messages(
+            &self,
+            channel_id: ChannelId,
+            msg_ids: &[MessageId],
+        ) -> Result<(), TgTrunkError> {
+            self.inner.delete_messages(channel_id, msg_ids).await
+        }
+        async fn pin_message(
+            &self,
+            channel_id: ChannelId,
+            msg_id: MessageId,
+        ) -> Result<(), TgTrunkError> {
+            self.inner.pin_message(channel_id, msg_id).await
+        }
+        async fn is_premium(&self) -> Result<bool, TgTrunkError> {
+            self.inner.is_premium().await
+        }
+        async fn account_info(&self) -> Result<AccountInfo, TgTrunkError> {
+            self.inner.account_info().await
+        }
+        async fn log_out(&self) -> Result<(), TgTrunkError> {
+            self.inner.log_out().await
+        }
+        fn subscribe_updates(&self) -> tokio::sync::broadcast::Receiver<RemoteUpdate> {
+            self.inner.subscribe_updates()
+        }
+    }
+
+    let clock = Arc::new(FakeClock::new(1_766_808_000));
+    let cancelled = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let transport = Arc::new(CancelDownloadTransport {
+        inner: FakeTransport::new((*clock).clone()),
+        entered: tokio::sync::Notify::new(),
+        cancelled: Arc::clone(&cancelled),
+    });
+    let ch = transport
+        .create_private_channel("CancelDownload")
+        .await
+        .expect("ch");
+    let root_a = TempDir::new().expect("a");
+    let root_b = TempDir::new().expect("b");
+    let store_a = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("dba"));
+    let peer_a = Arc::new(std::sync::atomic::AtomicU64::new(980));
+    let coord_a = MultiBindingCoordinator::new(
+        Arc::clone(&transport),
+        store_a,
+        Arc::clone(&clock),
+        local_fs_for,
+        move || {
+            let p = peer_a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Arc::new(LoroMetadataStore::new(p)?) as Arc<dyn MetadataStore>)
+        },
+        fast_config(),
+    );
+    let ba = coord_a
+        .add_binding(
+            root_a.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Shared")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("ba");
+    write_file(root_a.path(), "movie.bin", b"video-bytes");
+    let _ = coord_a.sync_binding(ba.binding_id).await.expect("upload");
+
+    let store_b = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("dbb"));
+    let next_peer = Arc::new(std::sync::atomic::AtomicU64::new(981));
+    let coord_b = Arc::new(MultiBindingCoordinator::new(
+        Arc::clone(&transport),
+        store_b,
+        clock,
+        local_fs_for,
+        move || {
+            let p = next_peer.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Arc::new(LoroMetadataStore::new(p)?) as Arc<dyn MetadataStore>)
+        },
+        fast_config(),
+    ));
+    let bb = coord_b
+        .add_binding(
+            root_b.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Shared")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("bb");
+    let c_task = Arc::clone(&coord_b);
+    let handle = tokio::spawn(async move { c_task.sync_binding(bb.binding_id).await });
+    tokio::time::timeout(Duration::from_secs(2), transport.entered.notified())
+        .await
+        .expect("download entered");
+    coord_b.cancel_transfer(bb.binding_id, &rel("movie.bin"));
+    let summary = handle.await.expect("join").expect("sync ok");
+    assert_eq!(summary.downloaded, 0);
+    assert_eq!(cancelled.lock().expect("lock").len(), 1);
+    assert!(!root_b.path().join("movie.bin").exists());
+}

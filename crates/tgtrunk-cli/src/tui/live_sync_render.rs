@@ -123,16 +123,27 @@ pub fn render(
             } else {
                 "Queued"
             };
-            let line = format!(
-                "  {}   {} · {state_lbl}",
+            let (dir_glyph, dir_fg) = if item.direction == TransferDirection::Upload {
+                ("↑", t.accent_hover)
+            } else {
+                ("↓", t.ok)
+            };
+            let rest = format!(
+                " {}   {} · {state_lbl}",
                 item.file_name,
                 HumanBytes(item.bytes_total)
             );
             f.render_widget(
-                Paragraph::new(Line::styled(
-                    truncate_end(&line, usize::from(cols[0].width)),
-                    Style::default().fg(t.sub).bg(t.card_bg),
-                )),
+                Paragraph::new(Line::from(vec![
+                    ratatui::text::Span::styled(
+                        format!("  {dir_glyph}"),
+                        Style::default().fg(dir_fg).bg(t.card_bg),
+                    ),
+                    ratatui::text::Span::styled(
+                        truncate_end(&rest, usize::from(cols[0].width.saturating_sub(3))),
+                        Style::default().fg(t.sub).bg(t.card_bg),
+                    ),
+                ])),
                 cols[0],
             );
             MacButton::render_frame(
@@ -265,23 +276,25 @@ fn render_kpi_row(f: &mut Frame<'_>, area: Rect, state: &AppState, t: &ThemeToke
         ConnectionStatus::Connecting => ("● Connecting…", t.muted),
         _ => ("● Connected", t.ok),
     };
-    let speed_sub = if snap.has_uploading {
-        "↑ Uploading to Telegram"
+    let (speed_sub, speed_fg) = if snap.has_uploading && snap.has_downloading {
+        ("↑↓ Syncing both ways", t.accent_hover)
+    } else if snap.has_uploading {
+        ("↑ Uploading to Telegram", t.accent_hover)
     } else if snap.has_downloading {
-        "↓ Downloading from Telegram"
+        ("↓ Downloading from Telegram", t.ok)
     } else if snap.has_hashing {
-        "Preparing files…"
+        ("Preparing files…", t.muted)
     } else if snap.pending_count > 0 || snap.any_in_flight {
-        "Queued for sync"
+        ("Queued for sync", t.muted)
     } else {
-        "Idle"
+        ("Idle", t.muted)
     };
     let cards = [
         (
             "TRANSFER SPEED",
             format_speed(snap.speed_bps),
             speed_sub.to_owned(),
-            t.accent_hover,
+            speed_fg,
         ),
         (
             "ACTIVE QUEUE",
@@ -360,22 +373,51 @@ fn render_progress_item(
         C::Length(cw),
     ])
     .split(rows[0]);
-    let glyph = if item.phase == TransferPhase::Paused {
-        "⏸"
-    } else if item.direction == TransferDirection::Upload {
-        "↑"
+    let (glyph, bar_color, route) = if item.direction == TransferDirection::Upload {
+        (
+            if item.phase == TransferPhase::Paused {
+                "⏸"
+            } else {
+                "↑"
+            },
+            Color::Rgb(0x00, 0x71, 0xE3),
+            format!("{} → # {}", item.folder_name, item.channel_title),
+        )
     } else {
-        "↓"
+        (
+            if item.phase == TransferPhase::Paused {
+                "⏸"
+            } else {
+                "↓"
+            },
+            t.ok,
+            format!("# {} → {}", item.channel_title, item.folder_name),
+        )
     };
-    let title_str = format!("{glyph} {}", item.file_name);
+    let glyph_fg = if item.phase == TransferPhase::Paused {
+        t.warn
+    } else if item.direction == TransferDirection::Upload {
+        t.accent_hover
+    } else {
+        t.ok
+    };
     f.render_widget(
-        Paragraph::new(Line::styled(
-            truncate_end(&title_str, usize::from(top[0].width)),
-            Style::default()
-                .fg(t.text)
-                .bg(t.card_bg)
-                .add_modifier(Modifier::BOLD),
-        )),
+        Paragraph::new(Line::from(vec![
+            ratatui::text::Span::styled(
+                format!("{glyph} "),
+                Style::default()
+                    .fg(glyph_fg)
+                    .bg(t.card_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            ratatui::text::Span::styled(
+                truncate_end(&item.file_name, usize::from(top[0].width.saturating_sub(2))),
+                Style::default()
+                    .fg(t.text)
+                    .bg(t.card_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])),
         top[0],
     );
     MacButton::render_frame(
@@ -404,11 +446,7 @@ fn render_progress_item(
     let gauge_row = Layout::horizontal([C::Length(2), C::Min(8), C::Length(6)]).split(rows[1]);
     let gauge = LineGauge::default()
         .ratio(item.ratio())
-        .filled_style(
-            Style::default()
-                .fg(Color::Rgb(0x00, 0x71, 0xE3))
-                .bg(t.card_bg),
-        )
+        .filled_style(Style::default().fg(bar_color).bg(t.card_bg))
         .unfilled_style(Style::default().fg(t.divider).bg(t.card_bg))
         .label("");
     f.render_widget(gauge, gauge_row[1]);
@@ -424,26 +462,24 @@ fn render_progress_item(
         gauge_row[2],
     );
 
-    let meta = if item.phase == TransferPhase::Uploading
-        && item.bytes_total > 0
-        && item.bytes_done >= item.bytes_total
-    {
+    let meta = if item.bytes_total > 0 && item.bytes_done >= item.bytes_total {
+        let waiting_lbl = if item.direction == TransferDirection::Upload {
+            "Finalizing on Telegram…"
+        } else {
+            "Verifying file…"
+        };
         format!(
-            "  {} / {} · Finalizing on Telegram… · {} → # {}",
+            "  {} / {} · {waiting_lbl} · {route}",
             HumanBytes(item.bytes_done),
             HumanBytes(item.bytes_total),
-            item.folder_name,
-            item.channel_title,
         )
     } else {
         format!(
-            "  {} / {} · {} · {} · {} → # {}",
+            "  {} / {} · {} · {} · {route}",
             HumanBytes(item.bytes_done),
             HumanBytes(item.bytes_total),
             format_speed(item.speed_bps),
             format_eta(item.eta_secs),
-            item.folder_name,
-            item.channel_title,
         )
     };
     f.render_widget(

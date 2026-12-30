@@ -221,6 +221,8 @@ fn load_cached_snapshot_inner(
         }
         let bs = ws.binding_store(bid);
         let synced = bs.list_synced_files().unwrap_or_default();
+        let remote_only = coordinator.map_or_else(Vec::new, |coord| coord.list_remote_files(bid));
+        let merged_remote = merge_synced_and_remote_files(synced, remote_only);
         let skipped = bs.list_os_skipped().unwrap_or_default();
         let dismissed = bs.list_local_dismissed().unwrap_or_default();
         let folder_name = leaf_folder_name(st.binding.local_root.as_deref());
@@ -244,7 +246,7 @@ fn load_cached_snapshot_inner(
                 let bytes_total = if direction == TransferDirection::Upload {
                     std::fs::metadata(&local_path).map_or(0, |m| m.len())
                 } else {
-                    synced
+                    merged_remote
                         .iter()
                         .find(|f| f.rel_path == job.rel_path)
                         .map_or(0, |f| f.size)
@@ -272,7 +274,7 @@ fn load_cached_snapshot_inner(
                 });
             }
         }
-        remote_files.insert(bid, synced);
+        remote_files.insert(bid, merged_remote);
         os_skipped.insert(bid, skipped);
         local_dismissed.insert(bid, dismissed);
         if scan_local_disk && let Some(root) = st.binding.local_root.as_deref() {
@@ -313,6 +315,22 @@ pub fn apply_cached_snapshot(snap: CachedSnapshot, state: &mut AppState, views: 
     state.sync_pending_local_transfers();
     views.folders.dismissed_counts = snap.dismissed_counts;
     views.activity.paused_delete_files = snap.paused_delete_files;
+}
+
+/// Merges local `synced_files` with live `LoroTree` entries so Cloud-only rows never vanish mid-switch.
+pub(super) fn merge_synced_and_remote_files(
+    mut synced: Vec<tgtrunk_model::FileEntry>,
+    remote: Vec<tgtrunk_model::FileEntry>,
+) -> Vec<tgtrunk_model::FileEntry> {
+    for rem in remote {
+        if !synced
+            .iter()
+            .any(|f| f.node_id == rem.node_id || f.rel_path == rem.rel_path)
+        {
+            synced.push(rem);
+        }
+    }
+    synced
 }
 
 pub fn load_statuses_from_store(ws: &SqliteWorkspaceStore) -> anyhow::Result<Vec<BindingStatus>> {

@@ -32,6 +32,7 @@ pub mod mac_sheet;
 pub mod mapping_conflict;
 mod messages;
 pub mod modal_host;
+pub mod notifier;
 pub mod onboarding;
 mod onboarding_port;
 mod onboarding_render;

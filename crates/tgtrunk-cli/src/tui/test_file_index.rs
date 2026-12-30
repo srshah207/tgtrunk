@@ -436,3 +436,71 @@ fn merged_file_index_and_folder_cards_show_real_local_counts_never_zero() {
     assert!(home.contains("53 items"), "{home}");
     assert!(!home.contains("...."), "{home}");
 }
+
+#[test]
+fn switching_to_mirror_keeps_remote_file_visible_as_queued_then_downloading() {
+    let bid = BindingId::new();
+    let cid = ChannelId::new(-1_006_062_023_612);
+    let bs = binding_status(
+        bid,
+        cid,
+        PathBuf::from(r"D:\Courses-Telegram\Amazon_SDE_Test_Series_GFG"),
+        SyncMode::Mirror,
+    );
+    let remote = vec![FileEntry {
+        node_id: NodeId::new(),
+        rel_path: RelPath::parse("amazon.zip").unwrap(),
+        name: "amazon.zip".to_owned(),
+        size: 1_000,
+        mtime: 1_700_000_000,
+        sha256: Sha256Hex::parse(&"a".repeat(64)).unwrap(),
+        msg_id: None,
+        remote_file_id: Some("rf1".to_owned()),
+        device_id: DeviceId::new(),
+    }];
+
+    // Even when synced_files was cleared on OnDemand -> Mirror switch, LoroTree remote row keeps it visible.
+    let merged = super::runtime::merge_synced_and_remote_files(Vec::new(), remote);
+    let rows = merge_binding_files(
+        &bs,
+        &[],
+        &merged,
+        &HashSet::new(),
+        &HashSet::new(),
+        &[],
+        HostOs::Windows,
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "amazon.zip");
+    assert_eq!(rows[0].status, super::state::FileStatusKind::Pending(0));
+
+    let dl = vec![ActiveTransfer {
+        id: ActiveTransfer::key(bid, "amazon.zip"),
+        binding_id: bid,
+        file_name: "amazon.zip".to_owned(),
+        local_path: PathBuf::new(),
+        folder_name: "Amazon_SDE_Test_Series_GFG".to_owned(),
+        channel_title: "Drive".to_owned(),
+        remote_subfolder: "/Amazon_SDE_Test_Series_GFG".to_owned(),
+        direction: TransferDirection::Download,
+        phase: TransferPhase::Downloading,
+        bytes_done: 500,
+        bytes_total: 1_000,
+        speed_bps: 500,
+        eta_secs: Some(1),
+        error_reason: None,
+    }];
+    let rows_dl = merge_binding_files(
+        &bs,
+        &[],
+        &merged,
+        &HashSet::new(),
+        &HashSet::new(),
+        &dl,
+        HostOs::Windows,
+    );
+    assert_eq!(
+        rows_dl[0].status,
+        super::state::FileStatusKind::Transferring(50)
+    );
+}
