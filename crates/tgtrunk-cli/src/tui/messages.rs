@@ -132,6 +132,7 @@ pub fn apply_runtime_msg(
         } => {
             state.file_index.set_local_scan(binding_id, entries);
             state.refresh_file_index_rows();
+            state.sync_pending_local_transfers();
         }
         RuntimeMsg::CacheSizeUpdated(bytes) => views.settings.tech.tdlib_cache_bytes = bytes,
         RuntimeMsg::AccountLoaded(info) => state.account_info = info,

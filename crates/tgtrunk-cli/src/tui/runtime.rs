@@ -310,6 +310,7 @@ pub fn apply_cached_snapshot(snap: CachedSnapshot, state: &mut AppState, views: 
         .transfers
         .reconcile_db_queue(snap.pending_queue_items, &in_flight);
     state.refresh_file_index_rows();
+    state.sync_pending_local_transfers();
     views.folders.dismissed_counts = snap.dismissed_counts;
     views.activity.paused_delete_files = snap.paused_delete_files;
 }

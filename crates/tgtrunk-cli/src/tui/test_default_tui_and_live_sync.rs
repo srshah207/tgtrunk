@@ -281,3 +281,193 @@ fn hashing_phase_streams_live_progress_before_tdlib_upload_begins() {
         "expected Preparing in FileTable:\n{table_txt}"
     );
 }
+
+#[test]
+fn hashing_100_to_uploading_0_switches_label_and_bytes_immediately() {
+    let t = graphite();
+    let (mut s, mut v, bid) = app_with_binding(1, true);
+    let base = Instant::now();
+    let total = 1_000 * 1_048_576_u64;
+    s.transfers.record_progress(
+        mk_transfer(
+            bid,
+            "lecture01.zip",
+            TransferPhase::Hashing,
+            total,
+            total,
+            0,
+            None,
+        ),
+        base,
+    );
+    s.transfers.record_progress(
+        mk_transfer(
+            bid,
+            "lecture01.zip",
+            TransferPhase::Uploading,
+            0,
+            total,
+            0,
+            None,
+        ),
+        base + Duration::from_millis(100),
+    );
+    v.workspace.scope = WorkspaceScope::LiveSync;
+    let live_txt = buf_text(&draw(120, 32, &s, &mut v, &t));
+    assert!(
+        live_txt.contains("↑ lecture01.zip")
+            && live_txt.contains("0%")
+            && !live_txt.contains("Preparing (hashing)"),
+        "expected upload handoff at 0% (not stuck on Preparing 100%):\n{live_txt}"
+    );
+}
+
+#[test]
+fn newly_added_unsynced_folder_appears_in_live_sync_queued_while_peer_uploads() {
+    let t = graphite();
+    let (mut s, mut v, busy_bid) = app_with_binding(1, true);
+    let cid = s.bindings[0].binding.channel_id;
+    let dsa_bid = BindingId::new();
+    let paused_bid = BindingId::new();
+    let now = Instant::now();
+    s.transfers.record_progress(
+        mk_transfer(
+            busy_bid,
+            "lecture01.zip",
+            TransferPhase::Uploading,
+            100 * 1_048_576,
+            1_000 * 1_048_576,
+            5 * 1_048_576,
+            Some(180),
+        ),
+        now,
+    );
+    let mut bindings = s.bindings.clone();
+    bindings.push(BindingStatus {
+        binding: SyncBinding {
+            binding_id: dsa_bid,
+            channel_id: cid,
+            local_root: Some(PathBuf::from(r"D:\Courses-Telegram\Udacity_DSA_v1.0.0")),
+            remote_prefix: Some(RelPath::parse("Udacity_DSA_v1.0.0").unwrap()),
+            sync_mode: SyncMode::Mirror,
+            delete_policy: DeletePolicy::KeepRemote,
+            paused: false,
+            created_at: 0,
+        },
+        channel_title: "Shubham-TelegramDrive".to_owned(),
+        checkpoint_msg_id: None,
+        pending_jobs: 0,
+        blocked_deletes: 0,
+        index_unavailable: false,
+        active_transfers: 0,
+        synced_count: 0,
+        sync_in_flight: false,
+    });
+    bindings.push(BindingStatus {
+        binding: SyncBinding {
+            binding_id: paused_bid,
+            channel_id: cid,
+            local_root: Some(PathBuf::from(r"D:\Courses-Telegram\Paused_Folder")),
+            remote_prefix: Some(RelPath::parse("Paused_Folder").unwrap()),
+            sync_mode: SyncMode::Mirror,
+            delete_policy: DeletePolicy::KeepRemote,
+            paused: true,
+            created_at: 0,
+        },
+        channel_title: "Shubham-TelegramDrive".to_owned(),
+        checkpoint_msg_id: None,
+        pending_jobs: 0,
+        blocked_deletes: 0,
+        index_unavailable: false,
+        active_transfers: 0,
+        synced_count: 0,
+        sync_in_flight: false,
+    });
+    let mut local_scans = std::collections::HashMap::new();
+    local_scans.insert(
+        dsa_bid,
+        vec![
+            (
+                RelPath::parse("Udacity_DSA_01.zip").unwrap(),
+                super::file_index::LocalFileMeta {
+                    size: 100 * 1_048_576,
+                    modified_at: 1_000,
+                    full_path: PathBuf::from(
+                        r"D:\Courses-Telegram\Udacity_DSA_v1.0.0\Udacity_DSA_01.zip",
+                    ),
+                },
+            ),
+            (
+                RelPath::parse("Udacity_DSA_02.zip").unwrap(),
+                super::file_index::LocalFileMeta {
+                    size: 50 * 1_048_576,
+                    modified_at: 1_000,
+                    full_path: PathBuf::from(
+                        r"D:\Courses-Telegram\Udacity_DSA_v1.0.0\Udacity_DSA_02.zip",
+                    ),
+                },
+            ),
+        ],
+    );
+    local_scans.insert(
+        paused_bid,
+        vec![(
+            RelPath::parse("paused.zip").unwrap(),
+            super::file_index::LocalFileMeta {
+                size: 10 * 1_048_576,
+                modified_at: 1_000,
+                full_path: PathBuf::from(r"D:\Courses-Telegram\Paused_Folder\paused.zip"),
+            },
+        )],
+    );
+    super::runtime::apply_cached_snapshot(
+        super::runtime::CachedSnapshot {
+            bindings,
+            remote_files: std::collections::HashMap::new(),
+            os_skipped: std::collections::HashMap::new(),
+            local_dismissed: std::collections::HashMap::new(),
+            local_scans,
+            pending_queue_items: Vec::new(),
+            dismissed_counts: std::collections::HashMap::new(),
+            paused_delete_files: std::collections::HashMap::new(),
+        },
+        &mut s,
+        &mut v,
+    );
+    v.workspace.scope = WorkspaceScope::LiveSync;
+    let txt = buf_text(&draw(120, 32, &s, &mut v, &t));
+    assert!(
+        txt.contains("QUEUED (2)")
+            && txt.contains("Udacity_DSA_01.zip")
+            && txt.contains("Udacity_DSA_02.zip")
+            && !txt.contains("paused.zip"),
+        "expected unsynced non-paused folder files queued immediately:\n{txt}"
+    );
+}
+
+#[test]
+fn fast_progress_ticks_still_compute_speed_and_eta() {
+    let (mut s, _, bid) = app_with_binding(1, true);
+    let base = Instant::now();
+    let total = 100 * 1_048_576_u64;
+    for step in 0..=4_u64 {
+        s.transfers.record_progress(
+            mk_transfer(
+                bid,
+                "lecture01.zip",
+                TransferPhase::Uploading,
+                step * 1_048_576,
+                total,
+                0,
+                None,
+            ),
+            base + Duration::from_millis(step * 20),
+        );
+    }
+    let active = &s.transfers.active[0];
+    assert!(
+        active.speed_bps > 0 && active.eta_secs.is_some(),
+        "ticks spaced 20ms apart must still accumulate dt>=50ms and compute speed (got {} bps)",
+        active.speed_bps
+    );
+}

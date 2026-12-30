@@ -462,3 +462,121 @@ fn home_plus_sync_is_apple_blue_even_on_ink_theme() {
     assert!(cell.modifier.contains(Modifier::BOLD));
     let _ = WorkspaceState::new;
 }
+
+#[test]
+fn technical_info_developer_mode_controls_parallel_transfers_default_two_clamped_one_to_four() {
+    let t = graphite();
+    let (mut s, v, _, _) = seeded_syncing_app();
+    assert!(!s.extra_prefs.developer_mode);
+    assert_eq!(s.extra_prefs.parallel_transfers, 2);
+
+    let mut hits = MacSettingsHits::default();
+    let mut term = Terminal::new(TestBackend::new(120, 30)).expect("term");
+    term.draw(|f| {
+        settings_macos::render(
+            f,
+            f.area(),
+            &s,
+            MacSettingsTab::TechnicalInfo,
+            &v.settings.tech,
+            &mut hits,
+            &t,
+        );
+    })
+    .expect("draw");
+    let txt = buf_text(term.backend().buffer());
+    assert!(
+        txt.contains("DEVELOPER")
+            && txt.contains("Developer mode")
+            && txt.contains("Parallel transfers")
+            && txt.contains("1–4")
+            && txt.contains('2'),
+        "{txt}"
+    );
+
+    // Clicking + while Developer mode is OFF does nothing.
+    let inc_r = hits
+        .rect_of(SettingsHitTarget::ParallelTransfersInc)
+        .expect("+ button");
+    let mut cur = MacSettingsTab::TechnicalInfo;
+    assert!(
+        settings_macos::handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: inc_r.x + 1,
+                row: inc_r.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &s,
+            &mut cur,
+            &hits,
+        )
+        .is_none()
+    );
+
+    // Toggle Developer mode ON, then verify inc/dec emit clamped 1..=4 actions.
+    let dev_r = hits
+        .rect_of(SettingsHitTarget::ToggleDeveloperMode)
+        .expect("dev toggle");
+    assert!(matches!(
+        settings_macos::handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: dev_r.x + 1,
+                row: dev_r.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &s,
+            &mut cur,
+            &hits,
+        ),
+        Some(Action::ToggleExtraPref("developer_mode"))
+    ));
+    s.extra_prefs.developer_mode = true;
+    term.draw(|f| {
+        settings_macos::render(
+            f,
+            f.area(),
+            &s,
+            MacSettingsTab::TechnicalInfo,
+            &v.settings.tech,
+            &mut hits,
+            &t,
+        );
+    })
+    .expect("draw dev on");
+    let inc_r = hits
+        .rect_of(SettingsHitTarget::ParallelTransfersInc)
+        .expect("+ button");
+    assert!(matches!(
+        settings_macos::handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: inc_r.x + 1,
+                row: inc_r.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &s,
+            &mut cur,
+            &hits,
+        ),
+        Some(Action::SetParallelTransfers(3))
+    ));
+    let dec_r = hits
+        .rect_of(SettingsHitTarget::ParallelTransfersDec)
+        .expect("- button");
+    assert!(matches!(
+        settings_macos::handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: dec_r.x + 1,
+                row: dec_r.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &s,
+            &mut cur,
+            &hits,
+        ),
+        Some(Action::SetParallelTransfers(1))
+    ));
+}

@@ -23,6 +23,9 @@ use tokio::task::JoinSet;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
+use crate::concurrency::{
+    DEFAULT_PARALLEL_TRANSFERS, MAX_PARALLEL_TRANSFERS, TransferConcurrencyLimiter,
+};
 use crate::snapshot_protocol::{
     classify_snapshot_message, hash_version_vector, plan_recovery_messages,
 };
@@ -67,8 +70,8 @@ impl Default for EngineConfig {
             bulk_flush_count: 25,
             remote_poll_interval: Duration::from_secs(60),
             full_hash_audit_interval: Duration::from_hours(6),
-            max_concurrent_uploads: 4,
-            max_concurrent_downloads: 4,
+            max_concurrent_uploads: DEFAULT_PARALLEL_TRANSFERS,
+            max_concurrent_downloads: DEFAULT_PARALLEL_TRANSFERS,
             max_concurrent_hashes: 4,
         }
     }
@@ -474,6 +477,7 @@ pub struct TgTrunkEngine<T, M, L, F, C> {
     binding_state: Arc<StdMutex<BindingRuntimeState>>,
     sync_in_flight: Arc<AtomicBool>,
     active_transfers: Arc<AtomicUsize>,
+    transfer_limiter: Arc<TransferConcurrencyLimiter>,
 }
 
 impl<T, M, L, F, C> Clone for TgTrunkEngine<T, M, L, F, C> {
@@ -494,6 +498,7 @@ impl<T, M, L, F, C> Clone for TgTrunkEngine<T, M, L, F, C> {
             binding_state: Arc::clone(&self.binding_state),
             sync_in_flight: Arc::clone(&self.sync_in_flight),
             active_transfers: Arc::clone(&self.active_transfers),
+            transfer_limiter: Arc::clone(&self.transfer_limiter),
         }
     }
 }
@@ -514,6 +519,9 @@ where
         clock: C,
         config: EngineConfig,
     ) -> Self {
+        let limiter = Arc::new(TransferConcurrencyLimiter::new(
+            config.max_concurrent_uploads,
+        ));
         Self::new_with_shared_channel(
             Arc::new(transport),
             Arc::new(meta),
@@ -524,6 +532,7 @@ where
             Arc::new(ChannelRuntime::new()),
             SubtreeFilter::default(),
             None,
+            limiter,
         )
     }
 
@@ -538,6 +547,7 @@ where
         channel_runtime: Arc<ChannelRuntime>,
         remote_prefix: SubtreeFilter,
         event_sink: Option<EventSink>,
+        transfer_limiter: Arc<TransferConcurrencyLimiter>,
     ) -> Self {
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let initial_policy = (config.sync_mode, config.delete_policy);
@@ -557,6 +567,7 @@ where
             binding_state: Arc::new(StdMutex::new(BindingRuntimeState::new())),
             sync_in_flight: Arc::new(AtomicBool::new(false)),
             active_transfers: Arc::new(AtomicUsize::new(0)),
+            transfer_limiter,
         }
     }
 
@@ -646,7 +657,6 @@ where
     /// Guard-blocked deletes are stored in memory and never executed automatically.
     pub async fn sync_once(&self) -> Result<SyncSummary, TgTrunkError> {
         let _guard = self.sync_lock.lock().await;
-        let _channel_guard = self.channel_runtime.replay_lock.lock().await;
         let Some(mut active) = self.load_active_context()? else {
             return Ok(SyncSummary::default());
         };
@@ -659,11 +669,16 @@ where
             sync_in_flight: &self.sync_in_flight,
         };
 
-        let Some(mut prepared) = self.prepare_remote_state(&mut active, &mut summary).await? else {
-            return Ok(summary);
+        // Hold `replay_lock` strictly for metadata replay/snapshot reads, never across hashing or uploads.
+        let (mut prepared, remote) = {
+            let _channel_guard = self.channel_runtime.replay_lock.lock().await;
+            let Some(prepared) = self.prepare_remote_state(&mut active, &mut summary).await? else {
+                return Ok(summary);
+            };
+            let remote = self.meta.to_tree_snapshot()?;
+            self.revalidate_os_skipped(&remote)?;
+            (prepared, remote)
         };
-        let remote = self.meta.to_tree_snapshot()?;
-        self.revalidate_os_skipped(&remote)?;
 
         let is_premium = self.transport.is_premium().await?;
         let size_limit = if is_premium {
@@ -729,16 +744,20 @@ where
             self.emit(SyncEvent::QueueSeeded { items: seeded });
         }
 
-        let skipped_dir_prefixes =
-            self.execute_dir_and_skip_actions(&buckets, &remote_dirs_by_path, &mut summary)?;
-        self.execute_zero_byte_actions(
-            &buckets,
-            active.state.device_id,
-            &remote_by_path,
-            &skipped_dir_prefixes,
-            &mut commits,
-            &mut summary,
-        )?;
+        let skipped_dir_prefixes = {
+            let _channel_guard = self.channel_runtime.replay_lock.lock().await;
+            let skipped =
+                self.execute_dir_and_skip_actions(&buckets, &remote_dirs_by_path, &mut summary)?;
+            self.execute_zero_byte_actions(
+                &buckets,
+                active.state.device_id,
+                &remote_by_path,
+                &skipped,
+                &mut commits,
+                &mut summary,
+            )?;
+            skipped
+        };
         self.execute_concurrent_uploads(
             active.channel_id,
             active.state.device_id,
@@ -755,6 +774,7 @@ where
             &mut summary,
         )
         .await?;
+        let _channel_guard = self.channel_runtime.replay_lock.lock().await;
         self.execute_conflicts(
             active.channel_id,
             active.state.device_id,
@@ -767,6 +787,15 @@ where
         self.execute_deletes(buckets.deletes, &mut commits, &mut summary)?;
 
         self.record_blocked_deletes(plan.blocked_deletes, synced.len(), &mut summary)?;
+        // Refresh shared snapshot hint in one lock acquisition so sibling flushes never go stale.
+        {
+            let rt = self.channel_runtime.lock_state()?;
+            if let Some(cached) = rt.cached_snapshot.as_ref() {
+                prepared.pinned_msg_id = Some(cached.msg_id);
+                prepared.last_snapshot_edit_date = cached.edit_date;
+                prepared.replayed_high_water = rt.replayed_high_water;
+            }
+        }
         self.flush_if_needed(&mut active, &mut prepared, &commits, &mut summary)
             .await?;
         Ok(summary)
@@ -1681,17 +1710,16 @@ where
             });
         }
 
-        let limit = self.config.max_concurrent_uploads.max(1);
         let mut join_set = JoinSet::new();
         for item in pending {
-            while join_set.len() >= limit {
+            // Bound spawned tasks to the hard Telegram-safe ceiling; `transfer_limiter` enforces the live 1..=4 cap.
+            while join_set.len() >= MAX_PARALLEL_TRANSFERS {
                 if let Some(joined) = join_set.join_next().await {
                     let (done, file_name, result) = joined.map_err(|err| {
                         TgTrunkError::Transport(format!("upload task panicked: {err}"))
                     })?;
-                    self.commit_upload_result(
-                        done, file_name, result, device_id, commits, summary,
-                    )?;
+                    self.commit_upload_result(done, file_name, result, device_id, commits, summary)
+                        .await?;
                 }
             }
             let transport = Arc::clone(&self.transport);
@@ -1700,7 +1728,9 @@ where
             let event_sink = self.event_sink.clone();
             let remote_prefix = self.remote_prefix.clone();
             let active_transfers = Arc::clone(&self.active_transfers);
+            let transfer_limiter = Arc::clone(&self.transfer_limiter);
             join_set.spawn(async move {
+                let _permit = transfer_limiter.acquire().await;
                 let _transfer_guard = ActiveTransferGuard::enter(&active_transfers);
                 let file_name = file_name_of(&item.rel_path);
                 let caption_path = match remote_prefix.apply(&item.rel_path) {
@@ -1718,6 +1748,16 @@ where
                 }
                 .encode();
                 let abs_path = fs_adapter.absolute_path(&item.rel_path);
+                // Emit 0-byte upload start so UI leaves "Preparing (hashing)... 100%" immediately.
+                emit_to(
+                    &events,
+                    event_sink.as_deref(),
+                    SyncEvent::Progress {
+                        rel_path: item.rel_path.clone(),
+                        done: 0,
+                        total: item.size,
+                    },
+                );
                 let (progress_tx, progress_handle) =
                     spawn_progress_forwarder(events, event_sink, item.rel_path.clone());
                 let result = transport
@@ -1737,12 +1777,13 @@ where
         while let Some(joined) = join_set.join_next().await {
             let (done, file_name, result) = joined
                 .map_err(|err| TgTrunkError::Transport(format!("upload task panicked: {err}")))?;
-            self.commit_upload_result(done, file_name, result, device_id, commits, summary)?;
+            self.commit_upload_result(done, file_name, result, device_id, commits, summary)
+                .await?;
         }
         Ok(())
     }
 
-    fn commit_upload_result(
+    async fn commit_upload_result(
         &self,
         item: PendingUpload,
         file_name: String,
@@ -1765,8 +1806,12 @@ where
                     remote_file_id: remote_msg.remote_file_id,
                     device_id,
                 };
-                self.meta.upsert_file(&entry)?;
-                self.persist_meta_unsent()?;
+                {
+                    // Serialize channel CRDT mutation briefly without holding `replay_lock` across uploads.
+                    let _channel_guard = self.channel_runtime.replay_lock.lock().await;
+                    self.meta.upsert_file(&entry)?;
+                    self.persist_meta_unsent()?;
+                }
                 self.upsert_synced_file_replacing_path(&entry)?;
                 self.local_store.clear_local_dismissed(&item.node_id)?;
                 self.local_store.complete_job(item.job_id)?;
@@ -1845,10 +1890,9 @@ where
             });
         }
 
-        let limit = self.config.max_concurrent_downloads.max(1);
         let mut join_set = JoinSet::new();
         for item in pending {
-            while join_set.len() >= limit {
+            while join_set.len() >= MAX_PARALLEL_TRANSFERS {
                 if let Some(joined) = join_set.join_next().await {
                     let (done, result) = joined.map_err(|err| {
                         TgTrunkError::Transport(format!("download task panicked: {err}"))
@@ -1861,7 +1905,9 @@ where
             let events = self.events.clone();
             let event_sink = self.event_sink.clone();
             let active_transfers = Arc::clone(&self.active_transfers);
+            let transfer_limiter = Arc::clone(&self.transfer_limiter);
             join_set.spawn(async move {
+                let _permit = transfer_limiter.acquire().await;
                 let _transfer_guard = ActiveTransferGuard::enter(&active_transfers);
                 let res = download_commit_and_cleanup(
                     transport,

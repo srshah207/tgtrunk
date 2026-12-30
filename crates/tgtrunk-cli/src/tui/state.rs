@@ -163,6 +163,8 @@ pub struct ExtraUiPrefs {
     pub warn_over_2gb: bool,
     pub smooth_animations: bool,
     pub default_sync_mode: SyncMode,
+    pub developer_mode: bool,
+    pub parallel_transfers: usize,
 }
 
 impl Default for ExtraUiPrefs {
@@ -173,6 +175,8 @@ impl Default for ExtraUiPrefs {
             warn_over_2gb: true,
             smooth_animations: true,
             default_sync_mode: SyncMode::Mirror,
+            developer_mode: false,
+            parallel_transfers: tgtrunk_engine::DEFAULT_PARALLEL_TRANSFERS,
         }
     }
 }

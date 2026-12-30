@@ -21,6 +21,7 @@ use tokio::task::JoinSet;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
+use crate::concurrency::TransferConcurrencyLimiter;
 use crate::engine::{
     ChannelRuntime, EngineConfig, EventSink, REMOTE_UPDATE_COALESCE, SNAPSHOT_HEADER, SyncSummary,
     TgTrunkEngine, empty_sha256, is_delta_message, read_and_remove_staged, recv_fs_event,
@@ -236,6 +237,7 @@ pub struct MultiBindingCoordinator<T, W, C, FFactory, MFactory> {
     channels: Arc<StdMutex<HashMap<ChannelId, Arc<ChannelSession>>>>,
     bindings: Arc<StdMutex<BindingRuntimeMap<T, C>>>,
     watch_reload: Arc<Notify>,
+    transfer_limiter: Arc<TransferConcurrencyLimiter>,
 }
 
 impl<T, W, C, FFactory, MFactory> MultiBindingCoordinator<T, W, C, FFactory, MFactory>
@@ -255,6 +257,9 @@ where
         base_config: EngineConfig,
     ) -> Self {
         let (events, _) = broadcast::channel(COORDINATOR_EVENT_CAPACITY);
+        let transfer_limiter = Arc::new(TransferConcurrencyLimiter::new(
+            base_config.max_concurrent_uploads,
+        ));
         Self {
             transport,
             workspace_store,
@@ -266,7 +271,17 @@ where
             channels: Arc::new(StdMutex::new(HashMap::new())),
             bindings: Arc::new(StdMutex::new(HashMap::new())),
             watch_reload: Arc::new(Notify::new()),
+            transfer_limiter,
         }
+    }
+
+    pub fn max_parallel_transfers(&self) -> usize {
+        self.transfer_limiter.limit()
+    }
+
+    /// Updates the shared Telegram-safe transfer limit (`1..=4`) live across all bindings.
+    pub fn set_max_parallel_transfers(&self, limit: usize) -> usize {
+        self.transfer_limiter.set_limit(limit)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<BindingEvent> {
@@ -847,13 +862,28 @@ where
         &self,
     ) -> Result<Vec<(BindingId, Result<SyncSummary, TgTrunkError>)>, TgTrunkError> {
         let bindings = self.workspace_store.list_bindings()?;
+        let mut join_set = JoinSet::new();
         let mut results = Vec::new();
         for binding in bindings {
             if binding.paused {
                 continue;
             }
-            let res = self.sync_binding(binding.binding_id).await;
-            results.push((binding.binding_id, res));
+            let bid = binding.binding_id;
+            match self.ensure_binding_engine(bid) {
+                Ok(engine) => {
+                    // Run folders concurrently so they share the global `1..=4` transfer limiter.
+                    join_set.spawn(async move { (bid, engine.sync_once().await) });
+                }
+                Err(err) => results.push((bid, Err(err))),
+            }
+        }
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(item) => results.push(item),
+                Err(err) => {
+                    tracing::warn!(error = %err, "binding sync task panicked during sync_all");
+                }
+            }
         }
         Ok(results)
     }
@@ -1090,6 +1120,7 @@ where
             Arc::clone(&session.runtime),
             filter,
             Some(sink),
+            Arc::clone(&self.transfer_limiter),
         );
 
         let mut runtimes = self.lock_bindings()?;

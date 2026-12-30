@@ -110,6 +110,38 @@ pub async fn dispatch_action(
                     b.paused = pause_target;
                 });
             }
+            for item in &mut state.transfers.active {
+                if pause_target {
+                    if matches!(
+                        item.phase,
+                        super::transfers::TransferPhase::Uploading
+                            | super::transfers::TransferPhase::Downloading
+                            | super::transfers::TransferPhase::Hashing
+                    ) {
+                        item.phase = super::transfers::TransferPhase::Paused;
+                    }
+                } else if item.phase == super::transfers::TransferPhase::Paused {
+                    item.phase = match item.direction {
+                        super::transfers::TransferDirection::Upload => {
+                            super::transfers::TransferPhase::Uploading
+                        }
+                        super::transfers::TransferDirection::Download => {
+                            super::transfers::TransferPhase::Downloading
+                        }
+                    };
+                }
+            }
+            let msg = if pause_target {
+                "Paused all sync folders (in-flight upload finishes safely)"
+            } else {
+                "Resumed all sync folders"
+            };
+            views.workspace.toasts.push(
+                msg,
+                super::toast::ToastTone::Ok,
+                std::time::Instant::now(),
+            );
+            state.record_notice(msg, now_unix());
         }
         Action::ToggleBindingSyncMode(id) => mutate_binding(id, state, ctx, |b| {
             b.sync_mode = match b.sync_mode {
@@ -147,7 +179,14 @@ pub async fn dispatch_action(
             ctx.schedule_reload();
         }
         Action::TriggerSyncAll => match &ctx.coordinator {
-            Some(c) => backend::spawn_sync_all(Arc::clone(c), ctx.msg_tx.clone()),
+            Some(c) => {
+                views.workspace.toasts.push(
+                    "Syncing all folders…",
+                    super::toast::ToastTone::Ok,
+                    std::time::Instant::now(),
+                );
+                backend::spawn_sync_all(Arc::clone(c), ctx.msg_tx.clone());
+            }
             None => state.record_warning("Telegram not connected yet", now_unix()),
         },
         Action::TriggerSyncBinding(id) => {
@@ -317,8 +356,27 @@ pub async fn dispatch_action(
                     SyncMode::OnDemand => SyncMode::Mirror,
                 };
             }
+            "developer_mode" => {
+                state.extra_prefs.developer_mode = !state.extra_prefs.developer_mode;
+                if !state.extra_prefs.developer_mode {
+                    let def = tgtrunk_engine::DEFAULT_PARALLEL_TRANSFERS;
+                    state.extra_prefs.parallel_transfers = def;
+                    if let Some(c) = &ctx.coordinator {
+                        c.set_max_parallel_transfers(def);
+                    }
+                }
+            }
             _ => {}
         },
+        Action::SetParallelTransfers(n) => {
+            if state.extra_prefs.developer_mode {
+                let clamped = tgtrunk_engine::clamp_parallel_transfers(n);
+                state.extra_prefs.parallel_transfers = clamped;
+                if let Some(c) = &ctx.coordinator {
+                    c.set_max_parallel_transfers(clamped);
+                }
+            }
+        }
         Action::OpenSkippedFiles => {
             state.screen = ActiveScreen::Files;
             views
@@ -362,6 +420,22 @@ pub async fn dispatch_action(
                 .map(|x| x.id.clone());
             if let Some(id) = id {
                 state.transfers.toggle_pause_item(&id);
+                let now_paused = state
+                    .transfers
+                    .active
+                    .iter()
+                    .find(|x| x.id == id)
+                    .is_some_and(|x| x.phase == super::transfers::TransferPhase::Paused);
+                let msg = if now_paused {
+                    "Paused in view (in-flight upload finishes safely)"
+                } else {
+                    "Resumed transfer"
+                };
+                views.workspace.toasts.push(
+                    msg,
+                    super::toast::ToastTone::Ok,
+                    std::time::Instant::now(),
+                );
             }
         }
         Action::TransferCancelInProg(idx) => {

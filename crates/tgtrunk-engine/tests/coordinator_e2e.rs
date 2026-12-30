@@ -1427,21 +1427,46 @@ async fn coordinator_forwards_upload_and_download_progress_events() {
 
     let mut rx_a = coord_a.subscribe();
     let _ = coord_a.sync_binding(b_a.binding_id).await.expect("upload");
+    let mut saw_preparing = false;
+    let mut saw_upload_start_zero = false;
     let mut saw_upload_progress = false;
     while let Ok(ev) = rx_a.try_recv() {
-        if ev.binding_id == b_a.binding_id
-            && matches!(
-                ev.event,
-                SyncEvent::Progress {
-                    rel_path,
-                    done,
-                    total,
-                } if rel_path.as_str() == "lesson.bin" && done == total && total == payload.len() as u64
-            )
-        {
-            saw_upload_progress = true;
+        if ev.binding_id != b_a.binding_id {
+            continue;
+        }
+        match ev.event {
+            SyncEvent::Preparing {
+                rel_path, total, ..
+            } if rel_path.as_str() == "lesson.bin" && total == payload.len() as u64 => {
+                saw_preparing = true;
+            }
+            SyncEvent::Progress {
+                rel_path,
+                done: 0,
+                total,
+            } if saw_preparing
+                && rel_path.as_str() == "lesson.bin"
+                && total == payload.len() as u64 =>
+            {
+                saw_upload_start_zero = true;
+            }
+            SyncEvent::Progress {
+                rel_path,
+                done,
+                total,
+            } if rel_path.as_str() == "lesson.bin"
+                && done == total
+                && total == payload.len() as u64 =>
+            {
+                saw_upload_progress = true;
+            }
+            _ => {}
         }
     }
+    assert!(
+        saw_upload_start_zero,
+        "engine must emit Progress(done=0) after Preparing and before upload_document completes"
+    );
     assert!(
         saw_upload_progress,
         "MultiBindingCoordinator must forward upload SyncEvent::Progress ticks to subscribers"
@@ -1605,4 +1630,214 @@ async fn eviction_safety_gate_never_deletes_unsynced_uploading_modified_or_over_
     assert!(root.path().join("c_uploading.bin").exists());
     assert!(root.path().join("d_modified.bin").exists());
     assert!(root.path().join("e_huge.bin").exists());
+}
+
+#[tokio::test]
+async fn developer_parallel_limit_defaults_to_two_and_clamps_to_telegram_safe_bounds() {
+    assert_eq!(EngineConfig::default().max_concurrent_uploads, 2);
+    assert_eq!(EngineConfig::default().max_concurrent_downloads, 2);
+    let clock = Arc::new(FakeClock::new(1_766_805_000));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let coord = build_coordinator(transport, store, clock, 950);
+    assert_eq!(coord.max_parallel_transfers(), 2);
+    assert_eq!(coord.set_max_parallel_transfers(0), 1);
+    assert_eq!(coord.max_parallel_transfers(), 1);
+    assert_eq!(coord.set_max_parallel_transfers(99), 4);
+    assert_eq!(coord.max_parallel_transfers(), 4);
+    assert_eq!(coord.set_max_parallel_transfers(3), 3);
+    assert_eq!(coord.max_parallel_transfers(), 3);
+}
+
+#[tokio::test]
+async fn sync_all_parallelizes_same_channel_folders_under_shared_limit_of_two() {
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tgtrunk_model::{
+        AccountInfo, ChannelId, ChannelSummary, MessageId, RemoteMessage, TransferProgress,
+    };
+
+    struct CountingTransport {
+        inner: FakeTransport,
+        in_flight: AtomicUsize,
+        peak: AtomicUsize,
+        entered: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl Transport for CountingTransport {
+        async fn auth_login(&self) -> Result<(), TgTrunkError> {
+            self.inner.auth_login().await
+        }
+        async fn list_channels(&self) -> Result<Vec<ChannelSummary>, TgTrunkError> {
+            self.inner.list_channels().await
+        }
+        async fn create_private_channel(
+            &self,
+            title: &str,
+        ) -> Result<ChannelSummary, TgTrunkError> {
+            self.inner.create_private_channel(title).await
+        }
+        async fn get_pinned_message(
+            &self,
+            channel_id: ChannelId,
+        ) -> Result<Option<RemoteMessage>, TgTrunkError> {
+            self.inner.get_pinned_message(channel_id).await
+        }
+        async fn list_messages_after(
+            &self,
+            channel_id: ChannelId,
+            after_msg_id: MessageId,
+        ) -> Result<Vec<RemoteMessage>, TgTrunkError> {
+            self.inner
+                .list_messages_after(channel_id, after_msg_id)
+                .await
+        }
+        async fn upload_document(
+            &self,
+            channel_id: ChannelId,
+            path: &Path,
+            file_name: &str,
+            caption: &str,
+            progress: Option<mpsc::Sender<TransferProgress>>,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(cur, Ordering::SeqCst);
+            self.entered.notify_waiters();
+            // Hold briefly until a second upload joins or timeout expires (proves true overlap).
+            if cur < 2 {
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(250), self.entered.notified()).await;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let res = self
+                .inner
+                .upload_document(channel_id, path, file_name, caption, progress)
+                .await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            res
+        }
+        async fn upload_bytes(
+            &self,
+            channel_id: ChannelId,
+            bytes: &[u8],
+            file_name: &str,
+            caption: &str,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            self.inner
+                .upload_bytes(channel_id, bytes, file_name, caption)
+                .await
+        }
+        async fn edit_message_media_bytes(
+            &self,
+            channel_id: ChannelId,
+            msg_id: MessageId,
+            bytes: &[u8],
+            file_name: &str,
+            caption: &str,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            self.inner
+                .edit_message_media_bytes(channel_id, msg_id, bytes, file_name, caption)
+                .await
+        }
+        async fn download_to_staging(
+            &self,
+            remote_file_id: &str,
+            file_id: Option<i32>,
+            progress: Option<mpsc::Sender<TransferProgress>>,
+        ) -> Result<PathBuf, TgTrunkError> {
+            self.inner
+                .download_to_staging(remote_file_id, file_id, progress)
+                .await
+        }
+        async fn remove_staged_file(&self, staged_path: &Path) -> Result<(), TgTrunkError> {
+            self.inner.remove_staged_file(staged_path).await
+        }
+        async fn delete_messages(
+            &self,
+            channel_id: ChannelId,
+            msg_ids: &[MessageId],
+        ) -> Result<(), TgTrunkError> {
+            self.inner.delete_messages(channel_id, msg_ids).await
+        }
+        async fn pin_message(
+            &self,
+            channel_id: ChannelId,
+            msg_id: MessageId,
+        ) -> Result<(), TgTrunkError> {
+            self.inner.pin_message(channel_id, msg_id).await
+        }
+        async fn is_premium(&self) -> Result<bool, TgTrunkError> {
+            self.inner.is_premium().await
+        }
+        async fn account_info(&self) -> Result<AccountInfo, TgTrunkError> {
+            self.inner.account_info().await
+        }
+        async fn log_out(&self) -> Result<(), TgTrunkError> {
+            self.inner.log_out().await
+        }
+        fn subscribe_updates(&self) -> tokio::sync::broadcast::Receiver<RemoteUpdate> {
+            self.inner.subscribe_updates()
+        }
+    }
+
+    let clock = Arc::new(FakeClock::new(1_766_805_100));
+    let transport = Arc::new(CountingTransport {
+        inner: FakeTransport::new((*clock).clone()),
+        in_flight: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        entered: tokio::sync::Notify::new(),
+    });
+    let ch = transport
+        .create_private_channel("Shared-Parallel")
+        .await
+        .expect("ch");
+    let dir_a = TempDir::new().expect("dir_a");
+    let dir_b = TempDir::new().expect("dir_b");
+    write_file(dir_a.path(), "a1.bin", b"aaa1");
+    write_file(dir_b.path(), "b1.bin", b"bbb1");
+    write_file(dir_b.path(), "b2.bin", b"bbb2");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let next_peer = Arc::new(AtomicUsize::new(960));
+    let coord = MultiBindingCoordinator::new(
+        Arc::clone(&transport),
+        store,
+        clock,
+        local_fs_for,
+        move || {
+            let p = next_peer.fetch_add(1, Ordering::SeqCst) as u64;
+            Ok(Arc::new(LoroMetadataStore::new(p)?) as Arc<dyn MetadataStore>)
+        },
+        fast_config(),
+    );
+    let _ = coord
+        .add_binding(
+            dir_a.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("FolderA")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add a");
+    let _ = coord
+        .add_binding(
+            dir_b.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("FolderB")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add b");
+    let results = coord.sync_all().await.expect("sync_all");
+    assert_eq!(results.len(), 2);
+    for (_, res) in results {
+        res.expect("binding sync ok");
+    }
+    assert_eq!(
+        transport.peak.load(Ordering::SeqCst),
+        2,
+        "shared default limit of 2 must overlap uploads across folders without exceeding 2"
+    );
 }

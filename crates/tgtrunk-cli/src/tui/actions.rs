@@ -108,6 +108,7 @@ pub enum Action {
     OpenSyncSettings(BindingId),
     UpdateBinding(Box<BindingUpdate>),
     ToggleExtraPref(&'static str),
+    SetParallelTransfers(usize),
     OpenSkippedFiles,
     OpenLiveSync,
     OpenLogFolder,
@@ -430,6 +431,51 @@ impl AppState {
             &self.transfers.active,
             super::os_path::HostOs::current(),
         );
+    }
+
+    /// Seeds unsynced non-paused local files into `Live Sync` `QUEUED` immediately (even while a peer holds `replay_lock`).
+    pub fn sync_pending_local_transfers(&mut self) {
+        let mut pending = Vec::new();
+        for row in &self.file_rows {
+            if !matches!(row.status, super::state::FileStatusKind::Pending(_))
+                || row.local_root.as_os_str().is_empty()
+            {
+                continue;
+            }
+            let paused = self
+                .bindings
+                .iter()
+                .find(|b| b.binding.binding_id == row.binding_id)
+                .is_none_or(|b| b.binding.paused);
+            if paused {
+                continue;
+            }
+            let key = ActiveTransfer::key(row.binding_id, row.rel_path.as_str());
+            if self.transfers.completed.iter().any(|c| c.id == key)
+                || self.transfers.issues.iter().any(|i| i.id == key)
+            {
+                continue;
+            }
+            let (channel_title, local_root, folder_name, remote_subfolder) =
+                self.binding_transfer_meta(row.binding_id);
+            pending.push(ActiveTransfer {
+                id: key,
+                binding_id: row.binding_id,
+                file_name: row.name.clone(),
+                local_path: local_root.join(row.rel_path.as_str()),
+                folder_name,
+                channel_title,
+                remote_subfolder,
+                direction: TransferDirection::Upload,
+                phase: TransferPhase::Queued,
+                bytes_done: 0,
+                bytes_total: row.size,
+                speed_bps: 0,
+                eta_secs: None,
+                error_reason: None,
+            });
+        }
+        self.transfers.seed_queue(pending);
     }
 
     pub fn clear_binding_activity(&mut self, binding_id: BindingId) {

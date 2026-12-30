@@ -597,7 +597,14 @@ pub fn render_technical(
     hits: &mut MacSettingsHits,
     t: &ThemeTokens,
 ) {
-    let cards = Layout::vertical([C::Length(7), C::Length(1), C::Min(4)]).split(area);
+    let cards = Layout::vertical([
+        C::Length(7),
+        C::Length(1),
+        C::Length(6),
+        C::Length(1),
+        C::Min(4),
+    ])
+    .split(area);
     let b1 = MacCard::render(f, cards[0], Some("DIAGNOSTICS"), t);
     f.render_widget(
         Paragraph::new(vec![
@@ -647,7 +654,74 @@ pub fn render_technical(
     hits.push(r_open, SettingsHitTarget::OpenLogFolder);
     hits.push(r_copy, SettingsHitTarget::CopyDiagnostics);
 
-    let b2 = MacCard::render(f, cards[2], Some("CHANNEL & INDEX METADATA"), t);
+    let b_dev = MacCard::render(f, cards[2], Some("DEVELOPER"), t);
+    toggle_row(
+        f,
+        Rect::new(b_dev.x, b_dev.y, b_dev.width, 1),
+        "Developer mode",
+        s.extra_prefs.developer_mode,
+        SettingsHitTarget::ToggleDeveloperMode,
+        hits,
+        t,
+    );
+    MacCard::row_divider(f, Rect::new(b_dev.x, b_dev.y + 1, b_dev.width, 1), t);
+    let cur = tgtrunk_engine::clamp_parallel_transfers(s.extra_prefs.parallel_transfers);
+    let dec_v = if s.extra_prefs.developer_mode && cur > tgtrunk_engine::MIN_PARALLEL_TRANSFERS {
+        ButtonVariant::Secondary
+    } else {
+        ButtonVariant::Disabled
+    };
+    let inc_v = if s.extra_prefs.developer_mode && cur < tgtrunk_engine::MAX_PARALLEL_TRANSFERS {
+        ButtonVariant::Secondary
+    } else {
+        ButtonVariant::Disabled
+    };
+    let bw_m = MacButton::width("−", dec_v);
+    let bw_p = MacButton::width("+", inc_v);
+    let row = Layout::horizontal([
+        C::Min(10),
+        C::Length(1),
+        C::Length(bw_m),
+        C::Length(3),
+        C::Length(bw_p),
+    ])
+    .split(Rect::new(b_dev.x, b_dev.y + 2, b_dev.width, 1));
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            truncate_end(
+                "Parallel transfers (Telegram-safe: 1–4, default 2)",
+                usize::from(row[0].width),
+            ),
+            Style::default()
+                .fg(if s.extra_prefs.developer_mode {
+                    t.text
+                } else {
+                    t.muted
+                })
+                .bg(t.card_bg),
+        )),
+        row[0],
+    );
+    MacButton::render_frame(f, row[2], "−", dec_v, ButtonState::Normal, t.card_bg, t);
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            format!(" {cur} "),
+            Style::default()
+                .fg(if s.extra_prefs.developer_mode {
+                    t.text
+                } else {
+                    t.muted
+                })
+                .bg(t.card_bg)
+                .add_modifier(Modifier::BOLD),
+        )),
+        row[3],
+    );
+    MacButton::render_frame(f, row[4], "+", inc_v, ButtonState::Normal, t.card_bg, t);
+    hits.push(row[2], SettingsHitTarget::ParallelTransfersDec);
+    hits.push(row[4], SettingsHitTarget::ParallelTransfersInc);
+
+    let b2 = MacCard::render(f, cards[4], Some("CHANNEL & INDEX METADATA"), t);
     let lines: Vec<Line<'static>> = s
         .bindings
         .iter()

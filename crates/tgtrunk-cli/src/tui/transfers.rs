@@ -280,6 +280,7 @@ impl TransferTracker {
             // Reset EWMA baseline on Hashing -> Uploading so speed reflects network bytes only.
             self.samples.remove(&item.id);
         }
+        let mut update_sample = true;
         if let Some((prev_bytes, prev_at)) = self.samples.get(&item.id) {
             let dt = now.saturating_duration_since(*prev_at).as_secs_f64();
             if dt >= 0.05 && item.bytes_done >= *prev_bytes {
@@ -294,9 +295,14 @@ impl TransferTracker {
                 if item.speed_bps > 0 && item.bytes_total > item.bytes_done {
                     item.eta_secs = Some((item.bytes_total - item.bytes_done) / item.speed_bps);
                 }
+            } else if dt < 0.05 {
+                // Keep prior sample anchor so rapid <50ms ticks accumulate into a valid dt window.
+                update_sample = false;
             }
         }
-        self.samples.insert(item.id.clone(), (item.bytes_done, now));
+        if update_sample {
+            self.samples.insert(item.id.clone(), (item.bytes_done, now));
+        }
         if let Some(existing) = self.active.iter_mut().find(|x| x.id == item.id) {
             if !phase_changed && item.speed_bps == 0 && existing.speed_bps > 0 {
                 item.speed_bps = existing.speed_bps;

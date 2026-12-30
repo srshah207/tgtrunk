@@ -1,5 +1,6 @@
 //! Orchestrator facade wiring `tgtrunk-model` ports and `tgtrunk-sync` planner.
 
+pub mod concurrency;
 mod coordinator;
 mod engine;
 pub mod eviction;
@@ -8,6 +9,10 @@ pub mod namespace;
 pub mod snapshot_protocol;
 mod subtree_filter;
 
+pub use concurrency::{
+    DEFAULT_PARALLEL_TRANSFERS, MAX_PARALLEL_TRANSFERS, MIN_PARALLEL_TRANSFERS,
+    TransferConcurrencyLimiter, clamp_parallel_transfers,
+};
 pub use coordinator::MultiBindingCoordinator;
 pub use engine::{EngineConfig, EngineStatus, SyncSummary, TgTrunkEngine};
 pub use namespace::{

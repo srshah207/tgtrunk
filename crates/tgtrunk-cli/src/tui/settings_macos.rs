@@ -88,6 +88,9 @@ pub enum SettingsHitTarget {
     ViewSkipped,
     OpenLogFolder,
     CopyDiagnostics,
+    ToggleDeveloperMode,
+    ParallelTransfersDec,
+    ParallelTransfersInc,
 }
 
 #[derive(Debug, Default)]
@@ -235,6 +238,17 @@ fn dispatch_target(
         SettingsHitTarget::ViewSkipped => Some(Action::OpenSkippedFiles),
         SettingsHitTarget::OpenLogFolder => Some(Action::OpenLogFolder),
         SettingsHitTarget::CopyDiagnostics => Some(Action::CopyDiagnostics),
+        SettingsHitTarget::ToggleDeveloperMode => Some(Action::ToggleExtraPref("developer_mode")),
+        SettingsHitTarget::ParallelTransfersDec => state.extra_prefs.developer_mode.then(|| {
+            Action::SetParallelTransfers(tgtrunk_engine::clamp_parallel_transfers(
+                state.extra_prefs.parallel_transfers.saturating_sub(1),
+            ))
+        }),
+        SettingsHitTarget::ParallelTransfersInc => state.extra_prefs.developer_mode.then(|| {
+            Action::SetParallelTransfers(tgtrunk_engine::clamp_parallel_transfers(
+                state.extra_prefs.parallel_transfers.saturating_add(1),
+            ))
+        }),
     }
 }
 
