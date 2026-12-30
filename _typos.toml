@@ -2,6 +2,12 @@
 [files]
 extend-exclude = [".agents/skills/", ".metrics/", "**/snapshots/*.snap"]
 
+[default]
+extend-ignore-re = [
+  # Official minisign-verify base64 public key test vector contains "Iz".
+  'const TEST_ED25519_PK: &str = "[A-Za-z0-9+/=]+";',
+]
+
 [default.extend-words]
 ratatui = "ratatui"
 grammers = "grammers"
