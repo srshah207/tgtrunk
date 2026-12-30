@@ -27,6 +27,8 @@ pub enum SyncSettingsTarget {
     EvictNowToggle,
     DeleteKeep,
     DeleteMirror,
+    ConfirmDeleteCancel,
+    ConfirmDeleteAccept,
     SubfolderInput,
     Cancel,
     Save,
@@ -82,6 +84,7 @@ pub struct SyncSettingsSheetState {
     pub evictable_count: usize,
     pub evictable_bytes: u64,
     pub evict_synced_local_now: bool,
+    pub confirm_delete_both: bool,
     pub input_focused: bool,
     pub hitmap: SyncSettingsHitMap,
 }
@@ -111,6 +114,7 @@ impl SyncSettingsSheetState {
             evictable_count,
             evictable_bytes,
             evict_synced_local_now: false,
+            confirm_delete_both: false,
             input_focused: false,
             hitmap: SyncSettingsHitMap::default(),
         }
@@ -272,6 +276,20 @@ pub fn handle_key(
     sheet: &mut SyncSettingsSheetState,
     bindings: &[BindingStatus],
 ) -> Option<SyncSettingsIntent> {
+    if sheet.confirm_delete_both {
+        return match key.code {
+            KeyCode::Esc => {
+                sheet.confirm_delete_both = false;
+                None
+            }
+            KeyCode::Enter => {
+                sheet.delete_policy = DeletePolicy::Mirror;
+                sheet.confirm_delete_both = false;
+                None
+            }
+            _ => None,
+        };
+    }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Esc => Some(SyncSettingsIntent::Close),
@@ -326,12 +344,24 @@ pub fn handle_mouse(
             }
             SyncSettingsTarget::DeleteKeep => {
                 sheet.delete_policy = DeletePolicy::KeepRemote;
+                sheet.confirm_delete_both = false;
                 sheet.input_focused = false;
                 None
             }
             SyncSettingsTarget::DeleteMirror => {
-                sheet.delete_policy = DeletePolicy::Mirror;
+                if sheet.delete_policy == DeletePolicy::KeepRemote {
+                    sheet.confirm_delete_both = true;
+                }
                 sheet.input_focused = false;
+                None
+            }
+            SyncSettingsTarget::ConfirmDeleteCancel => {
+                sheet.confirm_delete_both = false;
+                None
+            }
+            SyncSettingsTarget::ConfirmDeleteAccept => {
+                sheet.delete_policy = DeletePolicy::Mirror;
+                sheet.confirm_delete_both = false;
                 None
             }
             SyncSettingsTarget::SubfolderInput => {
@@ -531,7 +561,100 @@ pub fn render(
     sheet.hitmap.chrome = chrome;
     sheet.hitmap.push(foot[0], SyncSettingsTarget::Cancel);
     sheet.hitmap.push(foot[2], SyncSettingsTarget::Save);
+    if sheet.confirm_delete_both {
+        sheet.hitmap.clear();
+        let (cc, cancel_r, accept_r) = render_delete_both_confirm(f, bounds, close_hovered, t);
+        sheet.hitmap.chrome = cc;
+        sheet
+            .hitmap
+            .push(cancel_r, SyncSettingsTarget::ConfirmDeleteCancel);
+        sheet
+            .hitmap
+            .push(accept_r, SyncSettingsTarget::ConfirmDeleteAccept);
+        return cc;
+    }
     chrome
+}
+
+/// Shared Apple Sequoia confirmation sheet before switching `Keep backup in Telegram` to `Delete from both places`.
+pub fn render_delete_both_confirm(
+    f: &mut Frame<'_>,
+    bounds: Rect,
+    close_hovered: bool,
+    t: &ThemeTokens,
+) -> (ModalChromeHitbox, Rect, Rect) {
+    let w = bounds.width.saturating_sub(6).clamp(42, 60);
+    let rect = mac_sheet::centered_rect(bounds, w, 10);
+    let (inner, mut chrome) = mac_sheet::render_chrome(
+        f,
+        rect,
+        bounds,
+        t,
+        "Delete from both places?",
+        close_hovered,
+    );
+    let rows = Layout::vertical([
+        C::Length(1),
+        C::Length(1),
+        C::Length(1),
+        C::Length(1),
+        C::Length(1),
+        C::Min(0),
+        C::Length(1),
+    ])
+    .split(inner);
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            "Deleting a file on this computer will also delete it",
+            Style::default().fg(t.text).bg(t.sheet_bg),
+        )),
+        rows[0],
+    );
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            "from your private Telegram channel.",
+            Style::default().fg(t.text).bg(t.sheet_bg),
+        )),
+        rows[1],
+    );
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            "You cannot undo a Telegram deletion.",
+            Style::default().fg(t.danger).bg(t.sheet_bg),
+        )),
+        rows[3],
+    );
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            "─".repeat(usize::from(rows[4].width)),
+            Style::default().fg(t.divider).bg(t.sheet_bg),
+        )),
+        rows[4],
+    );
+    let cancel_w = MacButton::width("Cancel", ButtonVariant::Secondary);
+    let accept_w = MacButton::width("Enable Delete Both", ButtonVariant::Destructive);
+    let foot =
+        Layout::horizontal([C::Length(cancel_w), C::Min(2), C::Length(accept_w)]).split(rows[6]);
+    MacButton::render_frame(
+        f,
+        foot[0],
+        "Cancel",
+        ButtonVariant::Secondary,
+        ButtonState::Normal,
+        t.sheet_bg,
+        t,
+    );
+    MacButton::render_frame(
+        f,
+        foot[2],
+        "Enable Delete Both",
+        ButtonVariant::Destructive,
+        ButtonState::Normal,
+        t.sheet_bg,
+        t,
+    );
+    chrome.cancel_btn = foot[0];
+    (chrome, foot[0], foot[2])
 }
 
 fn section_hdr(f: &mut Frame<'_>, area: Rect, label: &str, t: &ThemeTokens) {

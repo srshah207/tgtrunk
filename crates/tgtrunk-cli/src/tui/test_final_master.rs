@@ -576,3 +576,136 @@ fn technical_info_developer_mode_controls_parallel_transfers_default_two_clamped
         Some(Action::SetParallelTransfers(1))
     ));
 }
+
+#[test]
+fn switching_keep_backup_to_delete_both_requires_confirmation_in_both_sheets() {
+    use super::add_sync_events;
+    use super::add_sync_sheet::{AddSyncHitTarget, AddSyncSubOverlay};
+    use super::sync_settings_sheet::SyncSettingsTarget;
+    use crossterm::event::{KeyCode, KeyEvent};
+
+    let t = graphite();
+    let (s, mut v, _, b_java) = seeded_syncing_app();
+
+    // 1. Existing folder SyncSettingsSheet (starts on KeepRemote).
+    assert!(v.workspace.open_sync_settings_sheet(b_java, &s));
+    let _ = draw(120, 30, &s, &mut v, &t);
+    let sheet = v.workspace.sync_settings.as_mut().expect("sheet");
+    let del_r = sheet
+        .hitmap
+        .rect_of(SyncSettingsTarget::DeleteMirror)
+        .expect("delete mirror radio");
+    let _ = sync_settings_sheet::handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: del_r.x + 2,
+            row: del_r.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        sheet,
+        &s.bindings,
+    );
+    assert_eq!(sheet.delete_policy, DeletePolicy::KeepRemote);
+    assert!(sheet.confirm_delete_both);
+
+    let txt = buf_text(&draw(120, 30, &s, &mut v, &t));
+    assert!(txt.contains("Delete from both places?"), "{txt}");
+    assert!(txt.contains("Enable Delete Both"), "{txt}");
+
+    // Esc cancels only the confirmation prompt, leaving KeepRemote intact.
+    let sheet = v.workspace.sync_settings.as_mut().expect("sheet");
+    assert!(
+        sync_settings_sheet::handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            sheet,
+            &s.bindings,
+        )
+        .is_none()
+    );
+    assert!(!sheet.confirm_delete_both);
+    assert_eq!(sheet.delete_policy, DeletePolicy::KeepRemote);
+
+    // Re-open confirm and accept.
+    let _ = draw(120, 30, &s, &mut v, &t);
+    let sheet = v.workspace.sync_settings.as_mut().expect("sheet");
+    let del_r = sheet
+        .hitmap
+        .rect_of(SyncSettingsTarget::DeleteMirror)
+        .expect("delete mirror radio");
+    let _ = sync_settings_sheet::handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: del_r.x + 2,
+            row: del_r.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        sheet,
+        &s.bindings,
+    );
+    let _ = draw(120, 30, &s, &mut v, &t);
+    let sheet = v.workspace.sync_settings.as_mut().expect("sheet");
+    let accept_r = sheet
+        .hitmap
+        .rect_of(SyncSettingsTarget::ConfirmDeleteAccept)
+        .expect("accept btn");
+    let _ = sync_settings_sheet::handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: accept_r.x + 2,
+            row: accept_r.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        sheet,
+        &s.bindings,
+    );
+    assert!(!sheet.confirm_delete_both);
+    assert_eq!(sheet.delete_policy, DeletePolicy::Mirror);
+
+    // 2. AddSyncSheet -> SyncSettings sub-overlay (starts on KeepRemote).
+    v.workspace.sync_settings = None;
+    v.workspace.modals.clear();
+    v.workspace.open_add_sync_sheet(&s);
+    v.workspace.add_sync.delete_policy = DeletePolicy::KeepRemote;
+    v.workspace.add_sync.sub_overlay = AddSyncSubOverlay::SyncSettings;
+    v.workspace
+        .modals
+        .push(super::modal_host::ModalKind::SyncSettingsGlobal);
+    v.workspace.sync_overlay_from_modals();
+    let _ = draw(120, 30, &s, &mut v, &t);
+    let del_r = v
+        .workspace
+        .add_sync
+        .hitmap
+        .rect_of(AddSyncHitTarget::DeleteMirror)
+        .expect("add sync delete mirror");
+    let _ = add_sync_events::handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: del_r.x + 2,
+            row: del_r.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut v.workspace.add_sync,
+    );
+    assert_eq!(v.workspace.add_sync.delete_policy, DeletePolicy::KeepRemote);
+    assert!(v.workspace.add_sync.confirm_delete_both);
+    let txt = buf_text(&draw(120, 30, &s, &mut v, &t));
+    assert!(txt.contains("Delete from both places?"), "{txt}");
+    let accept_r = v
+        .workspace
+        .add_sync
+        .hitmap
+        .rect_of(AddSyncHitTarget::ConfirmDeleteAccept)
+        .expect("accept add sync");
+    let _ = add_sync_events::handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: accept_r.x + 2,
+            row: accept_r.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut v.workspace.add_sync,
+    );
+    assert!(!v.workspace.add_sync.confirm_delete_both);
+    assert_eq!(v.workspace.add_sync.delete_policy, DeletePolicy::Mirror);
+}

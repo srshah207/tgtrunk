@@ -749,12 +749,39 @@ where
             }
         }
         if switched_to_mirror {
+            self.prepare_missing_files_for_mirror_download(
+                updated.binding_id,
+                updated.local_root.as_deref(),
+            )?;
             self.watch_reload.notify_one();
         }
         if update.evict_synced_local_now && updated.sync_mode == SyncMode::OnDemand {
             let _ = self.evict_binding_local_files(updated.binding_id, &HashSet::new())?;
         }
         Ok(updated)
+    }
+
+    /// Clears stale synced rows and dismissals for missing files on `OnDemand -> Mirror` so planner downloads safely.
+    fn prepare_missing_files_for_mirror_download(
+        &self,
+        binding_id: BindingId,
+        local_root: Option<&Path>,
+    ) -> Result<(), TgTrunkError> {
+        let Some(root) = local_root else {
+            return Ok(());
+        };
+        let fs_arc = (self.fs_factory)(root);
+        let store = self.workspace_store.binding_store(binding_id);
+        for entry in store.list_synced_files()? {
+            if !fs_arc.absolute_path(&entry.rel_path).exists() {
+                store.delete_synced_file(&entry.node_id)?;
+                store.clear_local_dismissed(&entry.node_id)?;
+            }
+        }
+        for node_id in store.list_local_dismissed()? {
+            store.clear_local_dismissed(&node_id)?;
+        }
+        Ok(())
     }
 
     /// Safely evicts verified local copies inside a binding's folder without deleting remote files.

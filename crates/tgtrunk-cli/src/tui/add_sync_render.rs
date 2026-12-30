@@ -691,6 +691,21 @@ fn render_sync_settings_sub(
     sheet.hitmap.chrome = chrome;
     sheet.hitmap.push(foot[0], AddSyncHitTarget::SettingsCancel);
     sheet.hitmap.push(foot[2], AddSyncHitTarget::SettingsDone);
+    if sheet.confirm_delete_both {
+        sheet.hitmap.clear();
+        let (cc, cancel_r, accept_r) =
+            super::sync_settings_sheet::render_delete_both_confirm(f, bounds, close_hovered, t);
+        sheet.hitmap.sheet = cc.outer;
+        sheet.hitmap.chrome = cc;
+        sheet.hitmap.push(bounds, AddSyncHitTarget::Backdrop);
+        sheet
+            .hitmap
+            .push(cancel_r, AddSyncHitTarget::ConfirmDeleteCancel);
+        sheet
+            .hitmap
+            .push(accept_r, AddSyncHitTarget::ConfirmDeleteAccept);
+        return cc;
+    }
     chrome
 }
 

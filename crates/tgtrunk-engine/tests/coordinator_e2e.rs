@@ -2453,3 +2453,126 @@ async fn pipeline_skips_hashing_resumed_upload_and_supports_real_pause_and_cance
             .contains(&"resumed.bin".to_owned())
     );
 }
+
+#[tokio::test]
+async fn evicted_ondemand_files_download_safely_when_switched_to_mirror_even_with_delete_both() {
+    let clock = Arc::new(FakeClock::new(1_766_806_000));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("OnDemandToMirror")
+        .await
+        .expect("channel");
+    let root = TempDir::new().expect("root");
+    write_file(root.path(), "keep_me.bin", b"evicted-by-app");
+    write_file(root.path(), "legacy_evicted.bin", b"legacy-evicted");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let coord = build_coordinator(Arc::clone(&transport), Arc::clone(&store), clock, 960);
+    let b = coord
+        .add_binding(
+            root.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Courses")),
+            SyncMode::OnDemand,
+            DeletePolicy::Mirror,
+        )
+        .expect("add binding");
+    let _ = coord.sync_binding(b.binding_id).await.expect("initial");
+
+    // Evict keep_me.bin through eviction service; simulate legacy pre-fix eviction on legacy_evicted.bin.
+    let ev = coord
+        .evict_binding_local_files(b.binding_id, &std::collections::HashSet::new())
+        .expect("evict");
+    assert_eq!(ev.evicted_files, 2);
+    let dismissed = store
+        .binding_store(b.binding_id)
+        .list_local_dismissed()
+        .expect("dismissed");
+    assert_eq!(
+        dismissed.len(),
+        2,
+        "OnDemand eviction must mark local_dismissed to protect Telegram backups"
+    );
+    let legacy_node = store
+        .binding_store(b.binding_id)
+        .list_synced_files()
+        .expect("synced")
+        .into_iter()
+        .find(|f| f.rel_path == rel("legacy_evicted.bin"))
+        .expect("legacy row")
+        .node_id;
+    store
+        .binding_store(b.binding_id)
+        .clear_local_dismissed(&legacy_node)
+        .expect("simulate legacy row");
+
+    let _ = coord
+        .update_binding(tgtrunk_model::BindingUpdate {
+            binding_id: b.binding_id,
+            sync_mode: SyncMode::Mirror,
+            delete_policy: DeletePolicy::Mirror,
+            remote_prefix: Some(rel("Courses")),
+            evict_synced_local_now: false,
+        })
+        .await
+        .expect("switch to mirror");
+
+    let summary = coord.sync_binding(b.binding_id).await.expect("sync");
+    assert_eq!(summary.deleted_remote, 0, "must NEVER delete evicted files");
+    assert_eq!(summary.downloaded, 2, "must re-download evicted files");
+    assert_eq!(
+        std::fs::read(root.path().join("keep_me.bin")).expect("read"),
+        b"evicted-by-app"
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("legacy_evicted.bin")).expect("read"),
+        b"legacy-evicted"
+    );
+}
+
+#[tokio::test]
+async fn evicted_ondemand_files_download_when_switched_to_mirror_with_keep_remote() {
+    let clock = Arc::new(FakeClock::new(1_766_806_100));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("OnDemandKeepRemote")
+        .await
+        .expect("channel");
+    let root = TempDir::new().expect("root");
+    write_file(root.path(), "lesson.bin", b"cloud-backup");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let coord = build_coordinator(Arc::clone(&transport), Arc::clone(&store), clock, 961);
+    let b = coord
+        .add_binding(
+            root.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Lessons")),
+            SyncMode::OnDemand,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add binding");
+    let _ = coord.sync_binding(b.binding_id).await.expect("initial");
+    let ev = coord
+        .evict_binding_local_files(b.binding_id, &std::collections::HashSet::new())
+        .expect("evict");
+    assert_eq!(ev.evicted_files, 1);
+
+    let _ = coord
+        .update_binding(tgtrunk_model::BindingUpdate {
+            binding_id: b.binding_id,
+            sync_mode: SyncMode::Mirror,
+            delete_policy: DeletePolicy::KeepRemote,
+            remote_prefix: Some(rel("Lessons")),
+            evict_synced_local_now: false,
+        })
+        .await
+        .expect("switch to mirror");
+
+    let summary = coord.sync_binding(b.binding_id).await.expect("sync");
+    assert_eq!(summary.downloaded, 1);
+    assert_eq!(
+        std::fs::read(root.path().join("lesson.bin")).expect("read"),
+        b"cloud-backup"
+    );
+}

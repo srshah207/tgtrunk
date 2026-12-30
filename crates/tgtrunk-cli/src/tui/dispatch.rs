@@ -38,25 +38,7 @@ pub fn handle_key_event(
             super::modal_host::ModalKeyDecision::Quit => return Some(Action::Quit),
             super::modal_host::ModalKeyDecision::Consumed => return None,
             super::modal_host::ModalKeyDecision::Popped(kind) => {
-                match kind {
-                    super::modal_host::ModalKind::Spotlight => {
-                        views.spotlight_open = false;
-                        views.spotlight_query.clear();
-                    }
-                    super::modal_host::ModalKind::QuickLook => {
-                        views.quick_look = None;
-                    }
-                    super::modal_host::ModalKind::SyncSettingsGlobal
-                    | super::modal_host::ModalKind::CreateChannelSheet => {
-                        views.workspace.add_sync.sub_overlay =
-                            super::add_sync_sheet::AddSyncSubOverlay::None;
-                    }
-                    super::modal_host::ModalKind::SyncSettingsRow(_) => {
-                        views.workspace.sync_settings = None;
-                    }
-                    _ => {}
-                }
-                views.workspace.sync_overlay_from_modals();
+                handle_modal_popped(kind, views);
                 return None;
             }
             super::modal_host::ModalKeyDecision::ForwardToTop(kind) => {
@@ -373,25 +355,7 @@ pub(super) fn handle_mouse_event_live(
         match views.workspace.modals.handle_mouse(mouse) {
             super::modal_host::ModalMouseDecision::Consumed => return None,
             super::modal_host::ModalMouseDecision::Popped(kind) => {
-                match kind {
-                    super::modal_host::ModalKind::Spotlight => {
-                        views.spotlight_open = false;
-                        views.spotlight_query.clear();
-                    }
-                    super::modal_host::ModalKind::QuickLook => {
-                        views.quick_look = None;
-                    }
-                    super::modal_host::ModalKind::SyncSettingsGlobal
-                    | super::modal_host::ModalKind::CreateChannelSheet => {
-                        views.workspace.add_sync.sub_overlay =
-                            super::add_sync_sheet::AddSyncSubOverlay::None;
-                    }
-                    super::modal_host::ModalKind::SyncSettingsRow(_) => {
-                        views.workspace.sync_settings = None;
-                    }
-                    _ => {}
-                }
-                views.workspace.sync_overlay_from_modals();
+                handle_modal_popped(kind, views);
                 return None;
             }
             super::modal_host::ModalMouseDecision::ForwardToTop(kind) => {
@@ -1065,6 +1029,45 @@ pub(super) fn submit_add_folder(state: &mut AppState, views: &mut UiViews, ctx: 
     } else {
         views.add_folder.error = Some("Telegram not connected yet".to_owned());
     }
+}
+
+fn handle_modal_popped(kind: super::modal_host::ModalKind, views: &mut UiViews) {
+    match kind {
+        super::modal_host::ModalKind::Spotlight => {
+            views.spotlight_open = false;
+            views.spotlight_query.clear();
+        }
+        super::modal_host::ModalKind::QuickLook => {
+            views.quick_look = None;
+        }
+        super::modal_host::ModalKind::SyncSettingsGlobal
+            if views.workspace.add_sync.confirm_delete_both =>
+        {
+            views.workspace.add_sync.confirm_delete_both = false;
+            views.workspace.modals.push(kind);
+        }
+        super::modal_host::ModalKind::SyncSettingsGlobal
+        | super::modal_host::ModalKind::CreateChannelSheet => {
+            views.workspace.add_sync.sub_overlay = super::add_sync_sheet::AddSyncSubOverlay::None;
+        }
+        super::modal_host::ModalKind::SyncSettingsRow(_)
+            if views
+                .workspace
+                .sync_settings
+                .as_ref()
+                .is_some_and(|s| s.confirm_delete_both) =>
+        {
+            if let Some(sheet) = views.workspace.sync_settings.as_mut() {
+                sheet.confirm_delete_both = false;
+            }
+            views.workspace.modals.push(kind);
+        }
+        super::modal_host::ModalKind::SyncSettingsRow(_) => {
+            views.workspace.sync_settings = None;
+        }
+        _ => {}
+    }
+    views.workspace.sync_overlay_from_modals();
 }
 
 fn sync_add_sync_modals(

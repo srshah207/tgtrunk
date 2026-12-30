@@ -124,7 +124,10 @@ pub fn handle_mouse(mouse: MouseEvent, sheet: &mut AddSyncSheetState) -> Option<
 fn handle_click(target: AddSyncHitTarget, sheet: &mut AddSyncSheetState) -> Option<AddSyncIntent> {
     match target {
         AddSyncHitTarget::Cancel | AddSyncHitTarget::Backdrop => {
-            if sheet.sub_overlay == AddSyncSubOverlay::None {
+            if sheet.confirm_delete_both {
+                sheet.confirm_delete_both = false;
+                None
+            } else if sheet.sub_overlay == AddSyncSubOverlay::None {
                 Some(AddSyncIntent::Close)
             } else {
                 sheet.sub_overlay = AddSyncSubOverlay::None;
@@ -170,10 +173,22 @@ fn handle_click(target: AddSyncHitTarget, sheet: &mut AddSyncSheetState) -> Opti
         }
         AddSyncHitTarget::DeleteKeep => {
             sheet.delete_policy = DeletePolicy::KeepRemote;
+            sheet.confirm_delete_both = false;
             None
         }
         AddSyncHitTarget::DeleteMirror => {
+            if sheet.delete_policy == DeletePolicy::KeepRemote {
+                sheet.confirm_delete_both = true;
+            }
+            None
+        }
+        AddSyncHitTarget::ConfirmDeleteCancel => {
+            sheet.confirm_delete_both = false;
+            None
+        }
+        AddSyncHitTarget::ConfirmDeleteAccept => {
             sheet.delete_policy = DeletePolicy::Mirror;
+            sheet.confirm_delete_both = false;
             None
         }
         AddSyncHitTarget::SettingsCancel | AddSyncHitTarget::SettingsDone => {
@@ -254,6 +269,20 @@ fn handle_create_channel_key(
 }
 
 fn handle_settings_key(key: KeyEvent, sheet: &mut AddSyncSheetState) -> Option<AddSyncIntent> {
+    if sheet.confirm_delete_both {
+        return match key.code {
+            KeyCode::Esc => {
+                sheet.confirm_delete_both = false;
+                None
+            }
+            KeyCode::Enter => {
+                sheet.delete_policy = DeletePolicy::Mirror;
+                sheet.confirm_delete_both = false;
+                None
+            }
+            _ => None,
+        };
+    }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Esc => {

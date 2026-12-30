@@ -15,7 +15,7 @@ use tgtrunk_sync::MAX_FILE_BYTES_FREE;
 /// Evicts verified local copies inside `local_root`, returning freed bytes and kept count.
 pub fn evict_verified_local_files(
     binding_id: BindingId,
-    sync_mode: SyncMode,
+    _sync_mode: SyncMode,
     local_root: &Path,
     fs_adapter: &dyn FileSystem,
     local_store: &dyn LocalStore,
@@ -97,10 +97,8 @@ pub fn evict_verified_local_files(
             continue;
         }
 
-        // On Mirror bindings, persist local dismissal so remote backup stays safe past watcher TTL.
-        if sync_mode == SyncMode::Mirror {
-            local_store.mark_local_dismissed(&remote.node_id, &remote.rel_path)?;
-        }
+        // Always persist local dismissal before unlink so Telegram backups stay safe across mode switches.
+        local_store.mark_local_dismissed(&remote.node_id, &remote.rel_path)?;
         if let Some(parent) = abs.parent()
             && parent != local_root
         {
