@@ -58,6 +58,7 @@ fn binding_status(bid: BindingId, cid: ChannelId, root: PathBuf, mode: SyncMode)
         active_transfers: 0,
         synced_count: 0,
         sync_in_flight: false,
+        flood_wait_secs: None,
     }
 }
 

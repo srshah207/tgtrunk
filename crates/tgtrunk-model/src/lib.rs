@@ -21,8 +21,8 @@ pub use mount_types::{
     VirtualMountEntry,
 };
 pub use ports::{
-    Clock, FileSystem, LocalStore, MetadataStore, SecretStore, SyncDaemonClient, Transport,
-    VirtualDriveProvider, WorkspaceStore,
+    Clock, FileSystem, LocalStore, MetadataStore, SecretStore, SnapshotIndexEntry,
+    SnapshotIndexStore, SyncDaemonClient, Transport, VirtualDriveProvider, WorkspaceStore,
 };
 pub use types::{
     AccountInfo, AppState, BindingEvent, BindingId, BindingStatus, BindingUpdate, ChannelId,

@@ -255,10 +255,11 @@ impl OnboardingState {
             download_bytes: 0,
             cloud_only: 0,
             cloud_bytes: 0,
-            skipped_too_large: vec![(
-                RelPath::parse("raw-cut.mov").expect("static path"),
-                2_500_000_000,
-            )],
+            skipped_too_large: RelPath::parse("raw-cut.mov")
+                .ok()
+                .into_iter()
+                .map(|p| (p, 2_500_000_000))
+                .collect(),
             skipped_os: Vec::new(),
             will_namespace_existing_root: None,
         });

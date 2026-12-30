@@ -238,6 +238,7 @@ pub struct MultiBindingCoordinator<T, W, C, FFactory, MFactory> {
     bindings: Arc<StdMutex<BindingRuntimeMap<T, C>>>,
     watch_reload: Arc<Notify>,
     pipeline: PipelineLimiters,
+    snapshot_index: Option<Arc<dyn tgtrunk_model::SnapshotIndexStore>>,
 }
 
 impl<T, W, C, FFactory, MFactory> MultiBindingCoordinator<T, W, C, FFactory, MFactory>
@@ -270,7 +271,17 @@ where
             bindings: Arc::new(StdMutex::new(HashMap::new())),
             watch_reload: Arc::new(Notify::new()),
             pipeline,
+            snapshot_index: None,
         }
+    }
+
+    /// Propagates a narrow [`SnapshotIndexStore`] to every channel engine created by this coordinator.
+    pub fn with_snapshot_index(
+        mut self,
+        store: Arc<dyn tgtrunk_model::SnapshotIndexStore>,
+    ) -> Self {
+        self.snapshot_index = Some(store);
+        self
     }
 
     pub fn max_parallel_transfers(&self) -> usize {
@@ -370,6 +381,7 @@ where
                 active_transfers,
                 synced_count,
                 sync_in_flight,
+                flood_wait_secs: None,
             });
         }
         Ok(statuses)
@@ -1261,7 +1273,7 @@ where
             });
         });
 
-        let engine = TgTrunkEngine::new_with_shared_channel(
+        let mut engine = TgTrunkEngine::new_with_shared_channel(
             Arc::clone(&self.transport),
             scoped_meta,
             local_store,
@@ -1273,6 +1285,10 @@ where
             Some(sink),
             self.pipeline.clone(),
         );
+        if let Some(index) = &self.snapshot_index {
+            let meta_factory = Arc::clone(&self.meta_factory);
+            engine = engine.with_snapshot_index(Arc::clone(index), Some(meta_factory));
+        }
 
         let mut runtimes = self.lock_bindings()?;
         runtimes

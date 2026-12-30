@@ -47,6 +47,7 @@ fn sample_state() -> AppState {
         active_transfers: 0,
         synced_count: 1,
         sync_in_flight: false,
+        flood_wait_secs: None,
     });
     s.file_rows.push(FileRow {
         node_id: NodeId::new(),

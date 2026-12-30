@@ -38,6 +38,7 @@ dbg_macro = "warn"
 default_trait_access = "warn"
 doc_markdown = "warn"
 duration_suboptimal_units = "warn"
+expect_used = "warn"
 format_push_string = "warn"
 if_not_else = "warn"
 items_after_statements = "warn"
@@ -74,6 +75,7 @@ cliclack = "0.5"
 cloud-filter = "0.0.6"
 crossterm = "0.29"
 directories = "6.0"
+fs4 = { version = "1.1.1", default-features = false, features = ["sync"] }
 futures-core = "0.3"
 fuser = "0.19.0"
 getrandom = "0.4"
@@ -85,7 +87,8 @@ insta = "1.49.0"
 jiff = { version = "1.1", default-features = false, features = ["std"] }
 keyring = "4.2"
 loro = "1.21"
-muda = "0.22.3"
+minisign-verify = "0.3.0"
+muda = { version = "0.22.3", default-features = false }
 notify-debouncer-full = "0.8"
 open = "5.4.5"
 qrcode = { version = "0.14.1", default-features = false }
@@ -119,7 +122,7 @@ tokio = { version = "1", default-features = false, features = ["sync"] }
 tokio-util = { version = "0.7", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tray-icon = "0.29.0"
+tray-icon = { version = "0.29.0", default-features = false }
 tui_confirm_dialog = "0.4.1"
 tui-input = "0.15.6"
 tui-qrcode = "0.2.7"
@@ -127,5 +130,6 @@ tui-skeleton = "0.3.0"
 tui-tree-widget = "0.24.1"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4", "serde"] }
-walkdir = "3.1"
+walkdir = "2.5"
+xattr = "1.7.0"
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }

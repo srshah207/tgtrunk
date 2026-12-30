@@ -4,12 +4,15 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use tgtrunk_engine::mount_state::{
-    HydrationEvent, MountAction, plan_mount_delete, plan_mount_rename, transition_hydration,
+    HydrationEvent, MountAction, MountBindingLabel, compute_mount_folder_names,
+    partition_case_fold_collisions, plan_mount_delete, plan_mount_rename, transition_hydration,
 };
+use tgtrunk_engine::writeback::{FloodWaitScheduler, check_writeback_size_limit};
 use tgtrunk_engine::{EngineConfig, MultiBindingCoordinator};
 use tgtrunk_fs::{EchoGuard, LocalFs};
 use tgtrunk_ipc::DaemonRequestHandler;
@@ -18,12 +21,15 @@ use tgtrunk_model::{
     AccountInfo, BindingId, CachedFileEntry, CachedFilePage, ChannelId, ChannelRecord, Clock,
     DaemonAuthStep, DaemonCommand, DaemonEvent, DaemonHandshake, DaemonHealth,
     DaemonProtocolVersion, DaemonResponse, DaemonStatus, DeletePolicy, DeviceId, FileSystem,
-    HydrationState, MetadataStore, MountNodeState, NodeId, SecretStore, SyncBinding, TgTrunkError,
-    Transport, VirtualDriveProvider, WorkspaceStore,
+    HydrationState, MetadataStore, MountNodeState, NodeId, RelPath, SecretStore,
+    SnapshotIndexStore, SyncBinding, TgTrunkError, Transport, VirtualDriveProvider,
+    VirtualMountEntry, WorkspaceStore,
 };
 use tgtrunk_secrets::{KEY_API_HASH, KEY_API_ID, KeyringSecretStore, get_or_create_tdlib_db_key};
 use tgtrunk_store::SqliteWorkspaceStore;
-use tgtrunk_transport_tdlib::{AuthorizationState, TdlibConfig, TdlibTransport};
+use tgtrunk_transport_tdlib::{AuthorizationState, HydrationRequest, TdlibConfig, TdlibTransport};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use tgtrunk_transport_tdlib::{DEFAULT_HYDRATION_CACHE_BYTES, TdlibHydrationBroker};
 use tokio::sync::{RwLock, broadcast};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -61,11 +67,11 @@ impl Clock for SystemClock {
 struct RuntimeState {
     transport: Option<Arc<TdlibTransport>>,
     coordinator: Option<Arc<DaemonCoordinator>>,
+    live_mount: Option<Arc<dyn VirtualDriveProvider>>,
     watch_cancel: Option<CancellationToken>,
     watch_task: Option<tokio::task::JoinHandle<()>>,
     auth_step: DaemonAuthStep,
     account_info: Option<AccountInfo>,
-    active_transfers: usize,
 }
 
 /// Single-process owner coordinating `TDLib`, SQLite, autostart, virtual mount, and IPC fan-out.
@@ -77,6 +83,10 @@ pub struct CoordinatorDaemonBackend {
     autostart: Arc<dyn AutoStartRegistrar>,
     mount_provider: Option<Arc<dyn VirtualDriveProvider>>,
     mount_root_override: Option<PathBuf>,
+    active_hydrations: Arc<AtomicUsize>,
+    mount_requests: Arc<std::sync::Mutex<std::collections::HashMap<NodeId, HydrationRequest>>>,
+    flood_scheduler: Arc<std::sync::Mutex<FloodWaitScheduler>>,
+    mount_wb: crate::mount_worker::MountWritebackState,
     runtime: Arc<RwLock<RuntimeState>>,
     lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
     events: broadcast::Sender<DaemonEvent>,
@@ -118,14 +128,18 @@ impl CoordinatorDaemonBackend {
             autostart,
             mount_provider: default_mount_provider(),
             mount_root_override: None,
+            active_hydrations: Arc::new(AtomicUsize::new(0)),
+            mount_requests: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            flood_scheduler: Arc::new(std::sync::Mutex::new(FloodWaitScheduler::default())),
+            mount_wb: crate::mount_worker::MountWritebackState::default(),
             runtime: Arc::new(RwLock::new(RuntimeState {
                 transport: None,
                 coordinator: None,
+                live_mount: None,
                 watch_cancel: None,
                 watch_task: None,
                 auth_step: DaemonAuthStep::Starting,
                 account_info: None,
-                active_transfers: 0,
             })),
             lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
             events,
@@ -184,13 +198,14 @@ impl CoordinatorDaemonBackend {
     /// Cancels active watchers, awaits teardown, and closes `TDLib` before releasing `tgtrunkd.lock`.
     pub async fn stop_services(&self) {
         let _guard = self.lifecycle_lock.lock().await;
-        let (wc, wt, tr) = {
+        let (wc, wt, tr, live_mount) = {
             let mut rt = self.runtime.write().await;
             rt.coordinator = None;
             (
                 rt.watch_cancel.take(),
                 rt.watch_task.take(),
                 rt.transport.take(),
+                rt.live_mount.take(),
             )
         };
         if let Some(cancel) = wc {
@@ -200,7 +215,7 @@ impl CoordinatorDaemonBackend {
             let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
         }
         // Disconnect mount callbacks only; never unregister Sync Root or delete pinned files.
-        if let Some(provider) = &self.mount_provider {
+        if let Some(provider) = live_mount.as_ref().or(self.mount_provider.as_ref()) {
             let _ = provider.disconnect_callbacks().await;
         }
         let _ = tr;
@@ -330,14 +345,17 @@ impl CoordinatorDaemonBackend {
         let meta_factory: DaemonMetaFactory = Box::new(move || {
             Ok(Arc::new(LoroMetadataStore::new(peer_id)?) as Arc<dyn MetadataStore>)
         });
-        let coord = Arc::new(MultiBindingCoordinator::new(
-            transport,
-            Arc::clone(&self.ws),
-            Arc::new(SystemClock),
-            fs_factory,
-            meta_factory,
-            EngineConfig::default(),
-        ));
+        let coord = Arc::new(
+            MultiBindingCoordinator::new(
+                transport,
+                Arc::clone(&self.ws),
+                Arc::new(SystemClock),
+                fs_factory,
+                meta_factory,
+                EngineConfig::default(),
+            )
+            .with_snapshot_index(Arc::clone(&self.ws) as Arc<dyn SnapshotIndexStore>),
+        );
         let wc = self.shutdown.child_token();
         {
             let mut rt = self.runtime.write().await;
@@ -347,12 +365,25 @@ impl CoordinatorDaemonBackend {
         let mut ev_rx = coord.subscribe();
         let ev_tx = self.events.clone();
         let ev_cancel = wc.clone();
+        let ev_backend = Arc::clone(self);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     () = ev_cancel.cancelled() => break,
                     res = ev_rx.recv() => match res {
-                        Ok(ev) => { let _ = ev_tx.send(DaemonEvent::Binding(Box::new(ev))); }
+                        Ok(ev) => {
+                            let should_refresh = matches!(
+                                ev.event,
+                                tgtrunk_model::SyncEvent::Finished
+                                    | tgtrunk_model::SyncEvent::CheckpointWritten { .. }
+                            );
+                            let _ = ev_tx.send(DaemonEvent::Binding(Box::new(ev)));
+                            if should_refresh
+                                && let Err(err) = ev_backend.refresh_mount_entries().await
+                            {
+                                warn!("live mount refresh skipped: {err}");
+                            }
+                        }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             let _ = ev_tx.send(DaemonEvent::ResyncRequired);
                         }
@@ -375,13 +406,165 @@ impl CoordinatorDaemonBackend {
         if let Err(err) = self.activate_mount_if_needed().await {
             warn!("virtual mount activation skipped: {err}");
         }
+        let is_premium = coord.account_info().await.is_ok_and(|i| i.is_premium);
+        if let Err(err) = self.replay_dirty_mount_nodes(is_premium) {
+            warn!("dirty mount replay skipped: {err}");
+        }
+        // Schedule low-frequency throttled immutable snapshot auto-GC (<= 5 deletes / 6h tick).
+        let gc_backend = Arc::clone(self);
+        let gc_cancel = self.shutdown.child_token();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(tgtrunk_engine::snapshot_protocol::SNAPSHOT_GC_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    () = gc_cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        if let Err(err) = gc_backend.run_snapshot_gc_tick().await {
+                            warn!("snapshot auto-GC tick skipped: {err}");
+                        }
+                    }
+                }
+            }
+        });
     }
 
-    /// Starts the OS virtual mount only when mount-only bindings exist (avoids surprise dirs).
-    async fn activate_mount_if_needed(&self) -> Result<(), TgTrunkError> {
-        let Some(provider) = &self.mount_provider else {
-            return Ok(());
+    /// Evaluates indexed snapshot VVs per active channel and deletes up to 5 dominated stale snapshots.
+    pub async fn run_snapshot_gc_tick(&self) -> Result<usize, TgTrunkError> {
+        let Some(transport) = self.runtime.read().await.transport.clone() else {
+            return Ok(0);
         };
+        let now = SystemClock.now_unix();
+        let meta = LoroMetadataStore::new(1)?;
+        let channels = self.ws.list_channels()?;
+        let bindings = self.ws.list_bindings()?;
+        let mount_bindings = self.ws.list_mount_only_bindings()?;
+        let mut deleted_total = 0_usize;
+
+        for ch in channels {
+            let active = bindings
+                .iter()
+                .chain(mount_bindings.iter())
+                .any(|b| b.channel_id == ch.channel_id && !b.paused);
+            if !active {
+                continue;
+            }
+            let can_write = self
+                .flood_scheduler
+                .lock()
+                .ok()
+                .is_none_or(|mut s| s.can_write(ch.channel_id, now));
+            if !can_write {
+                continue;
+            }
+            let indexed = self.ws.list_snapshot_index_entries(ch.channel_id)?;
+            if indexed.len() < 3 {
+                continue;
+            }
+            let snaps: Vec<tgtrunk_engine::snapshot_protocol::GcSnapshot> = indexed
+                .iter()
+                .map(|r| tgtrunk_engine::snapshot_protocol::GcSnapshot {
+                    msg_id: r.msg_id,
+                    base_max_msg_id: r.base_max_msg_id,
+                    created_unix: r.created_at,
+                    vv: r.vv_blob.clone(),
+                })
+                .collect();
+            let cands: Vec<tgtrunk_engine::snapshot_protocol::GcCandidate> = indexed
+                .iter()
+                .map(|r| tgtrunk_engine::snapshot_protocol::GcCandidate {
+                    msg_id: r.msg_id,
+                    created_unix: r.created_at,
+                    vv: r.vv_blob.clone(),
+                })
+                .collect();
+            let to_delete = tgtrunk_engine::snapshot_protocol::select_gc_deletions_capped(
+                &snaps,
+                &cands,
+                now,
+                |newer, older| meta.vv_strictly_dominates(newer, older).unwrap_or(false),
+            );
+            if !to_delete.is_empty() {
+                transport.delete_messages(ch.channel_id, &to_delete).await?;
+                // Prune deleted snapshots locally so dead rows never inflate the >= 2 quorum.
+                for msg_id in &to_delete {
+                    let _ = self.ws.delete_snapshot_index_entry(ch.channel_id, *msg_id);
+                }
+                deleted_total += to_delete.len();
+            }
+        }
+        Ok(deleted_total)
+    }
+
+    /// Scans `dirty_local` nodes after reboot, verifies SHA-256 + size cap, and queues uploads.
+    pub fn replay_dirty_mount_nodes(&self, is_premium: bool) -> Result<usize, TgTrunkError> {
+        let dirty_nodes = self.ws.list_dirty_mount_nodes()?;
+        let mut replayed = 0_usize;
+        for mut state in dirty_nodes {
+            if let Err(err) = check_writeback_size_limit(state.size_bytes, is_premium) {
+                state.hydration_state = HydrationState::Error;
+                state.last_error = Some(err.to_string());
+                state.updated_at = SystemClock.now_unix();
+                self.ws.upsert_mount_node_state(&state)?;
+                continue;
+            }
+            let Some(staged_path) = state.staged_path.clone() else {
+                state.hydration_state = HydrationState::Error;
+                state.last_error = Some("missing staged file for pending upload".to_owned());
+                state.updated_at = SystemClock.now_unix();
+                self.ws.upsert_mount_node_state(&state)?;
+                continue;
+            };
+            // If the file vanished while offline, route through DeletePolicy + cumulative Mass-Delete Guard.
+            if !staged_path.exists() {
+                let _ = self.delete_virtual_node(state.binding_id, state.node_id);
+                continue;
+            }
+            // Re-hash if the user kept editing while tgtrunkd was stopped instead of failing permanently.
+            match tgtrunk_fs::sha256_path(&staged_path) {
+                Ok(actual_sha) => {
+                    if state.staged_sha256.as_ref() != Some(&actual_sha) {
+                        state.staged_sha256 = Some(actual_sha);
+                        state.updated_at = SystemClock.now_unix();
+                        self.ws.upsert_mount_node_state(&state)?;
+                    }
+                }
+                Err(err) if crate::mount_worker::is_sharing_violation_error(&err) => {
+                    continue;
+                }
+                Err(err) => {
+                    state.hydration_state = HydrationState::Error;
+                    state.last_error = Some(err.to_string());
+                    state.updated_at = SystemClock.now_unix();
+                    self.ws.upsert_mount_node_state(&state)?;
+                    continue;
+                }
+            }
+            let store = self.ws.binding_store(state.binding_id);
+            let rel_path = match store.get_synced_file_by_node(&state.node_id)? {
+                Some(entry) => entry.rel_path,
+                None => {
+                    let Some(name) = staged_path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    RelPath::parse(name)?
+                }
+            };
+            store.enqueue_job(
+                tgtrunk_model::QueueJobKind::Upload,
+                Some(state.node_id),
+                &rel_path,
+                None,
+            )?;
+            replayed += 1;
+        }
+        Ok(replayed)
+    }
+
+    /// Starts the OS virtual mount and publishes placeholders when mount-only bindings exist.
+    async fn activate_mount_if_needed(&self) -> Result<(), TgTrunkError> {
         let mount_bindings = self.ws.list_mount_only_bindings()?;
         if mount_bindings.is_empty() {
             return Ok(());
@@ -400,6 +583,278 @@ impl CoordinatorDaemonBackend {
                 )));
             }
         }
+        let (entries, hydration_map) = self.collect_mount_entries(&mount_bindings)?;
+        if let Ok(mut guard) = self.mount_requests.lock() {
+            *guard = hydration_map;
+        }
+        let transport = self.runtime.read().await.transport.clone();
+
+        let transport_for_worker = transport.clone();
+        #[cfg(target_os = "windows")]
+        let win_cfapi_handle: Option<Arc<tgtrunk_mount_windows::WindowsCfapiProvider>>;
+        #[cfg(target_os = "windows")]
+        let provider: Option<Arc<dyn VirtualDriveProvider>> = match transport {
+            Some(tr) => {
+                let broker = Arc::new(TdlibHydrationBroker::new(
+                    tr.range_fetcher(),
+                    DEFAULT_HYDRATION_CACHE_BYTES,
+                ));
+                let requests = Arc::clone(&self.mount_requests);
+                let cancels: Arc<
+                    std::sync::Mutex<std::collections::HashMap<NodeId, CancellationToken>>,
+                > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+                let active_counter = Arc::clone(&self.active_hydrations);
+                let handle = tokio::runtime::Handle::current();
+                let cancels_fetch = Arc::clone(&cancels);
+                let files_dir_win = self.data_dir.join("tdlib").join("files");
+                let fetch: tgtrunk_mount_windows::HydrationCallback =
+                    Arc::new(move |node_id, offset, dst| {
+                        let req = requests
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(&node_id).cloned())
+                            .ok_or_else(|| {
+                                TgTrunkError::NotFound(format!(
+                                    "mount node '{node_id}' not indexed"
+                                ))
+                            })?;
+                        // Check TDLib's actual volume before downloading sparse prefetch bytes.
+                        let check_bytes = req
+                            .total_size
+                            .min(tgtrunk_transport_tdlib::PREFETCH_WINDOW_BYTES);
+                        crate::mount_worker::check_mount_transfer_disk_space(
+                            &files_dir_win,
+                            check_bytes,
+                        )?;
+                        let token = CancellationToken::new();
+                        if let Ok(mut guard) = cancels_fetch.lock() {
+                            guard.insert(node_id, token.clone());
+                        }
+                        active_counter.fetch_add(1, Ordering::Relaxed);
+                        let res = handle.block_on(broker.read_chunk(&req, offset, dst, token));
+                        active_counter.fetch_sub(1, Ordering::Relaxed);
+                        if let Ok(mut guard) = cancels_fetch.lock() {
+                            guard.remove(&node_id);
+                        }
+                        res
+                    });
+                let cancel_cb: tgtrunk_mount_windows::CancelCallback = Arc::new(move |node_id| {
+                    if let Ok(guard) = cancels.lock()
+                        && let Some(token) = guard.get(&node_id)
+                    {
+                        token.cancel();
+                    }
+                });
+                // Sub-10ms local policy callbacks only — never call TDLib/network inside CFAPI callbacks.
+                let backend_del = self.clone();
+                let delete_cb: tgtrunk_mount_windows::DeleteCallback = Arc::new(move |node_id| {
+                    let bindings = backend_del.ws.list_mount_only_bindings()?;
+                    for b in bindings {
+                        if backend_del
+                            .ws
+                            .binding_store(b.binding_id)
+                            .get_synced_file_by_node(&node_id)?
+                            .is_some()
+                        {
+                            return backend_del.delete_virtual_node(b.binding_id, node_id);
+                        }
+                    }
+                    Ok(())
+                });
+                let backend_ren = self.clone();
+                let rename_root = home.clone();
+                let rename_cb: tgtrunk_mount_windows::RenameCallback =
+                    Arc::new(move |node_id, target| {
+                        let target_path = Path::new(target);
+                        let maps = crate::mount_worker::build_mount_folder_maps(&backend_ren.ws)?;
+                        let bindings = backend_ren.ws.list_mount_only_bindings()?;
+                        for b in bindings {
+                            let store = backend_ren.ws.binding_store(b.binding_id);
+                            if let Some(entry) = store.get_synced_file_by_node(&node_id)? {
+                                let new_rel = crate::mount_worker::evaluate_mount_rename(
+                                    &rename_root,
+                                    b.binding_id,
+                                    target_path,
+                                    &maps,
+                                    true,
+                                )?;
+                                backend_ren.ws.rename_virtual_subtree(
+                                    b.binding_id,
+                                    Some(&node_id),
+                                    &entry.rel_path,
+                                    &new_rel,
+                                )?;
+                                return Ok(());
+                            }
+                        }
+                        Ok(())
+                    });
+                let backend_dir_del = self.clone();
+                let dir_delete_cb: tgtrunk_mount_windows::DirDeleteCallback =
+                    Arc::new(move |rel_dir| {
+                        let maps =
+                            crate::mount_worker::build_mount_folder_maps(&backend_dir_del.ws)?;
+                        let normalized = rel_dir.replace('\\', "/");
+                        let Some((folder, inner)) = normalized.split_once('/') else {
+                            return Err(TgTrunkError::InvalidState(
+                                "channel root directory delete blocked".to_owned(),
+                            ));
+                        };
+                        let Some(&bid) = maps.folder_to_binding.get(&folder.to_lowercase()) else {
+                            return Err(TgTrunkError::InvalidState(
+                                "unmapped directory delete blocked".to_owned(),
+                            ));
+                        };
+                        let prefix = format!("{inner}/");
+                        let files = backend_dir_del.ws.binding_store(bid).list_synced_files()?;
+                        for file in files {
+                            let path_str = file.rel_path.as_str();
+                            if path_str == inner || path_str.starts_with(&prefix) {
+                                backend_dir_del.delete_virtual_node(bid, file.node_id)?;
+                            }
+                        }
+                        Ok(())
+                    });
+                let backend_dir_ren = self.clone();
+                let dir_rename_root = home.clone();
+                let dir_rename_cb: tgtrunk_mount_windows::DirRenameCallback =
+                    Arc::new(move |rel_dir, target| {
+                        let maps =
+                            crate::mount_worker::build_mount_folder_maps(&backend_dir_ren.ws)?;
+                        let normalized = rel_dir.replace('\\', "/");
+                        let Some((folder, inner)) = normalized.split_once('/') else {
+                            return Err(TgTrunkError::InvalidState(
+                                "channel root directory rename blocked".to_owned(),
+                            ));
+                        };
+                        let Some(&source_bid) = maps.folder_to_binding.get(&folder.to_lowercase())
+                        else {
+                            return Err(TgTrunkError::InvalidState(
+                                "unmapped directory rename blocked".to_owned(),
+                            ));
+                        };
+                        let old_rel = RelPath::parse(inner)?;
+                        let new_rel = crate::mount_worker::evaluate_mount_rename(
+                            &dir_rename_root,
+                            source_bid,
+                            Path::new(target),
+                            &maps,
+                            true,
+                        )?;
+                        backend_dir_ren
+                            .ws
+                            .rename_virtual_subtree(source_bid, None, &old_rel, &new_rel)?;
+                        Ok(())
+                    });
+                let cfapi = Arc::new(
+                    tgtrunk_mount_windows::WindowsCfapiProvider::new()
+                        .with_hydration_callback(fetch)
+                        .with_cancel_callback(cancel_cb)
+                        .with_delete_callback(delete_cb)
+                        .with_dir_delete_callback(dir_delete_cb)
+                        .with_rename_callback(rename_cb)
+                        .with_dir_rename_callback(dir_rename_cb),
+                );
+                win_cfapi_handle = Some(Arc::clone(&cfapi));
+                Some(cfapi as Arc<dyn VirtualDriveProvider>)
+            }
+            None => {
+                win_cfapi_handle = None;
+                self.mount_provider.clone()
+            }
+        };
+        #[cfg(target_os = "linux")]
+        let provider: Option<Arc<dyn VirtualDriveProvider>> = match transport {
+            Some(tr) => {
+                // Bridge sync FUSE threads to Tokio via bounded channel so callbacks never call Handle::block_on.
+                type FuseReadJob = (
+                    HydrationRequest,
+                    u64,
+                    usize,
+                    std::sync::mpsc::SyncSender<Result<Vec<u8>, TgTrunkError>>,
+                );
+                let broker = Arc::new(TdlibHydrationBroker::new(
+                    tr.range_fetcher(),
+                    DEFAULT_HYDRATION_CACHE_BYTES,
+                ));
+                let (job_tx, mut job_rx) = tokio::sync::mpsc::channel::<FuseReadJob>(16);
+                let active_worker = Arc::clone(&self.active_hydrations);
+                let worker_cancel = self.shutdown.child_token();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            () = worker_cancel.cancelled() => break,
+                            maybe_job = job_rx.recv() => {
+                                let Some((req, offset, len, reply_tx)) = maybe_job else { break };
+                                let broker = Arc::clone(&broker);
+                                let active = Arc::clone(&active_worker);
+                                tokio::spawn(async move {
+                                    active.fetch_add(1, Ordering::Relaxed);
+                                    let mut buf = vec![0_u8; len];
+                                    let res = broker
+                                        .read_chunk(&req, offset, &mut buf, CancellationToken::new())
+                                        .await
+                                        .map(|n| {
+                                            buf.truncate(n);
+                                            buf
+                                        });
+                                    active.fetch_sub(1, Ordering::Relaxed);
+                                    let _ = reply_tx.send(res);
+                                });
+                            }
+                        }
+                    }
+                });
+                let requests = Arc::clone(&self.mount_requests);
+                let files_dir_linux = self.data_dir.join("tdlib").join("files");
+                let fetch: tgtrunk_mount_linux::HydrationCallback =
+                    Arc::new(move |node_id, offset, dst| {
+                        let req = requests
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(&node_id).cloned())
+                            .ok_or_else(|| {
+                                TgTrunkError::NotFound(format!(
+                                    "mount node '{node_id}' not indexed"
+                                ))
+                            })?;
+                        let check_bytes = req
+                            .total_size
+                            .min(tgtrunk_transport_tdlib::PREFETCH_WINDOW_BYTES);
+                        crate::mount_worker::check_mount_transfer_disk_space(
+                            &files_dir_linux,
+                            check_bytes,
+                        )?;
+                        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                        job_tx
+                            .blocking_send((req, offset, dst.len(), reply_tx))
+                            .map_err(|_| {
+                                TgTrunkError::Transport("FUSE hydration worker closed".to_owned())
+                            })?;
+                        let bytes =
+                            reply_rx
+                                .recv_timeout(Duration::from_secs(65))
+                                .map_err(|_| {
+                                    TgTrunkError::Transport("FUSE hydration timed out".to_owned())
+                                })??;
+                        let n = bytes.len().min(dst.len());
+                        dst[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    });
+                Some(Arc::new(
+                    tgtrunk_mount_linux::LinuxFuseProvider::new().with_hydration_callback(fetch),
+                ))
+            }
+            None => self.mount_provider.clone(),
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        let provider = {
+            let _ = transport;
+            self.mount_provider.clone()
+        };
+        let Some(provider) = provider else {
+            return Ok(());
+        };
         tgtrunk_engine::mount_state::ensure_owned_mount_root(&home)?;
         #[cfg(target_os = "windows")]
         if let Ok(exe) = std::env::current_exe() {
@@ -407,24 +862,258 @@ impl CoordinatorDaemonBackend {
         }
         provider
             .register_root(&tgtrunk_model::MountRootConfig {
-                mount_root: home,
+                mount_root: home.clone(),
                 display_name: "TgTrunk".to_owned(),
                 max_cache_bytes: 5 * 1024 * 1024 * 1024,
             })
-            .await
+            .await?;
+        #[cfg(target_os = "windows")]
+        if let Some(cfapi) = &win_cfapi_handle
+            && let Err(err) = cfapi.seed_published_index(&entries)
+        {
+            warn!("failed seeding PublishedIndex on cold restart: {err}");
+        }
+        provider.publish_entries(&entries).await?;
+        self.runtime.write().await.live_mount = Some(provider);
+        let wb_cancel = self.shutdown.child_token();
+        crate::mount_worker::spawn_mount_fs_watcher(
+            home.clone(),
+            self.mount_wb.clone(),
+            Arc::clone(&self.ws),
+            wb_cancel.clone(),
+        );
+        let flush_backend = self.clone();
+        let flush_cancel = wb_cancel.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(250));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    () = flush_cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        if let Err(err) = flush_backend.flush_mount_writebacks(std::time::Instant::now()) {
+                            warn!("mount writeback flush skipped: {err}");
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(tr) = transport_for_worker {
+            let drain_backend = self.clone();
+            let drain_home = home;
+            #[cfg(target_os = "windows")]
+            let sync_marker: Option<crate::mount_worker::PlaceholderSyncMarker> =
+                win_cfapi_handle.as_ref().map(|cfapi| {
+                    let cf = Arc::clone(cfapi);
+                    Arc::new(move |path: &Path, node_id: NodeId, is_existing: bool| {
+                        if is_existing {
+                            cf.mark_placeholder_in_sync(path)
+                        } else {
+                            cf.convert_file_to_placeholder(path, node_id)
+                        }
+                    }) as crate::mount_worker::PlaceholderSyncMarker
+                });
+            #[cfg(not(target_os = "windows"))]
+            let sync_marker: Option<crate::mount_worker::PlaceholderSyncMarker> = None;
+            tokio::spawn(async move {
+                let device_id = drain_backend
+                    .ws
+                    .load_device_id()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(DeviceId::new);
+                let peer_id = (device_id.as_uuid().as_u128() as u64).max(1);
+                let Ok(meta_store) = LoroMetadataStore::new(peer_id) else {
+                    return;
+                };
+                let meta = Arc::new(meta_store);
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        () = wb_cancel.cancelled() => break,
+                        _ = ticker.tick() => {
+                            let is_premium = drain_backend
+                                .runtime
+                                .read()
+                                .await
+                                .account_info
+                                .as_ref()
+                                .is_some_and(|i| i.is_premium);
+                            let Ok(folder_maps) =
+                                crate::mount_worker::build_mount_folder_maps(&drain_backend.ws)
+                            else {
+                                continue;
+                            };
+                            let ctx = crate::mount_worker::DrainMountContext {
+                                mount_root: &drain_home,
+                                data_dir: &drain_backend.data_dir,
+                                device_id,
+                                is_premium,
+                                now_unix: SystemClock.now_unix(),
+                                folder_maps: &folder_maps,
+                                channel_spacing: crate::mount_worker::DEFAULT_CHANNEL_SPACING,
+                                sync_marker: sync_marker.as_ref(),
+                            };
+                            if let Err(err) = crate::mount_worker::drain_mount_upload_queue_once(
+                                &drain_backend.ws,
+                                &tr,
+                                &meta,
+                                &drain_backend.mount_wb,
+                                &drain_backend.flood_scheduler,
+                                &drain_backend.events,
+                                &ctx,
+                            )
+                            .await
+                            {
+                                warn!("mount upload drain skipped: {err}");
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Flushes debounced mount edits/deletes, enforcing cumulative Mass-Delete Guard per binding.
+    pub fn flush_mount_writebacks(
+        &self,
+        now: std::time::Instant,
+    ) -> Result<tgtrunk_engine::writeback::WritebackFlushOutcome, TgTrunkError> {
+        crate::mount_worker::flush_coalesced_mount_events(
+            self.ws.as_ref(),
+            &self.mount_wb,
+            &self.events,
+            now,
+            SystemClock.now_unix(),
+        )
+    }
+
+    /// Re-snapshots mount-only bindings and pushes diffs to the live virtual mount without restart.
+    pub async fn refresh_mount_entries(&self) -> Result<(), TgTrunkError> {
+        let live_mount = self.runtime.read().await.live_mount.clone();
+        let Some(provider) = live_mount else {
+            return self.activate_mount_if_needed().await;
+        };
+        let ws = Arc::clone(&self.ws);
+        let backend = self.clone();
+        let (entries, hydration_map) = run_blocking(move || {
+            let mount_bindings = ws.list_mount_only_bindings()?;
+            backend.collect_mount_entries(&mount_bindings)
+        })
+        .await?;
+        if let Ok(mut guard) = self.mount_requests.lock() {
+            *guard = hydration_map;
+        }
+        // Call OS mount adapter strictly outside SQLite locks.
+        provider.publish_entries(&entries).await
+    }
+
+    fn collect_mount_entries(
+        &self,
+        mount_bindings: &[SyncBinding],
+    ) -> Result<
+        (
+            Vec<VirtualMountEntry>,
+            std::collections::HashMap<NodeId, HydrationRequest>,
+        ),
+        TgTrunkError,
+    > {
+        let channels: std::collections::HashMap<ChannelId, String> = self
+            .ws
+            .list_channels()?
+            .into_iter()
+            .map(|c| (c.channel_id, c.title))
+            .collect();
+        let labels: Vec<MountBindingLabel> = mount_bindings
+            .iter()
+            .map(|b| MountBindingLabel {
+                binding_id: b.binding_id,
+                channel_title: channels
+                    .get(&b.channel_id)
+                    .cloned()
+                    .unwrap_or_else(|| "Untitled channel".to_owned()),
+                remote_prefix: b.remote_prefix.clone(),
+            })
+            .collect();
+        let folder_names = compute_mount_folder_names(&labels);
+        let mut entries = Vec::new();
+        let mut requests = std::collections::HashMap::new();
+        for binding in mount_bindings {
+            let Some(folder) = folder_names.get(&binding.binding_id) else {
+                continue;
+            };
+            let title = channels
+                .get(&binding.channel_id)
+                .cloned()
+                .unwrap_or_else(|| "Untitled channel".to_owned());
+            let files = self
+                .ws
+                .binding_store(binding.binding_id)
+                .list_synced_files()?;
+            let raw_pairs: Vec<(NodeId, RelPath)> = files
+                .iter()
+                .map(|f| (f.node_id, f.rel_path.clone()))
+                .collect();
+            let (kept, collisions) = partition_case_fold_collisions(&raw_pairs);
+            let allowed_nodes: HashSet<NodeId> = kept.into_iter().map(|(id, _)| id).collect();
+            for (node_id, rel_path, reason) in collisions {
+                warn!(
+                    binding_id = %binding.binding_id,
+                    %node_id,
+                    path = %rel_path,
+                    %reason,
+                    "skipping colliding virtual mount entry"
+                );
+            }
+            for file in files {
+                if !allowed_nodes.contains(&file.node_id) {
+                    continue;
+                }
+                let rel_str = format!("{}/{}", folder.as_str(), file.rel_path.as_str());
+                let Ok(mount_rel_path) = RelPath::parse(&rel_str) else {
+                    continue;
+                };
+                let hydration_state = self
+                    .ws
+                    .get_mount_node_state(binding.binding_id, &file.node_id)?
+                    .map_or(HydrationState::Cloud, |s| s.hydration_state);
+                requests.insert(
+                    file.node_id,
+                    HydrationRequest {
+                        channel_id: binding.channel_id,
+                        msg_id: file.msg_id,
+                        remote_file_id: file.remote_file_id.clone(),
+                        total_size: file.size,
+                    },
+                );
+                entries.push(VirtualMountEntry {
+                    binding_id: binding.binding_id,
+                    node_id: file.node_id,
+                    mount_rel_path,
+                    size_bytes: file.size,
+                    modified_at: file.mtime,
+                    is_dir: false,
+                    hydration_state,
+                    channel_title: title.clone(),
+                });
+            }
+        }
+        Ok((entries, requests))
     }
 
     async fn build_status(&self) -> DaemonStatus {
         // Snapshot runtime handles and release the RwLock before SQLite/WalkDir/autostart I/O.
-        let (coord, auth_step, account_info, active_transfers) = {
+        let (coord, auth_step, account_info) = {
             let rt = self.runtime.read().await;
             (
                 rt.coordinator.clone(),
                 rt.auth_step,
                 rt.account_info.clone(),
-                rt.active_transfers,
             )
         };
+        let active_hydrations = self.active_hydrations.load(Ordering::Relaxed);
         let backend = self.clone();
         let (bindings, autostart_enabled, tdlib_cache_bytes) =
             tokio::task::spawn_blocking(move || {
@@ -443,6 +1132,11 @@ impl CoordinatorDaemonBackend {
             .await
             .unwrap_or_default();
         let paused_deletes_total: usize = bindings.iter().map(|b| b.blocked_deletes).sum();
+        let active_transfers: usize = bindings
+            .iter()
+            .map(|b| b.active_transfers)
+            .sum::<usize>()
+            .saturating_add(active_hydrations);
         let syncing = bindings.iter().any(|b| b.sync_in_flight);
         let all_paused = !bindings.is_empty() && bindings.iter().all(|b| b.binding.paused);
         let health = if matches!(
@@ -462,6 +1156,11 @@ impl CoordinatorDaemonBackend {
         } else {
             DaemonHealth::Running
         };
+        let flood_wait_secs = self
+            .flood_scheduler
+            .lock()
+            .ok()
+            .and_then(|mut s| s.max_remaining_secs(SystemClock.now_unix()));
         DaemonStatus {
             protocol_version: DaemonProtocolVersion::CURRENT,
             daemon_version: self.version.clone(),
@@ -474,6 +1173,7 @@ impl CoordinatorDaemonBackend {
             active_transfers,
             paused_deletes_total,
             tdlib_cache_bytes,
+            flood_wait_secs,
         }
     }
 
@@ -481,31 +1181,50 @@ impl CoordinatorDaemonBackend {
         &self,
         coord: Option<&DaemonCoordinator>,
     ) -> Result<Vec<tgtrunk_model::BindingStatus>, TgTrunkError> {
-        if let Some(c) = coord {
-            return c.list_statuses();
-        }
-        let channels = self
-            .ws
-            .list_channels()?
-            .into_iter()
-            .map(|c| (c.channel_id, c))
-            .collect::<std::collections::HashMap<_, _>>();
-        let mut out = Vec::new();
-        for binding in self.ws.list_bindings()? {
-            let store = self.ws.binding_store(binding.binding_id);
-            let ch = channels.get(&binding.channel_id);
-            out.push(tgtrunk_model::BindingStatus {
-                checkpoint_msg_id: ch.and_then(|c| c.checkpoint_msg_id),
-                channel_title: ch
-                    .map_or_else(|| "Untitled channel".to_owned(), |c| c.title.clone()),
-                pending_jobs: store.list_pending_jobs()?.len(),
-                blocked_deletes: 0,
-                index_unavailable: false,
-                active_transfers: 0,
-                synced_count: store.list_synced_files()?.len(),
-                sync_in_flight: false,
-                binding,
-            });
+        let now = SystemClock.now_unix();
+        let mut out = if let Some(c) = coord {
+            c.list_statuses()?
+        } else {
+            let channels = self
+                .ws
+                .list_channels()?
+                .into_iter()
+                .map(|c| (c.channel_id, c))
+                .collect::<std::collections::HashMap<_, _>>();
+            let mut list = Vec::new();
+            for binding in self.ws.list_bindings()? {
+                let store = self.ws.binding_store(binding.binding_id);
+                let ch = channels.get(&binding.channel_id);
+                list.push(tgtrunk_model::BindingStatus {
+                    checkpoint_msg_id: ch.and_then(|c| c.checkpoint_msg_id),
+                    channel_title: ch
+                        .map_or_else(|| "Untitled channel".to_owned(), |c| c.title.clone()),
+                    pending_jobs: store.list_pending_jobs()?.len(),
+                    blocked_deletes: 0,
+                    index_unavailable: false,
+                    active_transfers: 0,
+                    synced_count: store.list_synced_files()?.len(),
+                    sync_in_flight: false,
+                    flood_wait_secs: None,
+                    binding,
+                });
+            }
+            list
+        };
+        for st in &mut out {
+            st.flood_wait_secs = self
+                .flood_scheduler
+                .lock()
+                .ok()
+                .and_then(|mut s| s.remaining_secs(st.binding.channel_id, now));
+            let mount_blocked = self
+                .mount_wb
+                .blocked_deletes
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&st.binding.binding_id).map(Vec::len))
+                .unwrap_or(0);
+            st.blocked_deletes = st.blocked_deletes.saturating_add(mount_blocked);
         }
         Ok(out)
     }
@@ -617,11 +1336,19 @@ impl CoordinatorDaemonBackend {
                 let _ = self.ws.delete_mount_node_state(binding_id, &node_id);
             }
             MountAction::EnqueueMirrorDelete => {
-                // Avoid bypassing the mass-delete guard by enqueueing DeleteRemote directly.
-                return Err(TgTrunkError::InvalidState(
-                    "mirror virtual-mount delete must run through live coordinator sync (planned in M3.5b)"
-                        .to_owned(),
-                ));
+                // Stage into the 2.5s coalescer so sequential Explorer deletes evaluate cumulatively
+                // against the pre-batch synced_count (and safe-save rename swaps collapse into edits).
+                let total_synced = store.list_synced_files()?.len();
+                let mut coalescer = self.mount_wb.coalescer.lock().map_err(|_| {
+                    TgTrunkError::InvalidState("writeback coalescer poisoned".to_owned())
+                })?;
+                coalescer.push_delete_with_baseline(
+                    binding_id,
+                    node_id,
+                    entry.rel_path,
+                    total_synced,
+                    std::time::Instant::now(),
+                );
             }
         }
         Ok(())
@@ -879,22 +1606,44 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
             DaemonCommand::RenameVirtualPath {
                 from_binding,
                 to_binding,
-                ..
+                node_id,
+                new_rel_path,
             } => {
                 let backend = self.clone();
                 let res = run_blocking(move || {
                     let (from_ch, _) = backend.resolve_binding_meta(from_binding)?;
                     let (to_ch, _) = backend.resolve_binding_meta(to_binding)?;
                     plan_mount_rename(from_ch, to_ch)?;
-                    // Never return fake Ack until live CRDT/remote rename is wired (M3.5b).
-                    Err(TgTrunkError::InvalidState(
-                        "same-channel virtual-mount rename requires live remote metadata sync (planned in M3.5b)"
-                            .to_owned(),
-                    ))
+                    if from_binding != to_binding {
+                        return Err(TgTrunkError::InvalidState(
+                            "moving across separate binding prefixes is not supported; copy instead"
+                                .to_owned(),
+                        ));
+                    }
+                    let old_rel = backend
+                        .ws
+                        .binding_store(from_binding)
+                        .get_synced_file_by_node(&node_id)?
+                        .map(|e| e.rel_path)
+                        .ok_or_else(|| TgTrunkError::NotFound("file entry not found".to_owned()))?;
+                    backend
+                        .ws
+                        .rename_virtual_subtree(
+                            from_binding,
+                            Some(&node_id),
+                            &old_rel,
+                            &new_rel_path,
+                        )
+                        .map(|_| ())
                 })
                 .await;
                 match res {
-                    Ok(()) => DaemonResponse::Ack,
+                    Ok(()) => {
+                        if let Err(err) = self.refresh_mount_entries().await {
+                            warn!("mount refresh after rename skipped: {err}");
+                        }
+                        DaemonResponse::Ack
+                    }
                     Err(err) => err_reply(err),
                 }
             }
@@ -909,6 +1658,26 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
                 }
             }
             DaemonCommand::ConfirmBlockedDeletes { binding_id } => {
+                if let Ok(mut blocked_map) = self.mount_wb.blocked_deletes.lock()
+                    && let Some(deletes) = blocked_map.remove(&binding_id)
+                {
+                    let store = self.ws.binding_store(binding_id);
+                    for (node_id, rel_path) in deletes {
+                        let msg_id = store
+                            .get_synced_file_by_node(&node_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|e| e.msg_id);
+                        let _ = store.enqueue_job(
+                            tgtrunk_model::QueueJobKind::DeleteRemote,
+                            Some(node_id),
+                            &rel_path,
+                            msg_id,
+                        );
+                        let _ = self.ws.delete_mount_node_state(binding_id, &node_id);
+                    }
+                    return DaemonResponse::Ack;
+                }
                 let Some(coord) = self.runtime.read().await.coordinator.clone() else {
                     return err_reply("Telegram not connected yet");
                 };
@@ -1026,7 +1795,14 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
                     }
                 };
                 match res {
-                    Ok(binding) => DaemonResponse::Binding(binding),
+                    Ok(binding) => {
+                        if binding.local_root.is_none()
+                            && let Err(err) = self.refresh_mount_entries().await
+                        {
+                            warn!("dynamic mount refresh after CreateBinding skipped: {err}");
+                        }
+                        DaemonResponse::Binding(binding)
+                    }
                     Err(err) => err_reply(err),
                 }
             }
@@ -1068,7 +1844,12 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
                     None => self.ws.delete_binding(binding_id).map(|()| true),
                 };
                 match res {
-                    Ok(removed) => DaemonResponse::BindingRemoved(removed),
+                    Ok(removed) => {
+                        if removed && let Err(err) = self.refresh_mount_entries().await {
+                            warn!("dynamic mount refresh after RemoveBinding skipped: {err}");
+                        }
+                        DaemonResponse::BindingRemoved(removed)
+                    }
                     Err(err) => err_reply(err),
                 }
             }

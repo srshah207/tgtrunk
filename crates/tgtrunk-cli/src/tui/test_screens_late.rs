@@ -87,6 +87,7 @@ pub(super) fn mk_binding(
         active_transfers: 0,
         synced_count: 10,
         sync_in_flight: false,
+        flood_wait_secs: None,
     }
 }
 

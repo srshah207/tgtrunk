@@ -21,6 +21,8 @@ pub fn migrations() -> Migrations<'static> {
         .down(include_str!(
             "../migrations/0006_mount_and_queue_hardening.down.sql"
         )),
+        M::up(include_str!("../migrations/0007_snapshot_index.up.sql"))
+            .down(include_str!("../migrations/0007_snapshot_index.down.sql")),
     ])
 }
 
@@ -61,7 +63,7 @@ mod tests {
             .expect("enable foreign keys");
         m.to_latest(&mut conn).expect("migrate to latest");
 
-        assert_eq!(user_version(&conn), 6);
+        assert_eq!(user_version(&conn), 7);
         assert_eq!(
             table_names(&conn),
             vec![
@@ -70,6 +72,7 @@ mod tests {
                 "local_dismissed_nodes",
                 "mount_node_state",
                 "os_skipped_nodes",
+                "snapshot_index",
                 "sync_bindings",
                 "synced_files",
                 "transfer_queue",
@@ -83,7 +86,7 @@ mod tests {
 
         m.to_latest(&mut conn)
             .expect("re-migrate to latest idempotently");
-        assert_eq!(user_version(&conn), 6);
+        assert_eq!(user_version(&conn), 7);
     }
 
     #[test]
@@ -596,8 +599,11 @@ mod tests {
         )
         .expect("seed synced file");
 
-        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn)
-            .expect("upgrade v5 -> v6 with FK guard");
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("fk off");
+        m.to_version(&mut conn, 6).expect("upgrade v5 -> v6");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("fk on");
         assert_eq!(user_version(&conn), 6);
 
         let dirty_state: (String, i64) = conn
@@ -668,7 +674,58 @@ mod tests {
             .expect("query restored dirty_local");
         assert_eq!(restored_dirty, 1);
 
-        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn).expect("re-upgrade v5 -> v6");
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("fk off");
+        m.to_version(&mut conn, 6).expect("re-upgrade v5 -> v6");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("fk on");
         assert_eq!(user_version(&conn), 6);
+    }
+
+    #[test]
+    fn migrations_upgrade_populated_v6_to_v7_snapshot_index_and_round_trip() {
+        let m = migrations();
+        m.validate().expect("migrations must be valid");
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("enable foreign keys");
+        m.to_version(&mut conn, 6).expect("migrate to v6");
+        conn.execute(
+            "INSERT INTO channels (channel_id, title) VALUES (-100999, 'Archive')",
+            [],
+        )
+        .expect("seed channel");
+
+        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn)
+            .expect("upgrade v6 -> v7 with FK guard");
+        assert_eq!(user_version(&conn), 7);
+        assert!(table_names(&conn).contains(&"snapshot_index".to_owned()));
+
+        conn.execute(
+            "INSERT INTO snapshot_index (channel_id, msg_id, base_max_msg_id, created_at, vv_blob, is_legacy)
+             VALUES (-100999, 42, 10, 1700000000, X'0102', 0)",
+            [],
+        )
+        .expect("insert snapshot_index row");
+        assert!(
+            conn.execute(
+                "INSERT INTO snapshot_index (channel_id, msg_id, base_max_msg_id, created_at, vv_blob, is_legacy)
+                 VALUES (-100999, 43, 10, 1700000001, X'01', 9)",
+                [],
+            )
+            .is_err(),
+            "CHECK(is_legacy IN (0, 1)) must reject invalid values"
+        );
+
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("fk off");
+        m.to_version(&mut conn, 6).expect("downgrade v7 -> v6");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("fk on");
+        assert_eq!(user_version(&conn), 6);
+        assert!(!table_names(&conn).contains(&"snapshot_index".to_owned()));
+
+        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn).expect("re-upgrade v6 -> v7");
+        assert_eq!(user_version(&conn), 7);
     }
 }

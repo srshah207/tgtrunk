@@ -47,6 +47,7 @@ fn mirror_binding(bid: BindingId, cid: ChannelId) -> BindingStatus {
         active_transfers: 0,
         synced_count: 28,
         sync_in_flight: false,
+        flood_wait_secs: None,
     }
 }
 

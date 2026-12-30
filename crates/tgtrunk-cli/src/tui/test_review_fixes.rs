@@ -108,6 +108,7 @@ fn mk_status(
         active_transfers: 0,
         synced_count: 1,
         sync_in_flight: in_flight,
+        flood_wait_secs: None,
     }
 }
 

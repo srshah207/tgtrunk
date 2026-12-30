@@ -45,6 +45,7 @@ impl DaemonRequestHandler for TestHandler {
                 active_transfers: 0,
                 paused_deletes_total: 0,
                 tdlib_cache_bytes: 0,
+                flood_wait_secs: None,
             }),
             DaemonCommand::SetAutostart { enabled } => DaemonResponse::Autostart(enabled),
             DaemonCommand::ShutdownForUpdate => {
@@ -267,5 +268,53 @@ async fn list_cached_files_pages_through_all_entries_and_duplicate_bind_is_rejec
         assert!(err.to_string().contains("ipc bind failed"));
         cancel.cancel();
         drop(srv1);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_dir = temp.path().join("real");
+        std::fs::create_dir_all(&real_dir).expect("mkdir");
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+        let (events, _) = broadcast::channel(4);
+        let cancel = CancellationToken::new();
+        let handler: Arc<dyn DaemonRequestHandler> = Arc::new(TestHandler {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            protocol: DaemonProtocolVersion::CURRENT,
+            events,
+            shutdown: cancel.clone(),
+        });
+        let srv = IpcDaemonServer::bind(
+            IpcEndpoint::from_test_path(real_dir.join("ok.sock")),
+            Arc::clone(&handler),
+            cancel.clone(),
+        )
+        .await
+        .expect("bind in existing 0755 dir");
+        let mode = std::fs::metadata(&real_dir)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "existing socket parent dir must be tightened to 0700"
+        );
+        cancel.cancel();
+        drop(srv);
+
+        let link_dir = temp.path().join("symlink-dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink");
+        let err = IpcDaemonServer::bind(
+            IpcEndpoint::from_test_path(link_dir.join("bad.sock")),
+            handler,
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("symlinked socket parent dir must be rejected");
+        assert!(err.to_string().to_ascii_lowercase().contains("symlink"));
     }
 }

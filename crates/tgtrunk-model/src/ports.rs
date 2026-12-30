@@ -285,6 +285,32 @@ pub trait SecretStore: Send + Sync {
     fn delete(&self, key: &str) -> Result<(), TgTrunkError>;
 }
 
+/// Passive local record of one channel snapshot's encoded Loro `VersionVector` (`0007`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotIndexEntry {
+    pub channel_id: ChannelId,
+    pub msg_id: MessageId,
+    pub base_max_msg_id: MessageId,
+    /// Telegram server-assigned `message.date` (Unix seconds), never client `caption.created`.
+    pub created_at: i64,
+    pub vv_blob: Vec<u8>,
+    pub is_legacy: bool,
+}
+
+/// Narrow hexagonal port caching snapshot `VersionVectors` locally for zero-download auto-GC.
+pub trait SnapshotIndexStore: Send + Sync {
+    fn upsert_snapshot_index_entry(&self, entry: &SnapshotIndexEntry) -> Result<(), TgTrunkError>;
+    fn list_snapshot_index_entries(
+        &self,
+        channel_id: ChannelId,
+    ) -> Result<Vec<SnapshotIndexEntry>, TgTrunkError>;
+    fn delete_snapshot_index_entry(
+        &self,
+        channel_id: ChannelId,
+        msg_id: MessageId,
+    ) -> Result<(), TgTrunkError>;
+}
+
 /// Wall-clock time port so conflict names and snapshot timestamps stay deterministic in tests.
 pub trait Clock: Send + Sync {
     fn now_unix(&self) -> i64;
@@ -407,6 +433,7 @@ mod tests {
         assert_send_sync_dyn::<dyn SecretStore>();
         assert_send_sync_dyn::<dyn Clock>();
         assert_send_sync_dyn::<dyn WorkspaceStore>();
+        assert_send_sync_dyn::<dyn SnapshotIndexStore>();
         assert_send_sync_dyn::<dyn SyncDaemonClient>();
     }
 }

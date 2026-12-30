@@ -1,4 +1,5 @@
 //! Tests for immutable epoch snapshots, recovery retention, GC grace rules, and legacy upgrade.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[allow(dead_code)]
 mod support;
@@ -372,4 +373,202 @@ async fn legacy_pinned_snapshot_upgrades_to_immutable_snapshot_without_edit_medi
     assert!(new_snaps[0].file_name.as_deref().is_some_and(|n| {
         n.starts_with(&format_immutable_snapshot_name(clock.now_unix(), dev.device_id)[..18])
     }));
+}
+
+#[test]
+fn throttled_gc_deletions_caps_at_five_messages_per_tick() {
+    use tgtrunk_engine::snapshot_protocol::{MAX_GC_DELETES_PER_TICK, select_gc_deletions_capped};
+
+    let base_meta = LoroMetadataStore::new(1).expect("base");
+    let s1 = seed_doc_with_file(1, "s1.txt");
+    base_meta.import_bytes(&s1).expect("imp s1");
+    let vv1 = base_meta.version_vector();
+
+    let s2_meta = LoroMetadataStore::new(2).expect("s2");
+    s2_meta.import_bytes(&s1).expect("imp s1");
+    s2_meta
+        .import_bytes(&seed_doc_with_file(2, "s2.txt"))
+        .expect("imp s2");
+    let vv2 = s2_meta.version_vector();
+
+    let s3_meta = LoroMetadataStore::new(3).expect("s3");
+    s3_meta
+        .import_bytes(&s2_meta.export_snapshot().expect("snap"))
+        .expect("imp");
+    s3_meta
+        .import_bytes(&seed_doc_with_file(3, "s3.txt"))
+        .expect("imp s3");
+    let vv3 = s3_meta.version_vector();
+
+    let snapshots = vec![
+        GcSnapshot {
+            msg_id: MessageId::new(100),
+            base_max_msg_id: MessageId::new(0),
+            created_unix: 1000,
+            vv: vv1.clone(),
+        },
+        GcSnapshot {
+            msg_id: MessageId::new(200),
+            base_max_msg_id: MessageId::new(100),
+            created_unix: 2000,
+            vv: vv2,
+        },
+        GcSnapshot {
+            msg_id: MessageId::new(300),
+            base_max_msg_id: MessageId::new(200),
+            created_unix: 3000,
+            vv: vv3,
+        },
+    ];
+    let candidates: Vec<GcCandidate> = (1..=8)
+        .map(|i| GcCandidate {
+            msg_id: MessageId::new(i),
+            created_unix: 1000,
+            vv: vv1.clone(),
+        })
+        .collect();
+    let batch = select_gc_deletions_capped(
+        &snapshots,
+        &candidates,
+        1000 + SNAPSHOT_GC_GRACE_SECS + 10,
+        |newer, older| {
+            base_meta
+                .vv_strictly_dominates(newer, older)
+                .unwrap_or(false)
+        },
+    );
+    assert_eq!(MAX_GC_DELETES_PER_TICK, 5);
+    assert_eq!(batch.len(), 5);
+}
+
+#[test]
+fn classify_snapshot_uses_server_msg_date_instead_of_skewed_client_caption() {
+    use tgtrunk_engine::snapshot_protocol::classify_snapshot_message;
+    use tgtrunk_model::{IMMUTABLE_SNAPSHOT_KIND, ImmutableSnapshotCaption, RemoteMessage};
+
+    let dev = DeviceId::new();
+    let caption = ImmutableSnapshotCaption {
+        v: 1,
+        kind: IMMUTABLE_SNAPSHOT_KIND.to_owned(),
+        base_max_msg_id: MessageId::new(42),
+        vv_sha256: Sha256Hex::parse(&"a".repeat(64)).expect("sha"),
+        device_id: dev,
+        // Skewed +30 days ahead on sender laptop clock.
+        created_unix: 1_700_000_000 + 30 * 86_400,
+    }
+    .encode()
+    .expect("encode");
+    let msg = RemoteMessage {
+        msg_id: MessageId::new(50),
+        caption: Some(caption),
+        file_name: Some(format_immutable_snapshot_name(1_700_000_000, dev)),
+        file_size: 128,
+        remote_file_id: Some("rf-50".to_owned()),
+        date: 1_700_000_000,
+        edit_date: 0,
+        is_pinned: true,
+    };
+    let desc = classify_snapshot_message(&msg).expect("must classify");
+    assert_eq!(desc.created_unix, 1_700_000_000);
+}
+
+#[test]
+fn engine_passively_indexes_imported_snapshots_and_prunes_peer_deleted_rows() {
+    use std::sync::Mutex;
+    use tgtrunk_model::{SnapshotIndexEntry, SnapshotIndexStore};
+
+    #[derive(Default)]
+    struct MemIndex(Mutex<Vec<SnapshotIndexEntry>>);
+    impl SnapshotIndexStore for MemIndex {
+        fn upsert_snapshot_index_entry(
+            &self,
+            entry: &SnapshotIndexEntry,
+        ) -> Result<(), tgtrunk_model::TgTrunkError> {
+            let mut g = self.0.lock().expect("lock");
+            g.retain(|e| !(e.channel_id == entry.channel_id && e.msg_id == entry.msg_id));
+            g.push(entry.clone());
+            Ok(())
+        }
+        fn list_snapshot_index_entries(
+            &self,
+            channel_id: ChannelId,
+        ) -> Result<Vec<SnapshotIndexEntry>, tgtrunk_model::TgTrunkError> {
+            Ok(self
+                .0
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter(|e| e.channel_id == channel_id)
+                .cloned()
+                .collect())
+        }
+        fn delete_snapshot_index_entry(
+            &self,
+            channel_id: ChannelId,
+            msg_id: MessageId,
+        ) -> Result<(), tgtrunk_model::TgTrunkError> {
+            self.0
+                .lock()
+                .expect("lock")
+                .retain(|e| !(e.channel_id == channel_id && e.msg_id == msg_id));
+            Ok(())
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let clock = FakeClock::new(1_700_000_000);
+        let transport = FakeTransport::new(clock.clone());
+        let ch = transport
+            .create_private_channel("SnapSync")
+            .await
+            .expect("ch")
+            .id;
+        let idx_a = Arc::new(MemIndex::default());
+        let dev_a = DeviceFixture::new(
+            1,
+            transport.clone(),
+            clock.clone(),
+            ch,
+            EngineConfig::default(),
+        );
+        let engine_a = dev_a.engine.clone().with_snapshot_index(
+            std::sync::Arc::clone(&idx_a) as std::sync::Arc<dyn SnapshotIndexStore>,
+            None,
+        );
+        dev_a.write_file("hello.txt", b"world");
+        engine_a.sync_once().await.expect("sync a");
+        let a_indexed = idx_a.list_snapshot_index_entries(ch).expect("list a");
+        assert_eq!(a_indexed.len(), 1, "checkpoint write must populate index");
+
+        // Seed a phantom peer-deleted snapshot row; replay on device B must prune it.
+        let idx_b = Arc::new(MemIndex::default());
+        idx_b
+            .upsert_snapshot_index_entry(&SnapshotIndexEntry {
+                channel_id: ch,
+                msg_id: MessageId::new(999_999),
+                base_max_msg_id: MessageId::new(0),
+                created_at: 1_699_000_000,
+                vv_blob: vec![1, 2, 3],
+                is_legacy: false,
+            })
+            .expect("seed phantom");
+        let dev_b = DeviceFixture::new(2, transport, clock, ch, EngineConfig::default());
+        let engine_b = dev_b.engine.clone().with_snapshot_index(
+            std::sync::Arc::clone(&idx_b) as std::sync::Arc<dyn SnapshotIndexStore>,
+            None,
+        );
+        engine_b.sync_once().await.expect("sync b");
+        let b_indexed = idx_b.list_snapshot_index_entries(ch).expect("list b");
+        assert!(
+            b_indexed
+                .iter()
+                .all(|e| e.msg_id != MessageId::new(999_999)),
+            "peer-deleted snapshot must be pruned"
+        );
+        assert_eq!(b_indexed.len(), 1, "imported snapshot must be indexed");
+    });
 }

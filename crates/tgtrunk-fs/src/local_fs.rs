@@ -95,7 +95,7 @@ fn path_to_rel_path(
     stripped_to_rel_path(stripped)
 }
 
-fn modified_unix_secs(meta: &walkdir::Metadata) -> i64 {
+fn modified_unix_secs(meta: &fs::Metadata) -> i64 {
     meta.modified()
         .ok()
         .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())

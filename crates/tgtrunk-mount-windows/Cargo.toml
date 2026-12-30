@@ -15,6 +15,7 @@ tgtrunk-model = { path = "../tgtrunk-model" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 cloud-filter.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

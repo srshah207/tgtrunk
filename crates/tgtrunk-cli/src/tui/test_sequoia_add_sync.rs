@@ -58,6 +58,7 @@ fn sample_state_with_channels() -> (AppState, Vec<ChannelOption>) {
         active_transfers: 0,
         synced_count: 1,
         sync_in_flight: false,
+        flood_wait_secs: None,
     });
     s.file_rows.push(FileRow {
         node_id: NodeId::new(),

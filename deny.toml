@@ -1,19 +1,36 @@
 [graph]
 all-features = false
+targets = [
+  { triple = "x86_64-pc-windows-msvc" },
+  { triple = "x86_64-unknown-linux-gnu" },
+  { triple = "aarch64-apple-darwin" },
+]
 
 [advisories]
 # Flag unmaintained direct dependencies without blocking on transitive deps (loro, rat-widget, keyring).
 unmaintained = "workspace"
 ignore = [
-  # Build-dep-only zip 8.6.0 inside tdlib-rs 1.4.0 (runtime TgTrunk uses zip 9.10.1); remove once tdlib-rs bumps zip.
-  "RUSTSEC-2026-0367",
-  "RUSTSEC-2026-0368",
-  "RUSTSEC-2026-0369",
-  "RUSTSEC-2026-0429",
-  "RUSTSEC-2026-0545",
-  "RUSTSEC-2026-0546",
-  "RUSTSEC-2026-0547",
-  "RUSTSEC-2026-0548",
+  # `tdlib-rs 1.4.0` (latest) pins `zip = "^8"` (8.6.0) under feature `download-tdlib` in BOTH
+  # `[dependencies]` and `[build-dependencies]` and exports `pub mod build;` in `src/lib.rs`, so
+  # `cargo tree -e normal -i zip@8.6.0` reports it under `tdlib-rs`. Inspection of `tdlib-rs-1.4.0`
+  # confirms `zip::ZipArchive` is referenced only in `build.rs` and `src/build.rs` (build-time
+  # GitHub Release archive download); TgTrunk never calls `tdlib_rs::build` at runtime.
+  # Runtime updater uses `zip 9.10.1`. Build-time risk is mitigated by secret-free CI build jobs
+  # (`sign-and-release` is isolated). Remove all entries when `tdlib-rs` bumps to zip 9+ or drops `zip` from `[dependencies]`.
+  { id = "RUSTSEC-2026-0367", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
+  { id = "RUSTSEC-2026-0368", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
+  { id = "RUSTSEC-2026-0369", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
+  { id = "RUSTSEC-2026-0429", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
+  { id = "RUSTSEC-2026-0545", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
+  { id = "RUSTSEC-2026-0546", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
+  { id = "RUSTSEC-2026-0547", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
+  { id = "RUSTSEC-2026-0548", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
+  # Transitive `zbus 5.19.2` (patched for RUSTSEC-2026-0740) pulls these crates which were folded
+  # into `zbus 6.0`; no safe upgrade exists until `ksni`, `secret-service`, and
+  # `zbus-secret-service-keyring-store` adopt `zbus 6`.
+  { id = "RUSTSEC-2026-0370", reason = "zvariant folded into zbus 6.0; blocked on ksni/secret-service adopting zbus 6" },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names folded into zbus 6.0; blocked on ksni/secret-service adopting zbus 6" },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive folded into zbus 6.0; blocked on ksni/secret-service adopting zbus 6" },
 ]
 
 [licenses]
@@ -34,6 +51,7 @@ allow = [
   "MIT-0",
   "0BSD",
   "BSL-1.0",
+  "Unlicense", # Required by `ksni` 0.3.9 (Linux tray backend via `tray-icon`).
 ]
 confidence-threshold = 0.8
 

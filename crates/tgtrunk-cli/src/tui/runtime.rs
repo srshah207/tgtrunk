@@ -355,6 +355,7 @@ pub fn load_statuses_from_store(ws: &SqliteWorkspaceStore) -> anyhow::Result<Vec
             active_transfers: 0,
             synced_count,
             sync_in_flight: false,
+            flood_wait_secs: None,
             binding,
         });
     }

@@ -50,6 +50,7 @@ fn app_with_binding(pending_jobs: usize, sync_in_flight: bool) -> (AppState, UiV
         active_transfers: usize::from(sync_in_flight),
         synced_count: 1,
         sync_in_flight,
+        flood_wait_secs: None,
     }];
     s.file_rows = vec![FileRow {
         node_id: NodeId::new(),
@@ -342,6 +343,7 @@ fn newly_added_unsynced_folder_appears_in_live_sync_queued_while_peer_uploads() 
         active_transfers: 0,
         synced_count: 0,
         sync_in_flight: false,
+        flood_wait_secs: None,
     });
     bindings.push(BindingStatus {
         binding: SyncBinding {
@@ -362,6 +364,7 @@ fn newly_added_unsynced_folder_appears_in_live_sync_queued_while_peer_uploads() 
         active_transfers: 0,
         synced_count: 0,
         sync_in_flight: false,
+        flood_wait_secs: None,
     });
     let mut local_scans = std::collections::HashMap::new();
     local_scans.insert(

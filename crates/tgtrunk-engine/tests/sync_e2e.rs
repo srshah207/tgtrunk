@@ -1,4 +1,5 @@
 //! End-to-end multi-device tests for `tgtrunk-engine` over offline `FakeTransport`.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;
 
@@ -486,7 +487,7 @@ async fn skips_file_over_2gb_limit_without_uploading() {
     let virtual_fs = VirtualSizeFs {
         inner: LocalFs::new(dir.path().to_path_buf(), Arc::new(EchoGuard::new())),
         target_rel: RelPath::parse("huge.iso").expect("rel path"),
-        virtual_size: 2_000_000_001,
+        virtual_size: tgtrunk_sync::MAX_FILE_BYTES_FREE + 1,
     };
 
     let engine = TgTrunkEngine::new(
@@ -1484,6 +1485,7 @@ async fn watch_filters_unrelated_channel_updates_and_shuts_down_on_cancel() {
             file_name: None,
             file_size: 0,
             remote_file_id: None,
+            date: 0,
             edit_date: 0,
             is_pinned: false,
         },
@@ -1510,6 +1512,7 @@ async fn watch_filters_unrelated_channel_updates_and_shuts_down_on_cancel() {
             file_name: None,
             file_size: 0,
             remote_file_id: None,
+            date: 0,
             edit_date: 0,
             is_pinned: false,
         },

@@ -326,6 +326,7 @@ async fn snapshot_loaded_none_clears_reload_in_flight_and_drains_pending() {
         active_transfers: 0,
         synced_count: 0,
         sync_in_flight: false,
+        flood_wait_secs: None,
     };
     state.bindings.push(existing);
     ctx.reload_in_flight = true;

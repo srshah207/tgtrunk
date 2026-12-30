@@ -130,6 +130,7 @@ fn settings_appearance_swatches_updates_account_signout_and_technical_isolation(
         asset_name: "tgtrunk.zip".into(),
         download_url: "https://example.invalid/tgtrunk.zip".into(),
         checksums_url: "https://example.invalid/SHA256SUMS.txt".into(),
+        checksums_sig_url: "https://example.invalid/SHA256SUMS.txt.minisig".into(),
         release_notes: "Faster sync".into(),
     });
     let avail = rs(&state, &mut view, &compact);

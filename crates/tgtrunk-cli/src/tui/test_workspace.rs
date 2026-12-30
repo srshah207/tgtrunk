@@ -49,6 +49,7 @@ fn sample_app() -> AppState {
             active_transfers: 1,
             synced_count: 2,
             sync_in_flight: true,
+            flood_wait_secs: None,
         },
         BindingStatus {
             binding: SyncBinding {
@@ -69,6 +70,7 @@ fn sample_app() -> AppState {
             active_transfers: 0,
             synced_count: 1,
             sync_in_flight: false,
+            flood_wait_secs: None,
         },
     ];
     s.file_rows = vec![

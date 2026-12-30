@@ -62,6 +62,8 @@ pub struct DaemonStatus {
     pub active_transfers: usize,
     pub paused_deletes_total: usize,
     pub tdlib_cache_bytes: u64,
+    #[serde(default)]
+    pub flood_wait_secs: Option<u64>,
 }
 
 /// Draft configuration submitted when previewing or creating a channel-folder binding.
@@ -204,10 +206,21 @@ pub enum DaemonResponse {
     },
 }
 
+pub use crate::types::TransferDirection;
+
 /// Push event broadcast from `tgtrunkd` to subscribed thin clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DaemonEvent {
     Binding(Box<BindingEvent>),
+    TransferProgress {
+        binding_id: BindingId,
+        node_id: Option<NodeId>,
+        rel_path: RelPath,
+        direction: TransferDirection,
+        done_bytes: u64,
+        total_bytes: u64,
+        bytes_per_sec: u64,
+    },
     StatusChanged(DaemonStatus),
     AuthStateChanged {
         step: DaemonAuthStep,
@@ -250,5 +263,21 @@ mod tests {
         assert_send_sync::<DaemonResponse>();
         assert_send_sync::<DaemonEvent>();
         assert_send_sync::<dyn crate::ports::SyncDaemonClient>();
+    }
+
+    #[test]
+    fn transfer_progress_event_round_trips_serde() {
+        let ev = DaemonEvent::TransferProgress {
+            binding_id: BindingId::new(),
+            node_id: Some(NodeId::new()),
+            rel_path: RelPath::parse("Courses/video.mp4").expect("rel"),
+            direction: TransferDirection::Upload,
+            done_bytes: 512,
+            total_bytes: 1024,
+            bytes_per_sec: 256,
+        };
+        let raw = serde_json::to_string(&ev).expect("serialize");
+        let parsed: DaemonEvent = serde_json::from_str(&raw).expect("deserialize");
+        assert_eq!(parsed, ev);
     }
 }

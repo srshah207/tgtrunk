@@ -79,7 +79,6 @@ fn escape_xml(input: &str) -> String {
 #[cfg(target_os = "macos")]
 mod imp {
     use std::path::{Path, PathBuf};
-    use std::process::Command;
     use std::sync::Mutex;
 
     use async_trait::async_trait;
@@ -112,32 +111,21 @@ mod imp {
     fn apply_finder_metadata(path: &Path, entry: &VirtualMountEntry) -> Result<(), TgTrunkError> {
         let label = hydration_display_label(entry.hydration_state);
         let tags_plist = format_finder_tags_plist(&entry.channel_title, label);
-        let tags_str = String::from_utf8_lossy(&tags_plist);
         let comment_plist = format_spotlight_comment_plist(&entry.channel_title, label);
-        let comment_str = String::from_utf8_lossy(&comment_plist);
 
-        let tag_status = Command::new("/usr/bin/xattr")
-            .args(["-w", XATTR_USER_TAGS, tags_str.as_ref(), "--"])
-            .arg(path)
-            .status()
-            .map_err(|err| TgTrunkError::Filesystem(format!("failed to invoke xattr: {err}")))?;
-        if !tag_status.success() {
-            return Err(TgTrunkError::Filesystem(format!(
-                "xattr failed writing Finder tags for '{}'",
+        // `xattr::set` writes directly on the entry without following symlinks or spawning `/usr/bin/xattr`.
+        xattr::set(path, XATTR_USER_TAGS, &tags_plist).map_err(|err| {
+            TgTrunkError::Filesystem(format!(
+                "xattr failed writing Finder tags for '{}': {err}",
                 path.display()
-            )));
-        }
-        let comment_status = Command::new("/usr/bin/xattr")
-            .args(["-w", XATTR_FINDER_COMMENT, comment_str.as_ref(), "--"])
-            .arg(path)
-            .status()
-            .map_err(|err| TgTrunkError::Filesystem(format!("failed to invoke xattr: {err}")))?;
-        if !comment_status.success() {
-            return Err(TgTrunkError::Filesystem(format!(
-                "xattr failed writing Spotlight comment for '{}'",
+            ))
+        })?;
+        xattr::set(path, XATTR_FINDER_COMMENT, &comment_plist).map_err(|err| {
+            TgTrunkError::Filesystem(format!(
+                "xattr failed writing Spotlight comment for '{}': {err}",
                 path.display()
-            )));
-        }
+            ))
+        })?;
         Ok(())
     }
 

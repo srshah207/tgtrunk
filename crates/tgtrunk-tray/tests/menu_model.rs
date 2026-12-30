@@ -19,6 +19,7 @@ fn status(health: DaemonHealth, paused_deletes: usize, active_transfers: usize) 
         active_transfers,
         paused_deletes_total: paused_deletes,
         tdlib_cache_bytes: 0,
+        flood_wait_secs: None,
     }
 }
 

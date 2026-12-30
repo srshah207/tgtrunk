@@ -8,6 +8,7 @@ pub mod mount_state;
 pub mod namespace;
 pub mod snapshot_protocol;
 mod subtree_filter;
+pub mod writeback;
 
 pub use concurrency::{
     DEFAULT_PARALLEL_TRANSFERS, MAX_PARALLEL_TRANSFERS, MIN_PARALLEL_TRANSFERS,

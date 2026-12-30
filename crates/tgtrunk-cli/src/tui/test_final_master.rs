@@ -61,6 +61,7 @@ fn seeded_syncing_app() -> (AppState, UiViews, BindingId, BindingId) {
             active_transfers: 0,
             synced_count: 1,
             sync_in_flight: false,
+            flood_wait_secs: None,
         },
         BindingStatus {
             binding: SyncBinding {
@@ -81,6 +82,7 @@ fn seeded_syncing_app() -> (AppState, UiViews, BindingId, BindingId) {
             active_transfers: 1,
             synced_count: 1,
             sync_in_flight: true,
+            flood_wait_secs: None,
         },
     ];
     let mk_row = |bid, root: &str, name: &str, size, status| FileRow {

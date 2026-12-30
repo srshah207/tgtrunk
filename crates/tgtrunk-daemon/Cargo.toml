@@ -18,6 +18,8 @@ anyhow.workspace = true
 async-trait.workspace = true
 auto-launch.workspace = true
 directories.workspace = true
+fs4.workspace = true
+notify-debouncer-full.workspace = true
 serde_json.workspace = true
 tgtrunk-engine = { path = "../tgtrunk-engine" }
 tgtrunk-fs = { path = "../tgtrunk-fs" }
@@ -38,6 +40,9 @@ tgtrunk-mount-windows = { path = "../tgtrunk-mount-windows" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tgtrunk-mount-linux = { path = "../tgtrunk-mount-linux" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+xattr.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

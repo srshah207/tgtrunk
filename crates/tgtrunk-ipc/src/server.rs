@@ -48,13 +48,29 @@ pub(crate) fn endpoint_to_name(endpoint: &IpcEndpoint) -> Result<Name<'static>, 
 }
 
 #[cfg(unix)]
+fn reject_if_symlink_dir(parent: &std::path::Path) -> Result<(), TgTrunkError> {
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(TgTrunkError::InvalidPath {
+            path: parent.display().to_string(),
+            reason: "unix socket parent directory must not be a symlink".to_owned(),
+        }),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(TgTrunkError::Filesystem(err.to_string())),
+    }
+}
+
+#[cfg(unix)]
 fn prepare_unix_socket_dir(endpoint: &IpcEndpoint) -> Result<(), TgTrunkError> {
     use std::os::unix::fs::PermissionsExt;
     let Some(path) = endpoint.unix_socket_path() else {
         return Ok(());
     };
     if let Some(parent) = path.parent() {
+        // Reject symlinked dirs and tighten existing ones to 0o700 before bind() (macOS TOCTOU guard).
+        reject_if_symlink_dir(parent)?;
         std::fs::create_dir_all(parent).map_err(|err| TgTrunkError::Filesystem(err.to_string()))?;
+        reject_if_symlink_dir(parent)?;
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
             .map_err(|err| TgTrunkError::Filesystem(err.to_string()))?;
     }
@@ -139,7 +155,8 @@ impl IpcDaemonServer {
 
         let name = endpoint_to_name(&endpoint)?;
         let opts = ListenerOptions::new().name(name);
-        #[cfg(unix)]
+        // macOS rejects `fchmod` on socket fds inside `interprocess::mode`; chmod path below instead.
+        #[cfg(all(unix, not(target_os = "macos")))]
         let opts = {
             use interprocess::os::unix::local_socket::ListenerOptionsExt;
             opts.mode(0o600)
@@ -152,6 +169,12 @@ impl IpcDaemonServer {
         let listener = opts
             .create_tokio()
             .map_err(|err| TgTrunkError::DaemonUnavailable(format!("ipc bind failed: {err}")))?;
+        #[cfg(target_os = "macos")]
+        if let Some(path) = endpoint.unix_socket_path() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|err| TgTrunkError::Filesystem(err.to_string()))?;
+        }
 
         Ok(Self {
             endpoint,

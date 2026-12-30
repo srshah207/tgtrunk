@@ -6,11 +6,16 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use minisign_verify::{PublicKey, Signature};
 use self_update::http::header::ACCEPT;
 use sha2::{Digest, Sha256};
 
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+const CHECKSUMS_SIG_ASSET_NAME: &str = "SHA256SUMS.txt.minisig";
+/// Release Minisign Ed25519 public key (private key and passphrase live only in GitHub Actions Secrets).
+pub const RELEASE_MINISIGN_PUBLIC_KEY: &str =
+    "RWTKtHUHKRDASO6pF9AyrMNW3vSMLjEX8EavpAcugZpwnA6Gg1YT4+V3";
 const BACKUP_DIR_NAME: &str = ".tgtrunk-update-backup";
 const BACKUP_MARKER_FILE: &str = ".tgtrunk-backup";
 const STAGED_DIR_NAME: &str = ".tgtrunk-update-staged";
@@ -24,6 +29,7 @@ pub struct AvailableRelease {
     pub asset_name: String,
     pub download_url: String,
     pub checksums_url: String,
+    pub checksums_sig_url: String,
     pub release_notes: String,
 }
 
@@ -47,19 +53,20 @@ pub fn executable_name() -> &'static str {
     }
 }
 
-/// Returns `TDLib` shared libraries that must sit beside the executable in a valid bundle.
+/// Returns non-OS shared libraries that must sit beside the executable in a static-TDLib bundle.
 pub fn required_tdlib_libs() -> &'static [&'static str] {
     #[cfg(target_os = "windows")]
     {
-        &["tdjson.dll"]
+        &[]
     }
     #[cfg(target_os = "macos")]
     {
-        &["libtdjson.dylib"]
+        &[]
     }
     #[cfg(target_os = "linux")]
     {
-        &["libtdjson.so"]
+        // Static TDLib still links LLVM libc++/libc++abi dynamically; release.yml bundles both with $ORIGIN RPATH.
+        &["libc++.so.1", "libc++abi.so.1"]
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
@@ -134,6 +141,11 @@ pub fn check_latest_release(
         .iter()
         .find(|a| a.name().eq_ignore_ascii_case(CHECKSUMS_ASSET_NAME))
         .context("latest release is missing SHA256SUMS.txt; refusing unverified update")?;
+    let checksums_sig_asset = release
+        .assets()
+        .iter()
+        .find(|a| a.name().eq_ignore_ascii_case(CHECKSUMS_SIG_ASSET_NAME))
+        .context("latest release is missing SHA256SUMS.txt.minisig; refusing unverified update")?;
 
     let version = release.version().to_owned();
     let tag = if version.starts_with('v') {
@@ -147,6 +159,7 @@ pub fn check_latest_release(
         asset_name: asset.name().to_owned(),
         download_url: asset.download_url().to_owned(),
         checksums_url: checksums_asset.download_url().to_owned(),
+        checksums_sig_url: checksums_sig_asset.download_url().to_owned(),
         release_notes: release.body().unwrap_or_default().to_owned(),
     }))
 }
@@ -156,20 +169,24 @@ fn normalize_version(version: &str) -> &str {
     version.strip_prefix('v').unwrap_or(version)
 }
 
+fn is_prerelease_version(version: &str) -> bool {
+    version
+        .split('+')
+        .next()
+        .is_some_and(|base| base.contains('-'))
+}
+
 #[allow(dead_code)] // Consumed by check_latest_release (Settings updater flow in Task 11).
 fn select_latest_newer_release(
     releases: Vec<self_update::update::Release>,
     current_version: &str,
 ) -> Option<self_update::update::Release> {
     let current = normalize_version(current_version);
+    let current_is_prerelease = is_prerelease_version(current);
     let mut best: Option<self_update::update::Release> = None;
     for candidate in releases {
         let candidate_ver = normalize_version(candidate.version());
-        if candidate_ver
-            .split('+')
-            .next()
-            .is_some_and(|base| base.contains('-'))
-        {
+        if !current_is_prerelease && is_prerelease_version(candidate_ver) {
             continue;
         }
         let baseline = best
@@ -180,6 +197,60 @@ fn select_latest_newer_release(
         }
     }
     best
+}
+
+/// Verifies a `SHA256SUMS.txt` manifest against a prehashed Minisign signature (`allow_legacy = false`)
+/// and optionally binds the signed `trusted_comment` to `tag:<expected_tag>` (anti-downgrade).
+pub fn verify_manifest_signature_for_tag(
+    manifest_bytes: &[u8],
+    signature_text: &str,
+    public_key: &str,
+    expected_tag: Option<&str>,
+) -> Result<()> {
+    let trimmed_key = public_key.trim();
+    if trimmed_key.is_empty() {
+        bail!("release Minisign public key is not configured; refusing unverified update");
+    }
+    let pk = if trimmed_key.contains('\n') {
+        PublicKey::decode(trimmed_key)
+    } else {
+        PublicKey::from_base64(trimmed_key)
+    }
+    .context("invalid release Minisign public key")?;
+
+    let trimmed_sig = signature_text.trim();
+    if trimmed_sig.is_empty() {
+        bail!("release manifest signature ({CHECKSUMS_SIG_ASSET_NAME}) is missing");
+    }
+    let sig = Signature::decode(trimmed_sig)
+        .context("failed to decode Minisign signature for SHA256SUMS.txt")?;
+
+    // Reject legacy unhashed `"Ed"` signatures so large manifests remain streaming-safe and strict.
+    pk.verify(manifest_bytes, &sig, false)
+        .context("Minisign signature verification failed for SHA256SUMS.txt")?;
+    if let Some(tag) = expected_tag {
+        let needle = format!("tag:{tag}");
+        if !sig
+            .trusted_comment()
+            .split('\t')
+            .any(|part| part.trim() == needle)
+        {
+            bail!(
+                "Minisign trusted comment does not match expected release tag '{tag}' (possible replay/downgrade)"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Verifies a `SHA256SUMS.txt` manifest against a prehashed Minisign signature (`allow_legacy = false`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn verify_manifest_signature(
+    manifest_bytes: &[u8],
+    signature_text: &str,
+    public_key: &str,
+) -> Result<()> {
+    verify_manifest_signature_for_tag(manifest_bytes, signature_text, public_key, None)
 }
 
 /// Streams `path` in bounded chunks and verifies its SHA-256 digest matches `expected_hex`.
@@ -225,6 +296,13 @@ pub fn download_and_verify_bundle(
     release: &AvailableRelease,
     install_dir: &Path,
 ) -> Result<PathBuf> {
+    let current = normalize_version(env!("CARGO_PKG_VERSION"));
+    let target_ver = normalize_version(&release.version);
+    if !self_update::version::bump_is_greater(current, target_ver).unwrap_or(false) {
+        bail!(
+            "refusing update downgrade or replay: target '{target_ver}' is not newer than '{current}'"
+        );
+    }
     fs::create_dir_all(install_dir).with_context(|| {
         format!(
             "failed to prepare install directory '{}'",
@@ -242,6 +320,19 @@ pub fn download_and_verify_bundle(
         .request_header(ACCEPT, "application/octet-stream")
         .download_to(&mut checksums_buf)
         .context("failed to download SHA256SUMS.txt")?;
+    let mut sig_buf = Vec::new();
+    self_update::Download::from_url(&release.checksums_sig_url)
+        .request_header(ACCEPT, "application/octet-stream")
+        .download_to(&mut sig_buf)
+        .context("failed to download SHA256SUMS.txt.minisig")?;
+    let sig_text =
+        String::from_utf8(sig_buf).context("SHA256SUMS.txt.minisig is not valid UTF-8")?;
+    verify_manifest_signature_for_tag(
+        &checksums_buf,
+        &sig_text,
+        RELEASE_MINISIGN_PUBLIC_KEY,
+        Some(&release.tag),
+    )?;
     let manifest = String::from_utf8(checksums_buf).context("SHA256SUMS.txt is not valid UTF-8")?;
     let expected_hex =
         parse_sha256_manifest(&manifest, &release.asset_name).with_context(|| {
@@ -388,12 +479,37 @@ fn ensure_owned_backup_dir(backup_dir: &Path) -> Result<()> {
     );
 }
 
+/// Rejects zip-slip paths (`..`, absolute, drive prefixes) and symlink entries before extraction.
+pub fn validate_zip_no_zip_slip(zip_path: &Path) -> Result<()> {
+    let file = File::open(zip_path)
+        .with_context(|| format!("failed to open '{}' for zip inspection", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("failed to read zip archive '{}'", zip_path.display()))?;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .with_context(|| format!("failed reading zip entry {i}"))?;
+        let name = entry
+            .name()
+            .with_context(|| format!("failed reading zip entry {i} name"))?
+            .into_owned();
+        if entry.enclosed_name().is_none() {
+            bail!("refusing unsafe zip entry path '{name}'");
+        }
+        if entry.is_symlink() {
+            bail!("refusing symlink entry '{name}' in release zip");
+        }
+    }
+    Ok(())
+}
+
 fn verify_and_extract_bundle(
     zip_path: &Path,
     expected_sha256: &str,
     staged_dir: &Path,
 ) -> Result<()> {
     verify_file_sha256(zip_path, expected_sha256)?;
+    validate_zip_no_zip_slip(zip_path)?;
     if staged_dir.exists() {
         fs::remove_dir_all(staged_dir)
             .with_context(|| format!("failed to clear staging dir '{}'", staged_dir.display()))?;
@@ -566,6 +682,18 @@ mod tests {
         assert_eq!(
             parse_sha256_manifest("not-a-hash  tgtrunk.zip\n", "tgtrunk.zip"),
             None
+        );
+
+        let crlf_manifest = format!(
+            "{hash}  tgtrunk-0.1.0-alpha.2-x86_64-unknown-linux-gnu.zip\r\n\
+             {hash}  tgtrunk-0.1.0-alpha.2-x86_64-pc-windows-msvc.zip\r\n"
+        );
+        assert_eq!(
+            parse_sha256_manifest(
+                &crlf_manifest,
+                "tgtrunk-0.1.0-alpha.2-x86_64-pc-windows-msvc.zip"
+            ),
+            Some(hash.to_ascii_lowercase())
         );
     }
 
@@ -773,6 +901,20 @@ mod tests {
         assert_eq!(picked_meta.version(), "0.2.0+build-1");
     }
 
+    #[test]
+    fn select_latest_newer_release_allows_monotonic_prerelease_upgrades_for_alpha_users() {
+        let upgrade = vec![make_release("0.1.0-alpha.2")];
+        let picked = select_latest_newer_release(upgrade, "0.1.0-alpha.1")
+            .expect("alpha.1 must upgrade to alpha.2");
+        assert_eq!(picked.version(), "0.1.0-alpha.2");
+
+        let downgrade = vec![make_release("0.1.0-alpha.1")];
+        assert!(select_latest_newer_release(downgrade, "0.1.0-alpha.2").is_none());
+
+        let equal = vec![make_release("0.1.0-alpha.2")];
+        assert!(select_latest_newer_release(equal, "0.1.0-alpha.2").is_none());
+    }
+
     #[cfg(unix)]
     #[test]
     fn swap_and_rollback_preserve_symlinked_tdlib_lib_and_reject_dangling_symlink() {
@@ -796,6 +938,9 @@ mod tests {
         fs::write(staged_dir.join(executable_name()), b"new-exe").expect("write staged exe");
         fs::write(staged_dir.join(&versioned_name), b"new-tdlib").expect("write versioned lib");
         symlink(&versioned_name, staged_dir.join(lib_name)).expect("symlink tdlib lib");
+        for extra in &libs[1..] {
+            fs::write(staged_dir.join(extra), b"new-tdlib").expect("write extra required lib");
+        }
 
         swap_install_dir_with_backup(&install_dir, &staged_dir, &backup_dir)
             .expect("swap with symlinked tdlib lib must succeed");
@@ -816,7 +961,9 @@ mod tests {
 
         fs::create_dir_all(&staged_dir).expect("recreate staged dir");
         fs::write(staged_dir.join(executable_name()), b"new-exe").expect("write staged exe");
-        fs::write(staged_dir.join(lib_name), b"new-tdlib").expect("write staged lib");
+        for lib in libs {
+            fs::write(staged_dir.join(lib), b"new-tdlib").expect("write staged lib");
+        }
         symlink("missing.so", staged_dir.join("extra.so")).expect("create dangling symlink");
         let err = swap_install_dir_with_backup(&install_dir, &staged_dir, &backup_dir)
             .expect_err("dangling symlink must be rejected");
@@ -894,5 +1041,85 @@ mod tests {
             "rollback must not copy .tgtrunk-backup marker into install_dir"
         );
         assert!(!backup_dir.exists());
+    }
+
+    // Official test vectors published in `minisign-verify` 0.3.2 (`src/lib.rs`).
+    const TEST_ED25519_PK: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+    const TEST_ED25519_PREHASHED_SIG: &str = "untrusted comment: signature from minisign secret key\n\
+        RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n\
+        trusted comment: timestamp:1556193335\tfile:test\n\
+        y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+bHwhEBg==";
+    const TEST_ED25519_LEGACY_SIG: &str = "untrusted comment: signature from minisign secret key\n\
+        RWQf6LRCGA9i59SLOFxz6NxvASXDJeRtuZykwQepbDEGt87ig1BNpWaVWuNrm73YiIiJbq71Wi+dP9eKL8OC351vwIasSSbXxwA=\n\
+        trusted comment: timestamp:1555779966\tfile:test\n\
+        QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfNQUaOAA==";
+
+    #[test]
+    fn verify_manifest_signature_accepts_valid_prehashed_ed25519_signature() {
+        verify_manifest_signature(b"test", TEST_ED25519_PREHASHED_SIG, TEST_ED25519_PK)
+            .expect("valid prehashed signature must pass");
+    }
+
+    #[test]
+    fn verify_manifest_signature_rejects_tampered_manifest_and_empty_key_and_missing_sig() {
+        let tampered =
+            verify_manifest_signature(b"tampered", TEST_ED25519_PREHASHED_SIG, TEST_ED25519_PK)
+                .expect_err("tampered manifest must fail");
+        assert!(
+            tampered
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("signature")
+        );
+
+        let missing_sig = verify_manifest_signature(b"test", "", TEST_ED25519_PK)
+            .expect_err("missing signature must fail");
+        assert!(
+            missing_sig
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("signature")
+        );
+
+        let unconfigured_key = verify_manifest_signature(b"test", TEST_ED25519_PREHASHED_SIG, "")
+            .expect_err("empty public key must fail closed");
+        assert!(
+            unconfigured_key
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("public key")
+        );
+    }
+
+    #[test]
+    fn verify_manifest_signature_rejects_legacy_unhashed_ed_signature() {
+        let err = verify_manifest_signature(b"test", TEST_ED25519_LEGACY_SIG, TEST_ED25519_PK)
+            .expect_err("legacy unhashed Ed signature must be rejected");
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("legacy") || msg.contains("algorithm") || msg.contains("signature"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn verify_manifest_signature_for_tag_rejects_mismatched_trusted_comment() {
+        let err = verify_manifest_signature_for_tag(
+            b"test",
+            TEST_ED25519_PREHASHED_SIG,
+            TEST_ED25519_PK,
+            Some("v9.9.9"),
+        )
+        .expect_err("wrong tag in trusted comment must fail closed");
+        assert!(err.to_string().contains("trusted comment"));
+    }
+
+    #[test]
+    fn validate_zip_no_zip_slip_rejects_parent_traversal() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let bad_zip = root.path().join("slip.zip");
+        write_zip(&bad_zip, &[("../evil.exe", b"nope")]);
+        let err = validate_zip_no_zip_slip(&bad_zip).expect_err("zip-slip must be rejected");
+        assert!(err.to_string().contains("unsafe zip entry"));
     }
 }

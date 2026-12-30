@@ -30,9 +30,9 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tdlib_rs::enums::{
     AuthorizationState, Chat as ChatEnum, ChatList, ChatMemberStatus, ChatType, Chats as ChatsEnum,
-    File as FileEnum, InputFile, InputMessageContent, LogStream, Message as MessageEnum,
-    MessageContent, MessageSendingState, Messages as MessagesEnum, Supergroup as SupergroupEnum,
-    Update, User as UserEnum,
+    File as FileEnum, FileDownloadedPrefixSize as FileDownloadedPrefixSizeEnum, InputFile,
+    InputMessageContent, LogStream, Message as MessageEnum, MessageContent, MessageSendingState,
+    Messages as MessagesEnum, Supergroup as SupergroupEnum, Update, User as UserEnum,
 };
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use tdlib_rs::functions;
@@ -770,6 +770,7 @@ pub struct TdlibTransport {
     current_auth: Arc<Mutex<Option<AuthorizationState>>>,
     staged_files: StagedFileRegistry,
     progress: Arc<TransferProgressRegistry>,
+    file_notifiers: crate::hydration_broker::FileNotifiers,
 }
 
 /// Unsupported-OS placeholder for targets without a prebuilt `libtdjson` yet.
@@ -844,15 +845,19 @@ impl TdlibTransport {
         let pending_sends = Arc::new(PendingSends::default());
         let current_auth = Arc::new(Mutex::new(None));
         let progress = Arc::new(TransferProgressRegistry::default());
+        let file_notifiers = crate::hydration_broker::FileNotifiers::default();
 
         let recv_handle = match spawn_receive_thread(
             client_id,
             Arc::clone(&run_flag),
-            updates_tx.clone(),
-            auth_tx.clone(),
-            Arc::clone(&pending_sends),
-            Arc::clone(&current_auth),
-            Arc::clone(&progress),
+            ReceiveLoopContext {
+                updates_tx: updates_tx.clone(),
+                auth_tx: auth_tx.clone(),
+                pending_sends: Arc::clone(&pending_sends),
+                current_auth: Arc::clone(&current_auth),
+                progress: Arc::clone(&progress),
+                file_notifiers: file_notifiers.clone(),
+            },
         ) {
             Ok(handle) => handle,
             Err(err) => {
@@ -873,6 +878,7 @@ impl TdlibTransport {
             current_auth,
             staged_files: StagedFileRegistry::default(),
             progress,
+            file_notifiers,
         };
 
         let init_res = initialize_client(
@@ -895,6 +901,15 @@ impl TdlibTransport {
 
     pub fn files_dir(&self) -> &Path {
         &self.files_dir
+    }
+
+    /// Returns a TDLib-backed `RangeFetcher` suitable for `TdlibHydrationBroker` (`synchronous = false`).
+    pub fn range_fetcher(&self) -> Arc<dyn crate::hydration_broker::RangeFetcher> {
+        Arc::new(TdlibRangeFetcher {
+            client_id: self.client_id,
+            files_dir: self.files_dir.clone(),
+            file_notifiers: self.file_notifiers.clone(),
+        })
     }
 
     pub fn authorization_state(&self) -> Option<AuthorizationState> {
@@ -1374,15 +1389,29 @@ fn store_active_recv_thread(run_flag: Arc<AtomicBool>, handle: thread::JoinHandl
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-fn spawn_receive_thread(
-    client_id: i32,
-    run_flag: Arc<AtomicBool>,
+struct ReceiveLoopContext {
     updates_tx: broadcast::Sender<RemoteUpdate>,
     auth_tx: broadcast::Sender<AuthorizationState>,
     pending_sends: Arc<PendingSends>,
     current_auth: Arc<Mutex<Option<AuthorizationState>>>,
     progress: Arc<TransferProgressRegistry>,
+    file_notifiers: crate::hydration_broker::FileNotifiers,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn spawn_receive_thread(
+    client_id: i32,
+    run_flag: Arc<AtomicBool>,
+    ctx: ReceiveLoopContext,
 ) -> Result<thread::JoinHandle<()>, TgTrunkError> {
+    let ReceiveLoopContext {
+        updates_tx,
+        auth_tx,
+        pending_sends,
+        current_auth,
+        progress,
+        file_notifiers,
+    } = ctx;
     thread::Builder::new()
         .name("tgtrunk-tdlib-recv".to_owned())
         .stack_size(TDLIB_RECV_THREAD_STACK_BYTES)
@@ -1444,6 +1473,7 @@ fn spawn_receive_thread(
                     }
                     Update::File(file_update) => {
                         progress.on_file_update(&file_update.file);
+                        file_notifiers.signal(file_update.file.id);
                     }
                     _ => {}
                 }
@@ -2033,6 +2063,7 @@ pub(crate) fn map_message(msg: &Message) -> RemoteMessage {
         file_name,
         file_size,
         remote_file_id,
+        date: i64::from(msg.date),
         edit_date: i64::from(msg.edit_date),
         is_pinned: msg.is_pinned,
     }
@@ -2058,6 +2089,7 @@ pub(crate) fn map_update(update: &Update) -> Option<RemoteUpdate> {
                     file_name,
                     file_size,
                     remote_file_id,
+                    date: 0,
                     edit_date: 0,
                     is_pinned: false,
                 },
@@ -2351,11 +2383,123 @@ fn map_create_channel_error(err: TdError) -> TgTrunkError {
     map_tdlib_error("create_new_supergroup_chat", err)
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+struct TdlibRangeFetcher {
+    client_id: i32,
+    files_dir: PathBuf,
+    file_notifiers: crate::hydration_broker::FileNotifiers,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[async_trait]
+impl crate::hydration_broker::RangeFetcher for TdlibRangeFetcher {
+    async fn resolve_file_id(&self, remote_file_id: &str) -> Result<i32, TgTrunkError> {
+        let FileEnum::File(file) =
+            functions::get_remote_file(remote_file_id.to_owned(), None, self.client_id)
+                .await
+                .map_err(|err| map_tdlib_error("get_remote_file", err))?;
+        Ok(file.id)
+    }
+
+    async fn refresh_file_id(
+        &self,
+        channel_id: ChannelId,
+        msg_id: MessageId,
+    ) -> Result<String, TgTrunkError> {
+        let MessageEnum::Message(msg) =
+            functions::get_message(channel_id.get(), msg_id.get(), self.client_id)
+                .await
+                .map_err(|err| map_tdlib_error("get_message", err))?;
+        map_message(&msg)
+            .remote_file_id
+            .ok_or_else(|| TgTrunkError::NotFound("refreshed message has no document".to_owned()))
+    }
+
+    async fn download_range(
+        &self,
+        file_id: i32,
+        offset: u64,
+        limit: u64,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<PathBuf, TgTrunkError> {
+        let offset_i64 = i64::try_from(offset)
+            .map_err(|_| TgTrunkError::InvalidState("download offset exceeds i64".to_owned()))?;
+        let limit_i64 = i64::try_from(limit)
+            .map_err(|_| TgTrunkError::InvalidState("download limit exceeds i64".to_owned()))?;
+        // Register Notify before download_file so an early Update::File cannot be missed.
+        let (notify, _guard) = self.file_notifiers.register(file_id);
+        // Never pass synchronous = true so downloads remain cancellable and reset on progress (tdlib/td#3017).
+        let _ = functions::download_file(
+            file_id,
+            TDLIB_DOWNLOAD_PRIORITY_MAX,
+            offset_i64,
+            limit_i64,
+            false,
+            self.client_id,
+        )
+        .await
+        .map_err(|err| map_tdlib_error("download_file", err))?;
+
+        let latest_path = Arc::new(Mutex::new(None::<PathBuf>));
+        let wait_res = crate::hydration_broker::poll_range_until_covered(
+            limit,
+            notify,
+            cancel,
+            crate::hydration_broker::DOWNLOAD_STALL_TIMEOUT,
+            crate::hydration_broker::DOWNLOAD_POLL_FALLBACK,
+            || {
+                let latest_path = Arc::clone(&latest_path);
+                let client_id = self.client_id;
+                async move {
+                    let FileDownloadedPrefixSizeEnum::FileDownloadedPrefixSize(prefix) =
+                        functions::get_file_downloaded_prefix_size(file_id, offset_i64, client_id)
+                            .await
+                            .map_err(|err| {
+                                map_tdlib_error("get_file_downloaded_prefix_size", err)
+                            })?;
+                    let FileEnum::File(file) = functions::get_file(file_id, client_id)
+                        .await
+                        .map_err(|err| map_tdlib_error("get_file", err))?;
+                    let covered = prefix.size >= limit_i64 || file.local.is_downloading_completed;
+                    if covered
+                        && !file.local.path.is_empty()
+                        && let Ok(mut slot) = latest_path.lock()
+                    {
+                        *slot = Some(PathBuf::from(&file.local.path));
+                    }
+                    let prefix_u64 = u64::try_from(prefix.size.max(0)).unwrap_or(0);
+                    Ok((prefix_u64, covered))
+                }
+            },
+        )
+        .await;
+        if let Err(err) = wait_res {
+            let _ = functions::cancel_download_file(file_id, false, self.client_id).await;
+            return Err(err);
+        }
+        let staged = latest_path
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .ok_or_else(|| {
+                TgTrunkError::Transport("TDLib completed download with empty local path".to_owned())
+            })?;
+        validate_staging_path(&staged, &self.files_dir)?;
+        Ok(staged)
+    }
+
+    async fn delete_cached_file(&self, file_id: i32) -> Result<(), TgTrunkError> {
+        functions::delete_file(file_id, self.client_id)
+            .await
+            .map_err(|err| map_tdlib_error("delete_file", err))
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[expect(
     clippy::needless_pass_by_value,
     reason = "used directly in Result::map_err callbacks"
 )]
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn map_tdlib_error(context: &str, err: TdError) -> TgTrunkError {
     // Per TDLib docs, error code 406 messages must not be processed or displayed.
     if err.code == 406 {
@@ -2804,6 +2948,7 @@ mod tests {
             file_name: Some("doc.bin".to_owned()),
             file_size: 16,
             remote_file_id: Some("remote-1".to_owned()),
+            date: 0,
             edit_date: 0,
             is_pinned: false,
         }
@@ -3159,6 +3304,7 @@ mod tests {
                     file_name: Some("snapshot.loro".to_owned()),
                     file_size: 2048,
                     remote_file_id: Some("BQACAgEAAxkBAA".to_owned()),
+                    date: 1_700_000_000,
                     edit_date: 1_700_000_123,
                     is_pinned: true,
                 }
@@ -3188,6 +3334,7 @@ mod tests {
                     file_name: None,
                     file_size: 0,
                     remote_file_id: None,
+                    date: 1_700_000_000,
                     edit_date: 500,
                     is_pinned: false,
                 }
@@ -3202,6 +3349,7 @@ mod tests {
                     file_name: None,
                     file_size: 0,
                     remote_file_id: None,
+                    date: 1_700_000_000,
                     edit_date: 0,
                     is_pinned: true,
                 }

@@ -164,12 +164,24 @@ mod desktop {
         let mut handles = build_menu(&current_model)?;
         let initial_icon = render_tray_icon(current_model.icon_state)?;
 
-        let tray = TrayIconBuilder::new()
+        let tray = match TrayIconBuilder::new()
             .with_tooltip(format!("TgTrunk · {}", current_model.status_line))
             .with_menu(Box::new(handles.menu.clone()))
             .with_icon(initial_icon)
             .build()
-            .context("failed to create OS tray icon")?;
+        {
+            Ok(tray) => tray,
+            #[cfg(target_os = "linux")]
+            Err(err) => {
+                // Headless Linux or GNOME without an SNI watcher should leave `tgtrunkd` running.
+                tracing::info!(
+                    "system tray unavailable ({err}); tgtrunkd continues running in the background"
+                );
+                return Ok(());
+            }
+            #[cfg(not(target_os = "linux"))]
+            Err(err) => return Err(err).context("failed to create OS tray icon"),
+        };
 
         let menu_rx = MenuEvent::receiver();
         let mut last_refresh = Some(std::time::Instant::now());
