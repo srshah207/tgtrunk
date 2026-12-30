@@ -267,8 +267,8 @@ fn folders_tree_selection_rules_actions_confirm_and_airy_disclosure() {
         for s in [
             "Folders",
             "By channel",
-            "Keep Telegram",
-            "Delete both",
+            "Keep Backup",
+            "Delete Both",
             "Browse only",
             "Paused",
         ] {

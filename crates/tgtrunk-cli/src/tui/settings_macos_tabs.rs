@@ -118,21 +118,19 @@ pub fn render_sync_rules(
 ) {
     let rows = Layout::vertical([C::Length(6), C::Length(1), C::Min(5)]).split(area);
     let def_body = MacCard::render(f, rows[0], Some("DEFAULTS FOR NEW FOLDERS"), t);
-    let mode_lbl = if s.extra_prefs.default_sync_mode == SyncMode::Mirror {
-        "Keep on this device & Telegram  ▾"
-    } else {
-        "Keep in Telegram only  ▾"
-    };
-    let del_lbl = if s.preferences.default_delete_policy == DeletePolicy::KeepRemote {
-        "Keep backup in Telegram  ▾"
-    } else {
-        "Delete from both places  ▾"
-    };
+    let mode_lbl = format!(
+        "{}  ▾",
+        super::policy_labels::storage_mode_short_label(s.extra_prefs.default_sync_mode)
+    );
+    let del_lbl = format!(
+        "{}  ▾",
+        super::policy_labels::delete_policy_short_label(s.preferences.default_delete_policy)
+    );
     button_row(
         f,
         Rect::new(def_body.x, def_body.y, def_body.width, 1),
         "Storage behavior",
-        mode_lbl,
+        &mode_lbl,
         ButtonVariant::Secondary,
         SettingsHitTarget::CycleDefaultMode,
         hits,
@@ -147,7 +145,7 @@ pub fn render_sync_rules(
         f,
         Rect::new(def_body.x, def_body.y + 2, def_body.width, 1),
         "When deleted locally",
-        del_lbl,
+        &del_lbl,
         ButtonVariant::Secondary,
         SettingsHitTarget::CycleDefaultDelete,
         hits,
@@ -217,15 +215,12 @@ pub fn render_sync_rules(
         );
 
         let path = crate::display_binding_root(b.binding.local_root.as_deref());
-        let mode = if b.binding.sync_mode == SyncMode::Mirror {
-            "Keep on both"
+        let mode = super::policy_labels::storage_mode_pill(b.binding.sync_mode);
+        let del = super::policy_labels::delete_policy_pill(b.binding.delete_policy);
+        let del_fg = if b.binding.delete_policy == DeletePolicy::Mirror {
+            t.warn
         } else {
-            "Cloud only"
-        };
-        let (del, del_fg) = if b.binding.delete_policy == DeletePolicy::Mirror {
-            ("Delete both", t.warn)
-        } else {
-            ("Keep in Telegram", t.muted)
+            t.muted
         };
         let bstats = s.file_index.binding_stats(b);
         let is_active = b.sync_in_flight

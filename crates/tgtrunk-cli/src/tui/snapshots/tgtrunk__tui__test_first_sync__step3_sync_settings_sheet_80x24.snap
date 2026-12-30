@@ -14,7 +14,7 @@ expression: ss
    │     Files live in Telegram and download only when you open them.       │   
    │                                                                        │   
    │ WHEN YOU DELETE A FILE LOCALLY                                         │   
-   │   ⬤ Keep backup in Telegram  (Recommended)                             │   
+   │   ⬤ Keep backup in Telegram (Recommended)                              │   
    │     Deleting locally leaves the copy safe in your Telegram channel.    │   
    │   ◯ Delete from both places                                            │   
    │     Deleting locally also removes it from Telegram. Cannot undo.       │   

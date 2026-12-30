@@ -1042,3 +1042,28 @@ fn live_sync_badge_and_topbar_show_upload_download_both_and_unknown_scan() {
         "partial seed must not undercount or guess direction: {partial_line}"
     );
 }
+
+#[test]
+fn home_cards_and_add_sync_use_single_source_keep_backup_and_delete_both_labels() {
+    let t = graphite();
+    let (mut s, mut v, _bid) = app_with_binding(0, false);
+    s.bindings[0].binding.sync_mode = SyncMode::OnDemand;
+    s.bindings[0].binding.delete_policy = DeletePolicy::KeepRemote;
+    v.workspace.scope = WorkspaceScope::Home;
+    let buf = draw(120, 32, &s, &mut v, &t);
+    let txt = buf_text(&buf);
+    assert!(
+        txt.contains("Cloud only · Keep Backup"),
+        "expected unified pill on Home card: {txt}"
+    );
+    assert!(
+        !txt.contains("Keep in Telegram"),
+        "Home card must not collide with OnDemand wording: {txt}"
+    );
+    let mut sheet = super::add_sync_sheet::AddSyncSheetState::new(DeletePolicy::KeepRemote);
+    sheet.sync_mode = SyncMode::OnDemand;
+    sheet.delete_policy = DeletePolicy::KeepRemote;
+    assert_eq!(sheet.behavior_summary(), "Cloud only · Keep Backup · Root");
+    sheet.delete_policy = DeletePolicy::Mirror;
+    assert_eq!(sheet.behavior_summary(), "Cloud only · Delete Both · Root");
+}

@@ -7,7 +7,7 @@ use ratatui::layout::{Constraint as C, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, FrameExt as _, Paragraph, Wrap};
-use tgtrunk_model::{DeletePolicy, SyncMode};
+use tgtrunk_model::SyncMode;
 use tui_input::Input;
 
 use super::actions::{HitRegistry, HitTarget};
@@ -75,10 +75,7 @@ fn sheet_lines<'a>(ui: &'a AddFolderState, t: &ThemeTokens, w: u16) -> (Vec<Line
     );
     let on_demand = ui.sync_mode == SyncMode::OnDemand;
     let sync_v = truncate_text(if on_demand { "Browse only" } else { "Two-way" }, vw);
-    let del_s = match ui.delete_policy {
-        DeletePolicy::KeepRemote => "Keep Telegram",
-        DeletePolicy::Mirror => "Delete both",
-    };
+    let del_s = super::policy_labels::delete_policy_pill(ui.delete_policy);
     let rows = [
         ("Computer folder", dir_v, FIELDS[0]),
         ("Telegram channel", ch_v, FIELDS[1]),

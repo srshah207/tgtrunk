@@ -118,7 +118,7 @@ fn add_folder_sheet_shows_five_rows_dry_run_cloud_and_explorer_toggle() {
         "Sync style",
         "On local delete",
         "Two-way",
-        "Keep Telegram",
+        "Keep Backup",
         "Personal",
         "Upload",
         "12",

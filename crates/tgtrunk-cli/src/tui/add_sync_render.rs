@@ -606,7 +606,7 @@ fn render_sync_settings_sub(
         f,
         rows[1],
         sheet.sync_mode == SyncMode::Mirror,
-        "Keep on this device & Telegram",
+        super::policy_labels::storage_mode_label(SyncMode::Mirror),
         AddSyncHitTarget::ModeMirror,
         &mut sheet.hitmap,
     );
@@ -614,7 +614,7 @@ fn render_sync_settings_sub(
         f,
         rows[2],
         sheet.sync_mode == SyncMode::OnDemand,
-        "Keep in Telegram only (save disk space)",
+        super::policy_labels::storage_mode_label(SyncMode::OnDemand),
         AddSyncHitTarget::ModeOnDemand,
         &mut sheet.hitmap,
     );
@@ -632,7 +632,7 @@ fn render_sync_settings_sub(
         f,
         rows[5],
         sheet.delete_policy == DeletePolicy::KeepRemote,
-        "Keep backup in Telegram (Recommended)",
+        super::policy_labels::delete_policy_label(DeletePolicy::KeepRemote),
         AddSyncHitTarget::DeleteKeep,
         &mut sheet.hitmap,
     );
@@ -640,7 +640,7 @@ fn render_sync_settings_sub(
         f,
         rows[6],
         sheet.delete_policy == DeletePolicy::Mirror,
-        "Delete from both places",
+        super::policy_labels::delete_policy_label(DeletePolicy::Mirror),
         AddSyncHitTarget::DeleteMirror,
         &mut sheet.hitmap,
     );

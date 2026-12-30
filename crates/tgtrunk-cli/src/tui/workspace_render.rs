@@ -11,7 +11,7 @@ use ratatui::layout::{Alignment, Constraint as C, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
-use tgtrunk_model::{ChannelId, DeletePolicy, SyncMode};
+use tgtrunk_model::{ChannelId, DeletePolicy};
 
 use super::brand;
 use super::file_table::{
@@ -930,15 +930,12 @@ fn render_inspector_pane(
             .iter()
             .find(|b| b.binding.binding_id == r.binding_id)
         {
-            let mode = if b.binding.sync_mode == SyncMode::Mirror {
-                "Keep on both"
+            let mode = super::policy_labels::storage_mode_pill(b.binding.sync_mode);
+            let del = super::policy_labels::delete_policy_pill(b.binding.delete_policy);
+            let del_fg = if b.binding.delete_policy == DeletePolicy::Mirror {
+                t.warn
             } else {
-                "Cloud only"
-            };
-            let (del, del_fg) = if b.binding.delete_policy == DeletePolicy::Mirror {
-                ("Delete both", t.warn)
-            } else {
-                ("Keep", t.muted)
+                t.muted
             };
             lines.push(Line::styled(
                 truncate_end(&format!("✓ # {}", b.channel_title), max_w),

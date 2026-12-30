@@ -223,19 +223,7 @@ pub fn format_preview_totals(
     parts.join(" · ")
 }
 
-pub const fn mode_pill(mode: SyncMode) -> &'static str {
-    match mode {
-        SyncMode::Mirror => "Keep on both",
-        SyncMode::OnDemand => "Cloud only",
-    }
-}
-
-pub const fn delete_pill(policy: DeletePolicy) -> &'static str {
-    match policy {
-        DeletePolicy::KeepRemote => "Keep in Telegram",
-        DeletePolicy::Mirror => "Delete both",
-    }
-}
+pub use super::policy_labels::{delete_policy_pill as delete_pill, storage_mode_pill as mode_pill};
 
 pub fn format_defaults_line(mode: SyncMode, policy: DeletePolicy) -> String {
     format!("Defaults: {} · {}", mode_pill(mode), delete_pill(policy))

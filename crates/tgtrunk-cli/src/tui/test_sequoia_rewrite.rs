@@ -145,7 +145,7 @@ fn zero_midword_clipping_and_status_bar_across_all_sizes() {
             "3-dot ellipsis in Home+Inspector {w}x{h}:\n{txt}"
         );
         assert!(
-            !txt.contains("Delete bot") || txt.contains("Delete both"),
+            !txt.contains("Delete bot") || txt.contains("Delete Both"),
             "clipped 'Delete bot' in Home+Inspector {w}x{h}:\n{txt}"
         );
         assert!(

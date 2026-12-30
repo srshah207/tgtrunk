@@ -9,7 +9,7 @@ use ratatui::layout::{Alignment, Constraint as C, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
-use tgtrunk_model::{BindingId, BindingStatus, DeletePolicy, SyncMode};
+use tgtrunk_model::{BindingId, BindingStatus, SyncMode};
 use tui_confirm_dialog::{ConfirmDialog, ConfirmDialogState, Listener};
 use tui_tree_widget::{Tree, TreeItem, TreeState};
 
@@ -72,8 +72,7 @@ impl FoldersViewState {
 fn rule_label(s: &BindingStatus) -> &'static str {
     match (s.binding.sync_mode, s.binding.delete_policy) {
         (SyncMode::OnDemand, _) => "Browse only",
-        (SyncMode::Mirror, DeletePolicy::Mirror) => "Delete both",
-        (SyncMode::Mirror, DeletePolicy::KeepRemote) => "Keep Telegram",
+        (SyncMode::Mirror, policy) => super::policy_labels::delete_policy_pill(policy),
     }
 }
 
@@ -231,11 +230,7 @@ fn rules_lines<'a>(
         } else {
             "Browse only"
         };
-        let pol = if b.binding.delete_policy == DeletePolicy::KeepRemote {
-            "Keep Telegram"
-        } else {
-            "Delete both"
-        };
+        let pol = super::policy_labels::delete_policy_pill(b.binding.delete_policy);
         let n = view
             .dismissed_counts
             .get(&b.binding.binding_id)

@@ -115,7 +115,7 @@ fn settings_appearance_swatches_updates_account_signout_and_technical_isolation(
     state.settings_category = SettingsCategory::SyncDefaults;
     has_all(
         &rs(&state, &mut view, &compact),
-        &["Keep Telegram", "2+ and >50%"],
+        &["Keep Backup", "2+ and >50%"],
         "6A sync defaults",
     );
     assert!(matches!(

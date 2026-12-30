@@ -38,6 +38,7 @@ pub mod onboarding;
 mod onboarding_port;
 mod onboarding_render;
 pub mod os_path;
+pub mod policy_labels;
 pub mod preview;
 pub mod quick_look;
 mod runtime;

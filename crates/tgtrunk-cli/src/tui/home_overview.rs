@@ -462,15 +462,12 @@ fn render_folder_card(
 
     if rows.len() > 1 {
         let path = crate::display_binding_root(b.binding.local_root.as_deref());
-        let mode = if b.binding.sync_mode == SyncMode::Mirror {
-            "Keep on both"
+        let mode = super::policy_labels::storage_mode_pill(b.binding.sync_mode);
+        let del = super::policy_labels::delete_policy_pill(b.binding.delete_policy);
+        let del_fg = if b.binding.delete_policy == DeletePolicy::Mirror {
+            t.warn
         } else {
-            "Cloud only"
-        };
-        let (del, del_fg) = if b.binding.delete_policy == DeletePolicy::Mirror {
-            ("Delete both", t.warn)
-        } else {
-            ("Keep in Telegram", t.muted)
+            t.muted
         };
         let bstats = state.file_index.binding_stats(b);
         let is_active = b.sync_in_flight

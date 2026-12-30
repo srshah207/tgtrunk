@@ -232,18 +232,11 @@ impl AddSyncSheetState {
         let root = self
             .parsed_prefix()
             .map_or_else(|| "Root".to_owned(), |p| format!("/{p}"));
-        let store = if self.sync_mode == SyncMode::Mirror {
-            "Keep on both"
-        } else {
-            "Cloud only"
-        };
-        let del = if self.delete_policy == DeletePolicy::KeepRemote {
-            "Keep in Telegram"
-        } else {
-            "Delete both"
-        };
-        let _ = (mode_pill, delete_pill);
-        format!("{store} · {del} · {root}")
+        format!(
+            "{} · {} · {root}",
+            mode_pill(self.sync_mode),
+            delete_pill(self.delete_policy)
+        )
     }
 
     pub fn open_create_channel(&mut self) {

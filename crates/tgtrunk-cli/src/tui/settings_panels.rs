@@ -6,7 +6,7 @@ use crossterm::event::KeyCode;
 use indicatif::HumanBytes;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use tgtrunk_model::{DeletePolicy, ThemeAccent, ThemeBase};
+use tgtrunk_model::{ThemeAccent, ThemeBase};
 
 use super::actions::Action;
 use super::settings::SettingsViewState;
@@ -180,8 +180,7 @@ pub(super) fn category_lines(
             out
         }
         Sc::SyncDefaults => {
-            let keep = s.preferences.default_delete_policy == DeletePolicy::KeepRemote;
-            let pol = if keep { "Keep Telegram" } else { "Delete both" };
+            let pol = super::policy_labels::delete_policy_pill(s.preferences.default_delete_policy);
             vec![
                 bold("Sync defaults", t.text),
                 ln(format!("{}On local delete   {pol}", m(0)), t.text),

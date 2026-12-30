@@ -14,12 +14,12 @@ expression: "buf_text(&term_wide, 114, 28)"
    Amazon_SDE     │ ╰──────────────────────────────────────────────────────────────╯           │           + Add  
                   │ TELEGRAM CHANNEL                                            + New Channel  │───────────────╮  
   CHANNELS        │ ╭────────────────────────────────────────────────────────────────────────╮ │nc   Settings  │  
-   # Shubham-Teleg│ │ ○ # Shubham-Telegram                                          1 folder │ │Telegram       │  
+   # Shubham-Teleg│ │ ○ # Shubham-Telegram                                          1 folder │ │kup            │  
                   │ │ ● # Work Vault                                                Empty  ✓ │ │───────────────╯  
                   │ │ ○ # Cold Archive                                                 Empty │ │                  
                   │ │ + Create new private channel…                                          │ │      View All →  
                   │ ╰────────────────────────────────────────────────────────────────────────╯ │Size      Status  
-                  │ Keep on both · Keep in Telegram · Root                    Sync settings ▸  │ MiB           ✓  
+                  │ Keep on both · Keep Backup · Root                         Sync settings ▸  │ MiB           ✓  
                   │ ↑ 142 (1.02 GiB) · ↓ 0 · 0 skipped (>2 GB)                                 │                  
                   │ ────────────────────────────────────────────────────────────────────────── │                  
                   │  Cancel                                                  Start Syncing →   │                  

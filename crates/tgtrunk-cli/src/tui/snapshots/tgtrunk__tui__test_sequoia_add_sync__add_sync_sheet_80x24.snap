@@ -17,7 +17,7 @@ expression: "buf_text(&term_compact, 80, 24)"
   │ │ ○ # Cold Archive                                               Empty │ │  
   │ │ + Create new private channel…                                        │ │  
   │ ╰──────────────────────────────────────────────────────────────────────╯ │  
-  │ Keep on both · Keep in Telegram · Root                  Sync settings ▸  │  
+  │ Keep on both · Keep Backup · Root                       Sync settings ▸  │  
   │ ↑ 142 (1.02 GiB) · ↓ 0 · 0 skipped (>2 GB)                               │  
   │ ──────────────────────────────────────────────────────────────────────── │  
   │  Cancel                                                Start Syncing →   │  
