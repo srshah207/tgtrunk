@@ -10,7 +10,6 @@ publish = false
 workspace = true
 
 [dependencies]
-hex.workspace = true
 notify-debouncer-full.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

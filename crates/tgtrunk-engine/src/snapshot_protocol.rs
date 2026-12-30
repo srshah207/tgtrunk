@@ -46,14 +46,8 @@ pub struct GcCandidate {
 }
 
 /// Computes lowercase SHA-256 hex for an encoded Loro `VersionVector`.
-#[expect(
-    clippy::expect_used,
-    reason = "hex::encode of a 32-byte Sha256 digest is always 64 lowercase hex chars"
-)]
 pub fn hash_version_vector(vv_bytes: &[u8]) -> Sha256Hex {
-    let digest = Sha256::digest(vv_bytes);
-    let hex_str = hex::encode(digest);
-    Sha256Hex::parse(&hex_str).expect("sha256 digest is always valid 64-char hex")
+    Sha256Hex::from_digest(Sha256::digest(vv_bytes).into())
 }
 
 /// Classifies a channel message as either an immutable epoch snapshot or legacy pinned `snapshot.loro`.

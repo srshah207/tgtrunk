@@ -5756,7 +5756,6 @@ name = "tgtrunk-engine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "hex",
  "icu_normalizer",
  "sha2 0.11.3",
  "tempfile",
@@ -5774,7 +5773,6 @@ dependencies = [
 name = "tgtrunk-fs"
 version = "0.1.0"
 dependencies = [
- "hex",
  "notify-debouncer-full",
  "sha2 0.11.3",
  "tempfile",

@@ -74,8 +74,7 @@ fn stream_and_hash(
         cb(done, total);
     }
 
-    let digest = hex::encode(hasher.finalize());
-    Sha256Hex::parse(&digest)
+    Ok(Sha256Hex::from_digest(hasher.finalize().into()))
 }
 
 /// Computes the lowercase SHA-256 hex digest of `path` using a fixed 512 KiB streaming buffer.

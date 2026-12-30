@@ -262,6 +262,17 @@ impl Sha256Hex {
         Ok(Self(raw.to_ascii_lowercase()))
     }
 
+    /// Wraps a raw 32-byte SHA-256 digest as lowercase 64-char hex without fallible re-parsing.
+    pub fn from_digest(bytes: [u8; 32]) -> Self {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for byte in bytes {
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        Self(out)
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -1050,6 +1061,14 @@ mod tests {
         );
         assert!(Sha256Hex::parse("abcd").is_err());
         assert!(Sha256Hex::parse(&"z".repeat(64)).is_err());
+        let mut raw = [0u8; 32];
+        raw[0] = 0x0a;
+        raw[31] = 0xff;
+        let from_raw = Sha256Hex::from_digest(raw);
+        assert_eq!(from_raw.as_str().len(), 64);
+        assert!(from_raw.as_str().starts_with("0a"));
+        assert!(from_raw.as_str().ends_with("ff"));
+        assert_eq!(Sha256Hex::parse(from_raw.as_str()).ok(), Some(from_raw));
     }
 
     #[test]
