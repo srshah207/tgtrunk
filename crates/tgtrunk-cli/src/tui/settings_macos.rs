@@ -4,7 +4,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint as C, Layout, Position, Rect};
+use ratatui::layout::{Alignment, Constraint as C, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
@@ -13,6 +13,7 @@ use tgtrunk_model::{
 };
 
 use super::actions::Action;
+use super::hit_list::HitList;
 use super::mac_controls::{ButtonState, ButtonVariant, MacButton};
 use super::settings::TechnicalPaths;
 use super::settings_macos_tabs;
@@ -95,33 +96,22 @@ pub enum SettingsHitTarget {
 
 #[derive(Debug, Default)]
 pub struct MacSettingsHits {
-    entries: Vec<(Rect, SettingsHitTarget)>,
+    hits: HitList<SettingsHitTarget>,
 }
 
 impl MacSettingsHits {
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.hits.clear();
     }
     pub fn push(&mut self, rect: Rect, target: SettingsHitTarget) {
-        if rect.width > 0 && rect.height > 0 {
-            self.entries.push((rect, target));
-        }
+        self.hits.push(rect, target);
     }
     pub fn hit_test(&self, col: u16, row: u16) -> Option<SettingsHitTarget> {
-        let pos = Position::new(col, row);
-        self.entries
-            .iter()
-            .rev()
-            .find(|(r, _)| r.contains(pos))
-            .map(|(_, t)| *t)
+        self.hits.hit_test_copy(col, row)
     }
     #[cfg(test)]
     pub fn rect_of(&self, target: SettingsHitTarget) -> Option<Rect> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|(_, t)| *t == target)
-            .map(|(r, _)| *r)
+        self.hits.rect_of(&target)
     }
 }
 

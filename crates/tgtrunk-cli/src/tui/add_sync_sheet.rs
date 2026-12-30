@@ -10,6 +10,7 @@ use tgtrunk_model::{BindingStatus, ChannelId, DeletePolicy, DryRunPreview, RelPa
 
 use super::add_folder::{ChannelOption, build_dir_explorer};
 use super::first_sync::{delete_pill, mode_pill, suggested_channel_title};
+use super::hit_list::HitList;
 use super::mac_sheet::ModalChromeHitbox;
 use super::mapping_conflict::{MappingConflict, auto_select_channel_index};
 use super::os_path::{self, HostOs};
@@ -72,7 +73,7 @@ pub enum AddSyncHitTarget {
 
 #[derive(Debug, Default)]
 pub struct AddSyncHitMap {
-    entries: Vec<(Rect, AddSyncHitTarget)>,
+    hits: HitList<AddSyncHitTarget>,
     pub sheet: Rect,
     pub chrome: ModalChromeHitbox,
     pub channel_list_area: Rect,
@@ -81,34 +82,23 @@ pub struct AddSyncHitMap {
 
 impl AddSyncHitMap {
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.hits.clear();
         self.sheet = Rect::default();
         self.chrome = ModalChromeHitbox::default();
         self.channel_list_area = Rect::default();
     }
     pub fn push(&mut self, rect: Rect, target: AddSyncHitTarget) {
-        if rect.width > 0 && rect.height > 0 {
-            self.entries.push((rect, target));
-        }
+        self.hits.push(rect, target);
     }
     pub fn hit_test(&self, col: u16, row: u16) -> Option<AddSyncHitTarget> {
-        let pos = (col, row).into();
-        self.entries
-            .iter()
-            .rev()
-            .find(|(r, _)| r.contains(pos))
-            .map(|(_, t)| *t)
+        self.hits.hit_test_copy(col, row)
     }
     pub fn is_hovered(&self, target: AddSyncHitTarget) -> bool {
         self.hovered == Some(target)
     }
     #[cfg(test)]
     pub fn rect_of(&self, target: AddSyncHitTarget) -> Option<Rect> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|(_, t)| *t == target)
-            .map(|(r, _)| *r)
+        self.hits.rect_of(&target)
     }
 }
 

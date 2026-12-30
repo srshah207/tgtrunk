@@ -21,6 +21,7 @@ mod first_sync_overlays;
 mod first_sync_render;
 pub mod folder_picker_port;
 pub mod folders;
+pub mod hit_list;
 pub mod home_events;
 pub mod home_hitmap;
 pub mod home_overview;

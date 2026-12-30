@@ -4,12 +4,13 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use crossterm::event::{KeyEvent, MouseEvent};
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Rect;
 use tgtrunk_model::{
     AccountInfo, BindingEvent, BindingId, BindingStatus, BindingUpdate, NodeId, SyncEvent,
     SyncSide, ThemeAccent, ThemeBase, UiCorners, UiDensity, UiPreferences,
 };
 
+use super::hit_list::HitList;
 use super::state::{
     ActiveScreen, AppState, MAX_EVENTS, MAX_WARNINGS, SettingsCategory, TimelineEntry,
     TimelineTone, UpdateViewState,
@@ -34,23 +35,18 @@ pub enum HitTarget {
 /// Per-frame hit-rectangle table queried in reverse paint order so topmost widgets win.
 #[derive(Debug, Clone, Default)]
 pub struct HitRegistry {
-    entries: Vec<(Rect, HitTarget)>,
+    hits: HitList<HitTarget>,
 }
 
 impl HitRegistry {
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.hits.clear();
     }
     pub fn push(&mut self, rect: Rect, target: HitTarget) {
-        self.entries.push((rect, target));
+        self.hits.push(rect, target);
     }
     pub fn hit_test(&self, col: u16, row: u16) -> Option<&HitTarget> {
-        let pos = Position::new(col, row);
-        self.entries
-            .iter()
-            .rev()
-            .find(|(rect, _)| rect.contains(pos))
-            .map(|(_, t)| t)
+        self.hits.hit_test(col, row)
     }
 }
 

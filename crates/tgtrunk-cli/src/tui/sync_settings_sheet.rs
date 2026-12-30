@@ -13,6 +13,7 @@ use tgtrunk_model::{
     BindingId, BindingStatus, BindingUpdate, ChannelId, DeletePolicy, RelPath, SyncMode,
 };
 
+use super::hit_list::HitList;
 use super::mac_controls::{ButtonState, ButtonVariant, MacButton, MacInput};
 use super::mac_sheet::{self, ModalChromeHitbox};
 use super::os_path;
@@ -36,36 +37,25 @@ pub enum SyncSettingsTarget {
 
 #[derive(Debug, Default)]
 pub struct SyncSettingsHitMap {
-    entries: Vec<(Rect, SyncSettingsTarget)>,
+    hits: HitList<SyncSettingsTarget>,
     pub chrome: ModalChromeHitbox,
     pub hovered: Option<SyncSettingsTarget>,
 }
 
 impl SyncSettingsHitMap {
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.hits.clear();
         self.chrome = ModalChromeHitbox::default();
     }
     pub fn push(&mut self, rect: Rect, target: SyncSettingsTarget) {
-        if rect.width > 0 && rect.height > 0 {
-            self.entries.push((rect, target));
-        }
+        self.hits.push(rect, target);
     }
     pub fn hit_test(&self, col: u16, row: u16) -> Option<SyncSettingsTarget> {
-        let pos = (col, row).into();
-        self.entries
-            .iter()
-            .rev()
-            .find(|(r, _)| r.contains(pos))
-            .map(|(_, t)| *t)
+        self.hits.hit_test_copy(col, row)
     }
     #[cfg(test)]
     pub fn rect_of(&self, target: SyncSettingsTarget) -> Option<Rect> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|(_, t)| *t == target)
-            .map(|(r, _)| *r)
+        self.hits.rect_of(&target)
     }
 }
 

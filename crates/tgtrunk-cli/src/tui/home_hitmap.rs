@@ -2,10 +2,11 @@
 //! FLOW: `workspace_render` / `home_overview` populate `HomeHitMap` -> `home_events` hit-tests it.
 //! INVARIANT: Zero duplicate rect math; reverse scan ensures overlays/modals always win over stage.
 
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Rect;
 use tgtrunk_model::BindingId;
 
 use super::file_table::FileSortColumn;
+use super::hit_list::HitList;
 use super::workspace::WorkspaceScope;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +52,7 @@ pub enum HomeHitTarget {
 /// Per-frame hitbox registry plus pane regions for wheel scrolling and hover highlights.
 #[derive(Debug, Default)]
 pub struct HomeHitMap {
-    entries: Vec<(Rect, HomeHitTarget)>,
+    hits: HitList<HomeHitTarget>,
     pub sidebar_area: Rect,
     pub stage_area: Rect,
     pub inspector_area: Rect,
@@ -61,7 +62,7 @@ pub struct HomeHitMap {
 
 impl HomeHitMap {
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.hits.clear();
         self.sidebar_area = Rect::default();
         self.stage_area = Rect::default();
         self.inspector_area = Rect::default();
@@ -69,19 +70,12 @@ impl HomeHitMap {
     }
 
     pub fn push(&mut self, rect: Rect, target: HomeHitTarget) {
-        if rect.width > 0 && rect.height > 0 {
-            self.entries.push((rect, target));
-        }
+        self.hits.push(rect, target);
     }
 
     /// Queries in reverse paint order so topmost pills, menus, and modals always win.
     pub fn hit_test(&self, col: u16, row: u16) -> Option<HomeHitTarget> {
-        let pos = Position::new(col, row);
-        self.entries
-            .iter()
-            .rev()
-            .find(|(rect, _)| rect.contains(pos))
-            .map(|(_, target)| *target)
+        self.hits.hit_test_copy(col, row)
     }
 
     pub fn is_hovered(&self, target: HomeHitTarget) -> bool {
@@ -89,10 +83,6 @@ impl HomeHitMap {
     }
 
     pub fn rect_of(&self, target: HomeHitTarget) -> Option<Rect> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|(_, t)| *t == target)
-            .map(|(r, _)| *r)
+        self.hits.rect_of(&target)
     }
 }
