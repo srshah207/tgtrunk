@@ -13,8 +13,9 @@ use sha2::{Digest, Sha256};
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 const CHECKSUMS_SIG_ASSET_NAME: &str = "SHA256SUMS.txt.minisig";
-/// Release Minisign public key (empty until the repo owner sets GitHub Secrets and embeds it).
-pub const RELEASE_MINISIGN_PUBLIC_KEY: &str = "";
+/// Release Minisign Ed25519 public key (private key and passphrase live only in GitHub Actions Secrets).
+pub const RELEASE_MINISIGN_PUBLIC_KEY: &str =
+    "RWTKtHUHKRDASO6pF9AyrMNW3vSMLjEX8EavpAcugZpwnA6Gg1YT4+V3";
 const BACKUP_DIR_NAME: &str = ".tgtrunk-update-backup";
 const BACKUP_MARKER_FILE: &str = ".tgtrunk-backup";
 const STAGED_DIR_NAME: &str = ".tgtrunk-update-staged";

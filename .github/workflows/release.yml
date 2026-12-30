@@ -185,11 +185,8 @@ jobs:
           trap 'rm -f "$KEY_FILE"' EXIT
           printf '%s\n' "${MINISIGN_PRIVATE_KEY}" > "$KEY_FILE"
           chmod 600 "$KEY_FILE"
-          # Minisign 2.0+ defaults to SLH-DSA; require Ed25519 ("ED") with -E when supported.
+          # Passing -s detects Ed25519 from the secret key on both Minisign 0.11/0.12 and 2.0+ (-E conflicts with -s).
           SIG_ARGS=(-S -s "$KEY_FILE" -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig -t "tag:${GITHUB_REF_NAME}")
-          if minisign -h 2>&1 | grep -- '-E' >/dev/null; then
-            SIG_ARGS+=(-E)
-          fi
           printf '%s\n' "${MINISIGN_PASSWORD}" | minisign "${SIG_ARGS[@]}"
           test -s SHA256SUMS.txt.minisig
       - name: Scrub temporary Minisign key file
@@ -199,7 +196,7 @@ jobs:
         working-directory: release-assets
         run: |
           set -euo pipefail
-          PUB=$(sed -n 's/.*RELEASE_MINISIGN_PUBLIC_KEY: &str = "\([^"]*\)".*/\1/p' "${GITHUB_WORKSPACE}/crates/tgtrunk-cli/src/release_updater.rs")
+          PUB=$(tr -d '\r\n' < "${GITHUB_WORKSPACE}/crates/tgtrunk-cli/src/release_updater.rs" | sed -n 's/.*RELEASE_MINISIGN_PUBLIC_KEY: &str =[[:space:]]*"\([^"]*\)".*/\1/p')
           if [ -z "$PUB" ]; then
             echo "error: RELEASE_MINISIGN_PUBLIC_KEY is empty in release_updater.rs" >&2
             exit 1
