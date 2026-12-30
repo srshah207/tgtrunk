@@ -1,5 +1,4 @@
 //! `4B` Add folder screen: single-sheet binding state, `ratatui-explorer` picker, and keys.
-#![allow(dead_code)] // Consumed by live TUI loop in Task 11.
 
 use std::path::PathBuf;
 

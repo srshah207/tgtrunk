@@ -1,5 +1,4 @@
 //! `3A` Folders screen: grouped N:M tree view, inline rules sheet, and remove confirm dialog.
-#![allow(dead_code)] // Consumed by live TUI loop in Task 11.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver};

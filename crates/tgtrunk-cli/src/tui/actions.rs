@@ -19,7 +19,10 @@ use super::transfers::{ActiveTransfer, TransferDirection, TransferPhase};
 use super::workspace::leaf_folder_name;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Remaining targets wired in Tasks 9-10.
+#[expect(
+    dead_code,
+    reason = "Legacy Settings/Folders hit targets not yet retired"
+)]
 pub enum HitTarget {
     NavItem(ActiveScreen),
     SettingsItem(SettingsCategory),
@@ -52,7 +55,10 @@ impl HitRegistry {
 
 /// Bounded message passed through the async TUI loop (kept `<= 128` bytes).
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Dispatched by coordinator loop in Task 11.
+#[expect(
+    dead_code,
+    reason = "Action variants reserved for full async TUI dispatch"
+)]
 pub enum Action {
     Quit,
     Tick,

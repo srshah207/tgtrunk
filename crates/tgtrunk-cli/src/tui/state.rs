@@ -13,15 +13,12 @@ use super::transfers::{TransferTracker, compute_sync_progress};
 
 use crate::release_updater::AvailableRelease;
 
-#[allow(unused_imports)] // Re-exported for coordinator wiring in Tasks 9-11.
-pub use super::actions::Action;
 pub use super::actions::{HitRegistry, HitTarget};
 
 pub const MAX_EVENTS: usize = 200;
 pub const MAX_WARNINGS: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)] // Full screen routing lands in Tasks 9-11.
 pub enum ActiveScreen {
     Onboarding,
     #[default]
@@ -33,7 +30,6 @@ pub enum ActiveScreen {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)] // Consumed by Folders screen in Task 9.
 pub enum FolderGroupBy {
     #[default]
     ByFolder,
@@ -41,7 +37,6 @@ pub enum FolderGroupBy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)] // Consumed by Settings screen in Task 10.
 pub enum SettingsCategory {
     Account,
     SyncDefaults,
@@ -53,7 +48,6 @@ pub enum SettingsCategory {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[allow(dead_code)] // Consumed by Settings screen in Task 10.
 pub enum UpdateViewState {
     #[default]
     Idle,
@@ -69,7 +63,6 @@ pub enum UpdateViewState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by Files screen in Task 9.
 pub enum FileStatusKind {
     Transferring(u8),
     Synced,
@@ -79,7 +72,6 @@ pub enum FileStatusKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by Files screen in Task 9.
 pub struct FileRow {
     pub node_id: NodeId,
     pub binding_id: BindingId,
@@ -99,7 +91,6 @@ pub struct FileRow {
 }
 
 impl FileRow {
-    #[allow(dead_code)] // Consumed by Files screen in Task 9.
     pub fn channel_label(&self) -> String {
         if self.other_channels.is_empty() {
             self.primary_channel_title.clone()
@@ -114,7 +105,6 @@ impl FileRow {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by Activity screen in Task 10.
 pub enum TimelineTone {
     Neutral,
     Ok,
@@ -172,7 +162,6 @@ impl Default for ExtraUiPrefs {
 }
 
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)] // Remaining screen fields consumed in Tasks 9-11.
 pub struct AppState {
     pub screen: ActiveScreen,
     pub previous_screen: ActiveScreen,
@@ -191,6 +180,7 @@ pub struct AppState {
     pub account_info: Option<AccountInfo>,
     pub update_state: UpdateViewState,
     pub selected_file: usize,
+    #[expect(dead_code, reason = "Retained for Folders tree view navigation")]
     pub selected_folder: usize,
     pub search_query: String,
     pub onboarding_step: u8,

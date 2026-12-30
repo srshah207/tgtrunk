@@ -13,7 +13,6 @@ const LEFT_RAIL_WIDTH: u16 = 16;
 
 /// Semantic dot tint for status indicators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Remaining variants consumed by screens in Tasks 9-10.
 pub enum StatusTone {
     Ok,
     Warn,
@@ -310,7 +309,6 @@ pub fn truncate_text(text: &str, max_chars: usize) -> String {
 }
 
 /// Formats a Unix timestamp delta as a compact relative age (`just now`, `2m ago`, `3h ago`, `4d ago`).
-#[allow(dead_code)] // Consumed by Files and Activity screens in Tasks 9-10.
 pub fn format_relative_age(now_unix: i64, event_unix: i64) -> String {
     let elapsed = now_unix.saturating_sub(event_unix).max(0);
     if elapsed < 60 {

@@ -1,5 +1,4 @@
 //! `5A` Activity screen: pause-guard banner, live transfer track, and normalized timeline.
-#![allow(dead_code)] // Consumed by live TUI loop in Task 11.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver};

@@ -22,7 +22,6 @@ const STAGED_DIR_NAME: &str = ".tgtrunk-update-staged";
 
 /// Metadata for a newer platform release bundle published on GitHub Releases.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by the Settings updater flow in Task 11.
 pub struct AvailableRelease {
     pub version: String,
     pub tag: String,
@@ -108,7 +107,6 @@ pub fn parse_sha256_manifest(manifest: &str, asset_name: &str) -> Option<String>
 }
 
 /// Queries GitHub Releases for a newer bundle targeting this OS/arch.
-#[allow(dead_code)] // Consumed by the Settings updater flow in Task 11.
 pub fn check_latest_release(
     repo_owner: &str,
     repo_name: &str,
@@ -164,7 +162,6 @@ pub fn check_latest_release(
     }))
 }
 
-#[allow(dead_code)] // Consumed by check_latest_release (Settings updater flow in Task 11).
 fn normalize_version(version: &str) -> &str {
     version.strip_prefix('v').unwrap_or(version)
 }
@@ -176,7 +173,6 @@ fn is_prerelease_version(version: &str) -> bool {
         .is_some_and(|base| base.contains('-'))
 }
 
-#[allow(dead_code)] // Consumed by check_latest_release (Settings updater flow in Task 11).
 fn select_latest_newer_release(
     releases: Vec<self_update::update::Release>,
     current_version: &str,
@@ -291,7 +287,6 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<()> {
 }
 
 /// Downloads a release zip and its checksum manifest, verifies SHA-256, and stages the bundle.
-#[allow(dead_code)] // Consumed by the Settings updater flow in Task 11.
 pub fn download_and_verify_bundle(
     release: &AvailableRelease,
     install_dir: &Path,

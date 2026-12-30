@@ -58,8 +58,6 @@ mod test_final_master;
 #[cfg(test)]
 mod test_first_sync;
 #[cfg(test)]
-mod test_helpers;
-#[cfg(test)]
 mod test_home_mouse;
 #[cfg(test)]
 mod test_onboarding;
@@ -89,6 +87,8 @@ pub mod text_fit;
 pub mod theme;
 pub mod toast;
 pub mod transfers;
+#[cfg(test)]
+mod tui_fixtures;
 pub mod widgets;
 pub mod workspace;
 mod workspace_overlays;
