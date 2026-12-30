@@ -23,6 +23,12 @@ ignore = [
   { id = "RUSTSEC-2026-0546", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
   { id = "RUSTSEC-2026-0547", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
   { id = "RUSTSEC-2026-0548", reason = "tdlib-rs 1.4.0 pins zip ^8; build-time only, runtime uses zip 9.10.1" },
+  # Transitive `zbus 5.19.2` (patched for RUSTSEC-2026-0740) pulls these crates which were folded
+  # into `zbus 6.0`; no safe upgrade exists until `ksni`, `secret-service`, and
+  # `zbus-secret-service-keyring-store` adopt `zbus 6`.
+  { id = "RUSTSEC-2026-0370", reason = "zvariant folded into zbus 6.0; blocked on ksni/secret-service adopting zbus 6" },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names folded into zbus 6.0; blocked on ksni/secret-service adopting zbus 6" },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive folded into zbus 6.0; blocked on ksni/secret-service adopting zbus 6" },
 ]
 
 [licenses]
