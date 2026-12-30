@@ -271,6 +271,15 @@ impl TransferTracker {
     }
 
     pub fn record_progress(&mut self, mut item: ActiveTransfer, now: Instant) {
+        let phase_changed = self
+            .active
+            .iter()
+            .find(|x| x.id == item.id)
+            .is_some_and(|x| x.phase != item.phase);
+        if phase_changed {
+            // Reset EWMA baseline on Hashing -> Uploading so speed reflects network bytes only.
+            self.samples.remove(&item.id);
+        }
         if let Some((prev_bytes, prev_at)) = self.samples.get(&item.id) {
             let dt = now.saturating_duration_since(*prev_at).as_secs_f64();
             if dt >= 0.05 && item.bytes_done >= *prev_bytes {
@@ -289,7 +298,7 @@ impl TransferTracker {
         }
         self.samples.insert(item.id.clone(), (item.bytes_done, now));
         if let Some(existing) = self.active.iter_mut().find(|x| x.id == item.id) {
-            if item.speed_bps == 0 && existing.speed_bps > 0 {
+            if !phase_changed && item.speed_bps == 0 && existing.speed_bps > 0 {
                 item.speed_bps = existing.speed_bps;
                 item.eta_secs = existing.eta_secs;
             }

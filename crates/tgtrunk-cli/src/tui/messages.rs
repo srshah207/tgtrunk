@@ -105,8 +105,17 @@ pub fn apply_runtime_msg(
             }
         }
         RuntimeMsg::BindingEvent(ev) => {
+            let needs_reload = !matches!(
+                ev.event,
+                tgtrunk_model::SyncEvent::Progress { .. }
+                    | tgtrunk_model::SyncEvent::Preparing { .. }
+                    | tgtrunk_model::SyncEvent::QueueSeeded { .. }
+            );
             state.apply_binding_event(&ev, now_unix());
-            ctx.schedule_reload();
+            // High-frequency byte ticks update in memory; skip redundant disk scans per tick.
+            if needs_reload {
+                ctx.schedule_reload();
+            }
         }
         RuntimeMsg::SnapshotLoaded(snap) => {
             ctx.reload_in_flight = false;

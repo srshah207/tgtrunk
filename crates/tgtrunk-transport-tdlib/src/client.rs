@@ -279,6 +279,7 @@ struct ProgressEntry {
     file_id: Option<i32>,
     last_emit: Option<Instant>,
     completed_sent: bool,
+    first_tick_logged: bool,
 }
 
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -286,6 +287,7 @@ struct ProgressEntry {
 struct TransferProgressState {
     next_token: u64,
     uploads: HashMap<PathBuf, ProgressEntry>,
+    uploads_by_file_id: HashMap<i32, PathBuf>,
     downloads: HashMap<String, ProgressEntry>,
 }
 
@@ -300,6 +302,15 @@ struct ProgressGuard {
     registry: Arc<TransferProgressRegistry>,
     key: ProgressKey,
     token: u64,
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
+impl ProgressGuard {
+    fn bind_file_id(&self, file_id: i32) {
+        if let ProgressKey::Upload(path) = &self.key {
+            self.registry.bind_upload_file_id(path, self.token, file_id);
+        }
+    }
 }
 
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -336,6 +347,7 @@ impl TransferProgressRegistry {
                         file_id: None,
                         last_emit: None,
                         completed_sent: false,
+                        first_tick_logged: false,
                     },
                 );
                 token
@@ -370,6 +382,7 @@ impl TransferProgressRegistry {
                         file_id: None,
                         last_emit: None,
                         completed_sent: false,
+                        first_tick_logged: false,
                     },
                 );
                 token
@@ -386,14 +399,36 @@ impl TransferProgressRegistry {
         }
     }
 
+    fn bind_upload_file_id(&self, path: &Path, token: u64, file_id: i32) {
+        if file_id <= 0 {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if let Some(entry) = state.uploads.get_mut(path)
+            && entry.token == token
+        {
+            entry.file_id = Some(file_id);
+            state.uploads_by_file_id.insert(file_id, path.to_path_buf());
+            tracing::info!(file_id, "bound TDLib upload file_id for progress tracking");
+        }
+    }
+
     fn remove(&self, key: &ProgressKey, token: u64) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
         match key {
             ProgressKey::Upload(path) => {
-                if state.uploads.get(path).is_some_and(|e| e.token == token) {
+                if let Some(entry) = state.uploads.get(path)
+                    && entry.token == token
+                {
+                    let fid = entry.file_id;
                     state.uploads.remove(path);
+                    if let Some(id) = fid {
+                        state.uploads_by_file_id.remove(&id);
+                    }
                 }
             }
             ProgressKey::Download(remote_id) => {
@@ -417,14 +452,38 @@ impl TransferProgressRegistry {
         is_completed: bool,
         now: Instant,
     ) {
-        let normalized = normalize_progress_path(local_path);
+        // Match by TDLib `file_id` first (immune to Windows drive casing, slashes, or cache copies).
         {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
-            if state.uploads.is_empty()
-                || try_emit_upload(
+            let state = &mut *state;
+            if state.uploads.is_empty() {
+                return;
+            }
+            if let Some(bound_path) = state.uploads_by_file_id.get(&file_id).cloned()
+                && let Some(entry) = state.uploads.get_mut(&bound_path)
+            {
+                if !entry.first_tick_logged && done > 0 {
+                    entry.first_tick_logged = true;
+                    tracing::info!(
+                        file_id,
+                        done,
+                        total,
+                        "matched TDLib upload progress by file_id"
+                    );
+                }
+                if !maybe_emit_progress(entry, file_id, done, total, is_completed, now) {
+                    state.uploads.remove(&bound_path);
+                    state.uploads_by_file_id.remove(&file_id);
+                }
+                return;
+            }
+            if !local_path.as_os_str().is_empty() {
+                let normalized = normalize_progress_path(local_path);
+                if try_emit_upload(
                     &mut state.uploads,
+                    &mut state.uploads_by_file_id,
                     &normalized,
                     local_path,
                     file_id,
@@ -432,10 +491,13 @@ impl TransferProgressRegistry {
                     total,
                     is_completed,
                     now,
-                )
-            {
-                return;
+                ) {
+                    return;
+                }
             }
+        }
+        if local_path.as_os_str().is_empty() {
+            return;
         }
         // Canonicalize only on lookup miss so normal updates incur zero disk I/O or lock contention.
         let Ok(canon) = fs::canonicalize(local_path) else {
@@ -445,8 +507,10 @@ impl TransferProgressRegistry {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        let _ = try_emit_upload(
+        let state = &mut *state;
+        if !try_emit_upload(
             &mut state.uploads,
+            &mut state.uploads_by_file_id,
             &canon_normalized,
             &canon,
             file_id,
@@ -454,7 +518,14 @@ impl TransferProgressRegistry {
             total,
             is_completed,
             now,
-        );
+        ) {
+            tracing::debug!(
+                file_id,
+                done,
+                total,
+                "unmatched TDLib upload Update::File while uploads active"
+            );
+        }
     }
 
     fn record_download_progress(
@@ -486,10 +557,9 @@ impl TransferProgressRegistry {
         let total = u64::try_from(total_raw.max(0)).unwrap_or(0);
         let now = Instant::now();
 
-        if !file.local.path.is_empty()
-            && (file.remote.is_uploading_active
-                || file.remote.is_uploading_completed
-                || file.remote.uploaded_size > 0)
+        if file.remote.is_uploading_active
+            || file.remote.is_uploading_completed
+            || file.remote.uploaded_size > 0
         {
             let uploaded = u64::try_from(file.remote.uploaded_size.max(0)).unwrap_or(0);
             self.record_upload_progress(
@@ -524,6 +594,7 @@ impl TransferProgressRegistry {
 #[allow(clippy::too_many_arguments)]
 fn try_emit_upload(
     uploads: &mut HashMap<PathBuf, ProgressEntry>,
+    uploads_by_file_id: &mut HashMap<i32, PathBuf>,
     normalized: &Path,
     raw: &Path,
     file_id: i32,
@@ -539,10 +610,26 @@ fn try_emit_upload(
     } else {
         return false;
     };
-    if let Some(entry) = uploads.get_mut(&matched_key)
-        && !maybe_emit_progress(entry, file_id, done, total, is_completed, now)
-    {
-        uploads.remove(&matched_key);
+    if let Some(entry) = uploads.get_mut(&matched_key) {
+        if file_id > 0 && entry.file_id.is_none() {
+            entry.file_id = Some(file_id);
+            uploads_by_file_id.insert(file_id, matched_key.clone());
+        }
+        if !entry.first_tick_logged && done > 0 {
+            entry.first_tick_logged = true;
+            tracing::info!(
+                file_id,
+                done,
+                total,
+                "matched TDLib upload progress by path"
+            );
+        }
+        if !maybe_emit_progress(entry, file_id, done, total, is_completed, now) {
+            uploads.remove(&matched_key);
+            if file_id > 0 {
+                uploads_by_file_id.remove(&file_id);
+            }
+        }
     }
     true
 }
@@ -550,7 +637,21 @@ fn try_emit_upload(
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn normalize_progress_path(path: &Path) -> PathBuf {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    strip_verbatim_prefix(abs)
+    let stripped = strip_verbatim_prefix(abs);
+    // Windows filesystem paths are case-insensitive; normalize case & slash direction for lookup.
+    #[cfg(target_os = "windows")]
+    {
+        PathBuf::from(
+            stripped
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase(),
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        stripped
+    }
 }
 
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -838,12 +939,18 @@ impl TdlibTransport {
         progress: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<RemoteMessage, TgTrunkError> {
         self.pending_sends.ensure_open()?;
-        let _progress_guard = progress.map(|tx| self.progress.register_upload(path, tx));
+        let progress_guard = progress.map(|tx| self.progress.register_upload(path, tx));
         let content = document_input_content(path, caption);
         let MessageEnum::Message(sent) =
             functions::send_message(channel_id.get(), None, None, None, content, self.client_id)
                 .await
                 .map_err(|err| map_tdlib_error("send_message", err))?;
+
+        if let Some(guard) = &progress_guard
+            && let MessageContent::MessageDocument(doc) = &sent.content
+        {
+            guard.bind_file_id(doc.document.document.id);
+        }
 
         if sent.sending_state.is_none() {
             return Ok(map_message(&sent));
@@ -2018,6 +2125,43 @@ mod tests {
             normalize_progress_path(verbatim_unc),
             normalize_progress_path(plain_unc)
         );
+    }
+
+    #[test]
+    fn transfer_progress_registry_matches_by_file_id_and_case_insensitive_windows_path() {
+        let registry = Arc::new(TransferProgressRegistry::default());
+        let (tx, mut rx) = mpsc::channel(4);
+        let guard = registry.register_upload(Path::new(r"D:\Courses\Video.MP4"), tx);
+        guard.bind_file_id(777);
+
+        // Even with an empty path (or TDLib temp copy), bound file_id matches cleanly.
+        registry.record_upload_progress(Path::new(""), 777, 250, 1000, false, Instant::now());
+        assert_eq!(
+            rx.try_recv().expect("matched by file_id"),
+            TransferProgress {
+                done: 250,
+                total: 1000
+            }
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            registry.record_upload_progress(
+                Path::new(r"d:/courses/video.mp4"),
+                778,
+                500,
+                1000,
+                false,
+                Instant::now() + Duration::from_millis(200),
+            );
+            assert_eq!(
+                rx.try_recv().expect("matched case-insensitively"),
+                TransferProgress {
+                    done: 500,
+                    total: 1000
+                }
+            );
+        }
     }
 
     #[test]
