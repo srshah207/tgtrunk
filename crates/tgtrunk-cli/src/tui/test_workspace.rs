@@ -14,7 +14,7 @@ use tgtrunk_model::{
     SyncBinding, SyncMode, UiPreferences,
 };
 
-use super::state::{ActivityItem, AppState, ConnectionStatus, FileRow, FileStatusKind};
+use super::state::{AppState, ConnectionStatus, FileRow, FileStatusKind};
 use super::theme::ThemeTokens;
 use super::toast::{TOAST_TTL, ToastStack, ToastTone};
 use super::widgets::pluralize;
@@ -107,18 +107,23 @@ fn sample_app() -> AppState {
             skip_reason: Some("Exceeds 2 GB limit".to_owned()),
         },
     ];
-    s.active_transfers.insert(
-        (b1, "Mockup-v3.png".to_owned()),
-        ActivityItem {
+    s.transfers
+        .record_progress(super::transfers::ActiveTransfer {
+            id: super::transfers::ActiveTransfer::key(b1, "Mockup-v3.png"),
             binding_id: b1,
+            file_name: "Mockup-v3.png".to_owned(),
+            local_path: PathBuf::from(r"D:\Projects\Work\Mockup-v3.png"),
+            folder_name: "Work".to_owned(),
             channel_title: "Work Vault".to_owned(),
-            local_root: PathBuf::from(r"D:\Projects\Work"),
-            rel_path: RelPath::parse("Mockup-v3.png").unwrap(),
-            done: 12_000_000,
-            total: 18_000_000,
-            started_at: Instant::now(),
-        },
-    );
+            remote_subfolder: "/".to_owned(),
+            direction: tgtrunk_model::TransferDirection::Upload,
+            phase: super::transfers::TransferPhase::Uploading,
+            bytes_done: 12_000_000,
+            bytes_total: 18_000_000,
+            speed_bps: 0,
+            eta_secs: None,
+            error_reason: None,
+        });
     s
 }
 

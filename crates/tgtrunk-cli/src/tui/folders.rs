@@ -78,11 +78,12 @@ fn rule_label(s: &BindingStatus) -> &'static str {
     }
 }
 
-fn state_label(s: &BindingStatus) -> String {
+fn state_label(state: &AppState, s: &BindingStatus) -> String {
+    let pending = state.file_index.binding_stats(s).pending_items;
     if s.binding.paused {
         "Paused".to_owned()
-    } else if s.pending_jobs > 0 {
-        format!("{} left", s.pending_jobs)
+    } else if pending > 0 {
+        format!("{pending} left")
     } else if s.binding.sync_mode == SyncMode::OnDemand {
         "Cloud".to_owned()
     } else {
@@ -116,7 +117,7 @@ fn build_tree(state: &AppState, by: FolderGroupBy, width: usize) -> Vec<TreeItem
                     let row = format!(
                         "{name:<name_w$} {:<14} {:>8}",
                         rule_label(m),
-                        state_label(m)
+                        state_label(state, m)
                     );
                     TreeItem::new_leaf(m.binding.binding_id.to_string(), row)
                 })

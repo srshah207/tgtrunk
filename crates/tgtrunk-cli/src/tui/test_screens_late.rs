@@ -1,20 +1,19 @@
 //! `TestBackend` tests for `4B` Add folder, `5A` Activity, and `6A` Settings screens.
 
 use std::path::PathBuf;
-use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use termprofile::TermProfile;
 use tgtrunk_model::{
-    BindingId, BindingStatus, ChannelId, DeletePolicy, MessageId, RelPath, SyncBinding, SyncMode,
-    UiDensity, UiPreferences,
+    BindingId, BindingStatus, ChannelId, DeletePolicy, MessageId, SyncBinding, SyncMode, UiDensity,
+    UiPreferences,
 };
 use tui_input::Input;
 
 use super::actions::{Action, HitRegistry};
-use super::state::{ActiveScreen, ActivityItem, AppState, TimelineEntry, TimelineTone};
+use super::state::{ActiveScreen, AppState, TimelineEntry, TimelineTone};
 use super::theme::ThemeTokens;
 use super::{activity, add_folder};
 
@@ -252,18 +251,24 @@ fn activity_screen_shows_pause_banner_both_sides_confirm_modal_and_quiet_idle() 
     let b = mk_binding("Courses / Math", r"D:\Math", -1_006_062_023_612, 3);
     let bid = b.binding.binding_id;
     state.bindings.push(b);
-    state.active_transfers.insert(
-        (bid, "beach.jpg".to_owned()),
-        ActivityItem {
+    state
+        .transfers
+        .record_progress(super::transfers::ActiveTransfer {
+            id: super::transfers::ActiveTransfer::key(bid, "beach.jpg"),
             binding_id: bid,
+            file_name: "beach.jpg".to_owned(),
+            local_path: PathBuf::from(r"D:\Math\beach.jpg"),
+            folder_name: "Math".to_owned(),
             channel_title: "Courses / Math".to_owned(),
-            local_root: PathBuf::from(r"D:\Math"),
-            rel_path: RelPath::parse("beach.jpg").expect("rel"),
-            done: 42,
-            total: 100,
-            started_at: Instant::now(),
-        },
-    );
+            remote_subfolder: "/".to_owned(),
+            direction: tgtrunk_model::TransferDirection::Upload,
+            phase: super::transfers::TransferPhase::Uploading,
+            bytes_done: 42,
+            bytes_total: 100,
+            speed_bps: 0,
+            eta_secs: None,
+            error_reason: None,
+        });
     state.timeline.push_back(TimelineEntry {
         timestamp_unix: 1_000 - 120,
         message: "uploaded notes.pdf".to_owned(),

@@ -221,30 +221,35 @@ fn render_kpi_row(
         .split(area);
     let wide = area.width >= 78;
     let snap = super::transfers::compute_sync_progress(&state.bindings, &state.transfers);
-    let synced_n = rows
-        .iter()
-        .filter(|r| r.status == super::state::FileStatusKind::Synced)
-        .count();
-    let queued_n = rows
-        .iter()
-        .filter(|r| matches!(r.status, super::state::FileStatusKind::Pending(_)))
-        .count();
-    let (storage_sub, storage_fg) = if snap.active_count > 0 && snap.overall_pct.is_some() {
-        let pct = snap.overall_pct.unwrap_or(0);
+    let total_items = if agg.total_items > 0 {
+        agg.total_items
+    } else {
+        rows.len()
+    };
+    let synced_n = if agg.total_items > 0 {
+        agg.synced_items
+    } else {
+        rows.iter()
+            .filter(|r| r.status == super::state::FileStatusKind::Synced)
+            .count()
+    };
+    let (storage_sub, storage_fg) = if snap.active_count > 0
+        && let Some(pct) = snap.overall_pct
+    {
         (
             format!(
                 "{} · Syncing {} ({pct}%)",
-                pluralize(rows.len(), "file", "files"),
+                pluralize(total_items, "file", "files"),
                 pluralize(snap.active_count, "file", "files"),
             ),
             t.accent_hover,
         )
-    } else if queued_n > 0 || snap.pending_count > 0 {
+    } else if snap.pending_count > 0 {
         (
             format!(
                 "{} · {synced_n} synced · {} queued",
-                pluralize(rows.len(), "file", "files"),
-                queued_n.max(snap.pending_count),
+                pluralize(total_items, "file", "files"),
+                snap.pending_count,
             ),
             t.accent_hover,
         )
@@ -252,7 +257,7 @@ fn render_kpi_row(
         (
             format!(
                 "{} · All up to date",
-                pluralize(rows.len(), "file", "files")
+                pluralize(total_items, "file", "files")
             ),
             t.muted,
         )

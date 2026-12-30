@@ -5,7 +5,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
-use indicatif::ProgressBar;
+use std::time::Duration;
+
+use indicatif::{HumanBytes, HumanDuration, ProgressBar};
 
 pub use tgtrunk_model::TransferDirection;
 use tgtrunk_model::{BindingId, BindingStatus};
@@ -14,6 +16,8 @@ use super::state::{FileRow, FileStatusKind};
 
 const MAX_COMPLETED_HISTORY: usize = 25;
 const MAX_FAILED_HISTORY: usize = 25;
+/// First upload jump `>= 64 MiB` from `0` indicates `TDLib` resumed prior partial upload bytes.
+const RESUME_JUMP_RESET_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferPhase {
@@ -229,39 +233,45 @@ impl TransferTracker {
     }
 
     pub fn overall_pct(&self) -> Option<u8> {
-        // Match active network uploads/downloads strictly so KPIs never blend Hashing 100% with Uploading 0%.
-        let mut net_done = 0_u64;
-        let mut net_total = 0_u64;
-        let mut hash_done = 0_u64;
-        let mut hash_total = 0_u64;
-        for t in &self.active {
-            match t.phase {
-                TransferPhase::Uploading | TransferPhase::Downloading => {
-                    net_done = net_done.saturating_add(t.bytes_done);
-                    net_total = net_total.saturating_add(t.bytes_total);
-                }
-                TransferPhase::Hashing => {
-                    hash_done = hash_done.saturating_add(t.bytes_done);
-                    hash_total = hash_total.saturating_add(t.bytes_total);
-                }
-                _ => {}
-            }
-        }
-        let (done, total) = if net_total > 0 {
-            (net_done, net_total)
-        } else {
-            (hash_done, hash_total)
-        };
+        // Show percentage strictly once real network upload/download bytes are in flight.
+        let (done, total) = self.network_bytes_summary();
         (total > 0).then(|| ((done.saturating_mul(100)) / total).min(100) as u8)
     }
 
+    /// Network-only `(done, total)` matching `overall_pct()` identically; falls back to `(0, queued_total)`.
     pub fn total_bytes_summary(&self) -> (u64, u64) {
-        self.active.iter().fold((0_u64, 0_u64), |(d, t), item| {
-            (
-                d.saturating_add(item.bytes_done),
-                t.saturating_add(item.bytes_total),
-            )
-        })
+        let (net_done, net_total) = self.network_bytes_summary();
+        if net_total > 0 {
+            return (net_done, net_total);
+        }
+        let pending_total = self
+            .active
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.phase,
+                    TransferPhase::Hashing | TransferPhase::Paused | TransferPhase::Queued
+                )
+            })
+            .fold(0_u64, |acc, item| acc.saturating_add(item.bytes_total));
+        (0, pending_total)
+    }
+
+    fn network_bytes_summary(&self) -> (u64, u64) {
+        self.active
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.phase,
+                    TransferPhase::Uploading | TransferPhase::Downloading
+                )
+            })
+            .fold((0_u64, 0_u64), |(d, t), item| {
+                (
+                    d.saturating_add(item.bytes_done),
+                    t.saturating_add(item.bytes_total),
+                )
+            })
     }
 
     /// Demotes a hashed item back to `Queued` and clears local-disk speed/bytes until a network slot opens.
@@ -304,41 +314,52 @@ impl TransferTracker {
     }
 
     pub fn record_progress(&mut self, mut item: ActiveTransfer) {
-        let phase_changed = self
+        let prev = self
             .active
             .iter()
             .find(|x| x.id == item.id)
-            .is_some_and(|x| x.phase != item.phase);
+            .map(|x| (x.phase, x.bytes_done));
+        let phase_changed = prev.is_some_and(|(p, _)| p != item.phase);
         if phase_changed {
-            // Reset estimator on Hashing -> Uploading so SSD read speed never leaks into network rate.
+            // Reset estimator on phase transition so SSD read speed never leaks into network rate.
             self.estimators.remove(&item.id);
             item.speed_bps = 0;
             item.eta_secs = None;
         }
-        // Reuse indicatif's exponential rate, ETA, and automatic stall-decay estimator.
+        // Treat a first multi-64-MiB upload jump from 0 as a resumed TDLib baseline, not throughput.
+        let resumed_jump = prev.is_some_and(|(_, done)| done == 0)
+            && item.phase == TransferPhase::Uploading
+            && item.bytes_done >= RESUME_JUMP_RESET_BYTES;
+        // Reuse indicatif's double-exponential rate, ETA, and built-in stall-decay estimator.
         let is_new = !self.estimators.contains_key(&item.id);
         let pb = self.estimators.entry(item.id.clone()).or_insert_with(|| {
             let bar = ProgressBar::hidden();
             bar.set_length(item.bytes_total);
             bar.set_position(item.bytes_done);
+            bar.reset_eta();
             bar
         });
         if !is_new {
             pb.set_length(item.bytes_total);
             pb.set_position(item.bytes_done);
-            let per_sec = pb.per_sec();
-            if per_sec.is_finite() && per_sec > 0.0 {
-                item.speed_bps = per_sec as u64;
-                if item.bytes_total > item.bytes_done {
-                    item.eta_secs = Some(pb.eta().as_secs());
+            if resumed_jump {
+                pb.reset_eta();
+                item.speed_bps = 0;
+                item.eta_secs = None;
+            } else {
+                let per_sec = pb.per_sec();
+                if per_sec.is_finite() && per_sec > 0.0 {
+                    item.speed_bps = per_sec as u64;
+                    if item.bytes_total > item.bytes_done {
+                        item.eta_secs = Some(pb.eta().as_secs());
+                    }
+                } else {
+                    item.speed_bps = 0;
+                    item.eta_secs = None;
                 }
             }
         }
         if let Some(existing) = self.active.iter_mut().find(|x| x.id == item.id) {
-            if !phase_changed && item.speed_bps == 0 && existing.speed_bps > 0 {
-                item.speed_bps = existing.speed_bps;
-                item.eta_secs = existing.eta_secs;
-            }
             *existing = item;
         } else {
             self.active.push(item);
@@ -379,17 +400,29 @@ impl TransferTracker {
     }
 
     pub fn toggle_pause_item(&mut self, id: &str) {
+        self.estimators.remove(id);
         if let Some(item) = self.active.iter_mut().find(|x| x.id == id) {
-            item.phase = match item.phase {
-                TransferPhase::Paused => match item.direction {
-                    TransferDirection::Upload => TransferPhase::Uploading,
-                    TransferDirection::Download => TransferPhase::Downloading,
-                },
-                TransferPhase::Uploading | TransferPhase::Downloading | TransferPhase::Hashing => {
-                    TransferPhase::Paused
+            match item.phase {
+                TransferPhase::Paused => {
+                    item.phase = match item.direction {
+                        TransferDirection::Upload => TransferPhase::Uploading,
+                        TransferDirection::Download => TransferPhase::Downloading,
+                    };
                 }
-                other => other,
-            };
+                TransferPhase::Hashing => {
+                    // Clear disk-read bytes so resuming into Uploading never displays stale 100%.
+                    item.phase = TransferPhase::Paused;
+                    item.bytes_done = 0;
+                    item.speed_bps = 0;
+                    item.eta_secs = None;
+                }
+                TransferPhase::Uploading | TransferPhase::Downloading => {
+                    item.phase = TransferPhase::Paused;
+                    item.speed_bps = 0;
+                    item.eta_secs = None;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -426,26 +459,16 @@ impl TransferTracker {
     }
 }
 
-/// Formats seconds into compact calm ETA copy (`~1m 08s left`, `~42s left`).
+/// Formats ETA via `indicatif::HumanDuration` (`~75s left`, `~2m left`).
 pub fn format_eta(secs: Option<u64>) -> String {
     match secs {
         None => "calculating…".to_owned(),
         Some(0) => "almost done".to_owned(),
-        Some(s) if s < 60 => format!("~{s}s left"),
-        Some(s) if s < 3600 => format!("~{}m {:02}s left", s / 60, s % 60),
-        Some(s) => format!("~{}h {:02}m left", s / 3600, (s % 3600) / 60),
+        Some(s) => format!("~{:#} left", HumanDuration(Duration::from_secs(s))),
     }
 }
 
-/// Formats throughput in calm `MB/s` or `KB/s` units.
+/// Formats throughput via `indicatif::HumanBytes` (`14.20 MiB/s`, `0 B/s`).
 pub fn format_speed(bps: u64) -> String {
-    if bps >= 1_048_576 {
-        format!("{:.1} MB/s", bps as f64 / 1_048_576.0)
-    } else if bps >= 1024 {
-        format!("{:.0} KB/s", bps as f64 / 1024.0)
-    } else if bps > 0 {
-        format!("{bps} B/s")
-    } else {
-        "0 KB/s".to_owned()
-    }
+    format!("{}/s", HumanBytes(bps))
 }

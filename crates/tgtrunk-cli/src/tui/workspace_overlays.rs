@@ -48,35 +48,41 @@ pub fn render_transfers_popover(
     );
     let (inner, chrome) = mac_sheet::render_chrome(f, rect, bounds, t, "Transfers", close_hovered);
     hitmap.modal_area = chrome.outer;
+    let in_prog = state.transfers.in_progress_items();
     let mut lines = vec![Line::styled(
-        format!("ACTIVE ({})", state.active_transfers.len()),
+        format!("ACTIVE ({})", in_prog.len()),
         Style::default()
             .fg(t.muted)
             .bg(t.sheet_bg)
             .add_modifier(Modifier::BOLD),
     )];
-    for xfer in state.active_transfers.values().take(4) {
-        let ratio = if xfer.total == 0 {
-            0.0
-        } else {
-            xfer.done as f64 / xfer.total as f64
+    for xfer in in_prog.iter().take(4) {
+        let glyph = match xfer.phase {
+            super::transfers::TransferPhase::Paused => "⏸",
+            super::transfers::TransferPhase::Hashing => "…",
+            super::transfers::TransferPhase::Downloading => "↓",
+            _ => "↑",
         };
         lines.push(Line::styled(
             truncate_end(
-                &format!("↑ {}  →  # {}", xfer.rel_path.as_str(), xfer.channel_title),
+                &format!("{glyph} {}  →  # {}", xfer.file_name, xfer.channel_title),
                 usize::from(inner.width),
             ),
             Style::default().fg(t.text).bg(t.sheet_bg),
         ));
         let mut bar = vec![Span::styled("  ", Style::default().bg(t.sheet_bg))];
-        bar.extend(render_progress_track(ratio, 18, t));
+        bar.extend(render_progress_track(xfer.ratio(), 18, t));
         bar.push(Span::styled(
-            format!("  {}/{}", HumanBytes(xfer.done), HumanBytes(xfer.total)),
+            format!(
+                "  {}/{}",
+                HumanBytes(xfer.bytes_done),
+                HumanBytes(xfer.bytes_total)
+            ),
             Style::default().fg(t.muted).bg(t.sheet_bg),
         ));
         lines.push(Line::from(bar));
     }
-    if state.active_transfers.is_empty() {
+    if in_prog.is_empty() {
         lines.push(Line::styled(
             "  No active transfers",
             Style::default().fg(t.muted).bg(t.sheet_bg),

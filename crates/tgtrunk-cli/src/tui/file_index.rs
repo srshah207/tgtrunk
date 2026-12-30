@@ -139,19 +139,30 @@ pub fn merge_binding_files(
                 local_root.clone(),
                 Some("Exceeds 2 GB limit".to_owned()),
             ),
-            (Some(_), _, Some(TransferPhase::Uploading)) => {
+            (Some(_), _, Some(TransferPhase::Uploading | TransferPhase::Downloading)) => {
                 let pct = transfers
                     .iter()
                     .find(|t| t.id == xfer_id)
                     .map_or(0, ActiveTransfer::pct);
                 (FileStatusKind::Transferring(pct), local_root.clone(), None)
             }
+            (Some(_), _, Some(TransferPhase::Completed)) => {
+                (FileStatusKind::Synced, local_root.clone(), None)
+            }
             (Some((_, lmeta)), Some(r), None)
                 if lmeta.size == r.size && (lmeta.modified_at == r.mtime || r.mtime == 0) =>
             {
                 (FileStatusKind::Synced, local_root.clone(), None)
             }
+            // Covers Hashing, Paused, Queued, Failed, and unsynced/modified local files.
             (Some(_), _, _) => (FileStatusKind::Pending(0), local_root.clone(), None),
+            (None, Some(_), Some(TransferPhase::Downloading)) => {
+                let pct = transfers
+                    .iter()
+                    .find(|t| t.id == xfer_id)
+                    .map_or(0, ActiveTransfer::pct);
+                (FileStatusKind::Transferring(pct), PathBuf::new(), None)
+            }
             (None, Some(r), _)
                 if binding.binding.sync_mode == SyncMode::OnDemand
                     || local_dismissed.contains(&r.node_id) =>

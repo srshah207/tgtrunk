@@ -4,7 +4,6 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tgtrunk_model::{
@@ -27,7 +26,7 @@ use super::runtime::{
     CachedSnapshot, LiveContext, UiViews, apply_cached_snapshot, build_file_rows,
 };
 use super::settings::TechnicalPaths;
-use super::state::{ActiveScreen, ActivityItem, AppState, FileStatusKind};
+use super::state::{ActiveScreen, AppState, FileStatusKind};
 use super::theme::{ThemeTokens, detect_term_profile};
 
 pub(super) fn test_harness(
@@ -189,18 +188,24 @@ async fn clear_cache_refuses_when_transfers_or_syncs_active() {
 
     let (mut state, mut views, mut ctx, _rx) = test_harness(&temp);
     let bid = BindingId::new();
-    state.active_transfers.insert(
-        (bid, "active.bin".to_owned()),
-        ActivityItem {
+    state
+        .transfers
+        .record_progress(super::transfers::ActiveTransfer {
+            id: super::transfers::ActiveTransfer::key(bid, "active.bin"),
             binding_id: bid,
+            file_name: "active.bin".to_owned(),
+            local_path: temp.path().join("active.bin"),
+            folder_name: "Work".to_owned(),
             channel_title: "Work".to_owned(),
-            local_root: temp.path().to_path_buf(),
-            rel_path: RelPath::parse("active.bin").expect("rel"),
-            done: 1,
-            total: 7,
-            started_at: Instant::now(),
-        },
-    );
+            remote_subfolder: "/".to_owned(),
+            direction: tgtrunk_model::TransferDirection::Upload,
+            phase: super::transfers::TransferPhase::Uploading,
+            bytes_done: 1,
+            bytes_total: 7,
+            speed_bps: 0,
+            eta_secs: None,
+            error_reason: None,
+        });
     dispatch_action(Action::ClearCache, &mut state, &mut views, &mut ctx).await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(staged.exists() && !state.warnings.is_empty());

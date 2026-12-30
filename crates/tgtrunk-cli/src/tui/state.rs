@@ -1,8 +1,7 @@
 //! Pure TUI state, screen enums, file row types, presets, and row deduplication.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use tgtrunk_model::{
     AccountInfo, BindingId, BindingStatus, ChannelId, MessageId, NodeId, RelPath, Sha256Hex,
@@ -114,17 +113,6 @@ impl FileRow {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActivityItem {
-    pub binding_id: BindingId,
-    pub channel_title: String,
-    pub local_root: PathBuf,
-    pub rel_path: RelPath,
-    pub done: u64,
-    pub total: u64,
-    pub started_at: Instant,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)] // Consumed by Activity screen in Task 10.
 pub enum TimelineTone {
@@ -194,7 +182,6 @@ pub struct AppState {
     pub extra_prefs: ExtraUiPrefs,
     pub bindings: Vec<BindingStatus>,
     pub file_rows: Vec<FileRow>,
-    pub active_transfers: BTreeMap<(BindingId, String), ActivityItem>,
     pub transfers: TransferTracker,
     pub file_index: WorkspaceFileIndex,
     pub timeline: VecDeque<TimelineEntry>,
@@ -225,10 +212,9 @@ impl AppState {
             ConnectionStatus::Connecting => ConnectionStatus::Connecting,
             ConnectionStatus::Synced | ConnectionStatus::Syncing { .. } => {
                 let snap = compute_sync_progress(&self.bindings, &self.transfers);
-                let active_files = self.active_transfers.len().max(snap.active_count);
-                if snap.any_in_flight || active_files > 0 {
+                if snap.any_in_flight || snap.active_count > 0 {
                     ConnectionStatus::Syncing {
-                        active_files,
+                        active_files: snap.active_count,
                         speed_bps: snap.speed_bps,
                     }
                 } else {
@@ -264,7 +250,7 @@ impl AppState {
     }
 
     pub fn any_sync_in_flight(&self) -> bool {
-        !self.active_transfers.is_empty() || self.bindings.iter().any(|s| s.sync_in_flight)
+        self.transfers.has_active() || self.bindings.iter().any(|s| s.sync_in_flight)
     }
 
     pub fn all_paused(&self) -> bool {

@@ -160,7 +160,7 @@ fn live_sync_never_renders_up_to_date_when_pending_transfers_exist() {
     assert!(txt.contains("Live Sync") && txt.contains("↑ 11"), "{txt}");
     assert!(txt.contains("Syncing") && txt.contains("11 left"), "{txt}");
     assert!(
-        txt.contains("14.2 MB/s") && !txt.contains("0 KB/s") && !txt.contains("Idle"),
+        txt.contains("14.20 MiB/s") && !txt.contains("0 B/s") && !txt.contains("Idle"),
         "{txt}"
     );
     assert!(txt.contains("1 active · 10 queued"), "{txt}");
@@ -541,4 +541,207 @@ fn waiting_for_slot_moves_hashed_item_back_to_queued_and_clears_disk_speed() {
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].bytes_done, 0);
     assert_eq!(queued[0].speed_bps, 0);
+}
+
+#[test]
+fn pure_hashing_has_none_overall_pct_and_zero_network_bytes_summary() {
+    let (mut s, _, bid) = app_with_binding(1, true);
+    let total = 1_000 * 1_048_576_u64;
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "dsa.zip",
+        TransferPhase::Hashing,
+        total,
+        total,
+        1_916 * 1_048_576,
+        Some(0),
+    ));
+    let snap = super::transfers::compute_sync_progress(&s.bindings, &s.transfers);
+    assert_eq!(snap.overall_pct, None, "hashing alone must not report 100%");
+    assert_eq!(snap.speed_bps, 0);
+    assert_eq!(snap.bytes_done, 0);
+    assert_eq!(snap.bytes_total, total);
+}
+
+#[test]
+fn bytes_summary_matches_network_overall_pct_when_hashing_and_queued_coexist() {
+    let (mut s, _, bid) = app_with_binding(3, true);
+    let mib = 1_048_576_u64;
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "java.zip",
+        TransferPhase::Uploading,
+        100 * mib,
+        1_000 * mib,
+        4 * mib,
+        Some(225),
+    ));
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "dsa1.zip",
+        TransferPhase::Hashing,
+        500 * mib,
+        500 * mib,
+        1_900 * mib,
+        Some(0),
+    ));
+    s.transfers.active.push(mk_transfer(
+        bid,
+        "dsa2.zip",
+        TransferPhase::Queued,
+        0,
+        200 * mib,
+        0,
+        None,
+    ));
+    let snap = super::transfers::compute_sync_progress(&s.bindings, &s.transfers);
+    assert_eq!(snap.bytes_done, 100 * mib);
+    assert_eq!(snap.bytes_total, 1_000 * mib);
+    assert_eq!(snap.overall_pct, Some(10));
+    assert_eq!(snap.speed_bps, 4 * mib);
+}
+
+#[test]
+fn pause_and_resume_during_hashing_resets_bytes_and_speed_instead_of_showing_100() {
+    let (mut s, _, bid) = app_with_binding(1, true);
+    let key = ActiveTransfer::key(bid, "java.zip");
+    let total = 500 * 1_048_576_u64;
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "java.zip",
+        TransferPhase::Hashing,
+        total,
+        total,
+        1_500 * 1_048_576,
+        Some(0),
+    ));
+    s.transfers.toggle_pause_item(&key);
+    s.transfers.toggle_pause_item(&key);
+    let item = &s.transfers.active[0];
+    assert_eq!(item.phase, TransferPhase::Uploading);
+    assert_eq!(item.bytes_done, 0);
+    assert_eq!(item.pct(), 0);
+    assert_eq!(item.speed_bps, 0);
+    assert_eq!(item.eta_secs, None);
+}
+
+#[test]
+fn pause_during_uploading_preserves_uploaded_bytes_and_zeroes_speed() {
+    let (mut s, _, bid) = app_with_binding(1, true);
+    let key = ActiveTransfer::key(bid, "java.zip");
+    let mib = 1_048_576_u64;
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "java.zip",
+        TransferPhase::Uploading,
+        250 * mib,
+        1_000 * mib,
+        4 * mib,
+        Some(187),
+    ));
+    s.transfers.toggle_pause_item(&key);
+    let item = &s.transfers.active[0];
+    assert_eq!(item.phase, TransferPhase::Paused);
+    assert_eq!(item.bytes_done, 250 * mib);
+    assert_eq!(item.speed_bps, 0);
+    assert_eq!(item.eta_secs, None);
+}
+
+#[test]
+fn file_index_counts_all_in_flight_and_paused_phases_as_pending() {
+    let (mut s, _, bid) = app_with_binding(0, true);
+    let cid = s.bindings[0].binding.channel_id;
+    let mib = 1_048_576_u64;
+    let local: Vec<(RelPath, super::file_index::LocalFileMeta)> =
+        ["h.zip", "p.zip", "d.zip", "f.zip"]
+            .into_iter()
+            .map(|name| {
+                (
+                    RelPath::parse(name).unwrap(),
+                    super::file_index::LocalFileMeta {
+                        size: 10 * mib,
+                        modified_at: 1_000,
+                        full_path: PathBuf::from(format!(r"D:\Courses-Telegram\ABC_Java\{name}")),
+                    },
+                )
+            })
+            .collect();
+    let xfers = vec![
+        mk_transfer(
+            bid,
+            "h.zip",
+            TransferPhase::Hashing,
+            5 * mib,
+            10 * mib,
+            0,
+            None,
+        ),
+        mk_transfer(
+            bid,
+            "p.zip",
+            TransferPhase::Paused,
+            2 * mib,
+            10 * mib,
+            0,
+            None,
+        ),
+        mk_transfer(
+            bid,
+            "d.zip",
+            TransferPhase::Downloading,
+            3 * mib,
+            10 * mib,
+            0,
+            None,
+        ),
+        mk_transfer(bid, "f.zip", TransferPhase::Failed, 0, 10 * mib, 0, None),
+    ];
+    let rows = super::file_index::merge_binding_files(
+        &s.bindings[0],
+        &local,
+        &[],
+        &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
+        &xfers,
+        super::os_path::HostOs::Windows,
+    );
+    let status_of = |n: &str| rows.iter().find(|r| r.name == n).unwrap().status;
+    assert_eq!(status_of("d.zip"), FileStatusKind::Transferring(30));
+    assert_eq!(status_of("h.zip"), FileStatusKind::Pending(0));
+    assert_eq!(status_of("p.zip"), FileStatusKind::Pending(0));
+    assert_eq!(status_of("f.zip"), FileStatusKind::Pending(0));
+    let _ = cid;
+    let _ = &mut s;
+}
+
+#[test]
+fn resumed_tdlib_jump_resets_speed_instead_of_spiking_to_hundreds_of_mbps() {
+    let (mut s, _, bid) = app_with_binding(1, true);
+    let mib = 1_048_576_u64;
+    let total = 1_545 * mib;
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "java2.zip",
+        TransferPhase::Uploading,
+        0,
+        total,
+        0,
+        None,
+    ));
+    std::thread::sleep(Duration::from_millis(60));
+    // Simulate TDLib reporting 422 MiB already uploaded from persistent db.sqlite on first tick.
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "java2.zip",
+        TransferPhase::Uploading,
+        422 * mib,
+        total,
+        0,
+        None,
+    ));
+    assert_eq!(
+        s.transfers.active[0].speed_bps, 0,
+        "resumed 422 MiB jump must re-anchor baseline instead of spiking speed"
+    );
+    assert_eq!(s.transfers.active[0].pct(), 27);
 }

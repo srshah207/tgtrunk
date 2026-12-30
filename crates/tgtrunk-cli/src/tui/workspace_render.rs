@@ -483,7 +483,7 @@ fn render_toolbar(
     // Reserve 1-col right margin inside toolbar so rightmost ` ⚙ ` pill NEVER clips.
     let inner = Rect::new(area.x, area.y, area.width.saturating_sub(1), 1);
     let snap = super::transfers::compute_sync_progress(&state.bindings, &state.transfers);
-    let active_n = state.active_transfers.len().max(snap.active_count);
+    let active_n = snap.active_count;
     let xfer_lbl = if active_n > 0 {
         match snap.overall_pct {
             Some(pct) => format!("↑ {active_n} · {pct}%"),

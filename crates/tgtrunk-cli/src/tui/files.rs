@@ -88,7 +88,8 @@ pub fn render(
 
     render_shell(frame, area, state, t, hits, &hints, |f, body, h| {
         let pad = t.panel_padding();
-        let xfer_h = u16::from(!state.active_transfers.is_empty());
+        let active_n = state.transfers.in_progress_items().len();
+        let xfer_h = u16::from(active_n > 0);
         let drawer_h = if state.show_technical_info {
             let inner_w = body.width.saturating_sub(2 + pad.left + pad.right).max(1);
             let lines_h =
@@ -129,7 +130,7 @@ pub fn render(
             render_drawer(f, parts[3], selected, t);
         }
         if xfer_h > 0 {
-            let msg = format!("{} active transfer(s)", state.active_transfers.len());
+            let msg = format!("{active_n} active transfer(s)");
             f.render_widget(
                 Paragraph::new(Line::styled(msg, Style::default().fg(t.accent))),
                 parts[4],

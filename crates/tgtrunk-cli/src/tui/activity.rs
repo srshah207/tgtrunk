@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use indicatif::HumanBytes;
 use ratatui::Frame;
 use ratatui::layout::{Constraint as C, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -96,17 +95,13 @@ fn render_banner(f: &mut Frame<'_>, area: Rect, b: &BindingStatus, t: &ThemeToke
 fn render_now_section(f: &mut Frame<'_>, area: Rect, state: &AppState, t: &ThemeTokens) {
     let pad = t.panel_padding();
     let inner_w = usize::from(area.width.saturating_sub(2 + pad.left + pad.right)).max(12);
-    let lines = if let Some(item) = state.active_transfers.values().next() {
-        let ratio = if item.total == 0 {
-            0.0
-        } else {
-            (item.done as f64 / item.total as f64).clamp(0.0, 1.0)
-        };
-        let pct = (ratio * 100.0).round() as u64;
-        let secs = item.started_at.elapsed().as_secs_f64().max(0.001);
-        let speed = HumanBytes((item.done as f64 / secs) as u64);
-        let name = truncate_text(item.rel_path.as_str(), inner_w.min(20));
-        let tail = format!(" {pct:>3}% · {speed}/s");
+    let in_prog = state.transfers.in_progress_items();
+    let lines = if let Some(item) = in_prog.first() {
+        let ratio = item.ratio();
+        let pct = item.pct();
+        let speed = super::transfers::format_speed(item.speed_bps);
+        let name = truncate_text(&item.file_name, inner_w.min(20));
+        let tail = format!(" {pct:>3}% · {speed}");
         let track_w = inner_w
             .saturating_sub(name.chars().count() + tail.chars().count() + 2)
             .max(4);

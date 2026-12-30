@@ -2,7 +2,6 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::time::Instant;
 
 use crossterm::event::{KeyEvent, MouseEvent};
 use ratatui::layout::{Position, Rect};
@@ -12,8 +11,8 @@ use tgtrunk_model::{
 };
 
 use super::state::{
-    ActiveScreen, ActivityItem, AppState, MAX_EVENTS, MAX_WARNINGS, SettingsCategory,
-    TimelineEntry, TimelineTone, UpdateViewState,
+    ActiveScreen, AppState, MAX_EVENTS, MAX_WARNINGS, SettingsCategory, TimelineEntry,
+    TimelineTone, UpdateViewState,
 };
 use super::transfers::{ActiveTransfer, TransferDirection, TransferPhase};
 use super::workspace::leaf_folder_name;
@@ -202,8 +201,6 @@ impl AppState {
                     .next()
                     .unwrap_or(rel_path.as_str())
                     .to_owned();
-                self.active_transfers
-                    .remove(&(id, rel_path.as_str().to_owned()));
                 self.transfers.mark_waiting_for_slot(ActiveTransfer {
                     id: ActiveTransfer::key(id, rel_path.as_str()),
                     binding_id: id,
@@ -245,8 +242,6 @@ impl AppState {
                 self.refresh_file_index_rows();
             }
             SyncEvent::Uploaded { rel_path, .. } => {
-                self.active_transfers
-                    .remove(&(id, rel_path.as_str().to_owned()));
                 self.transfers
                     .mark_completed(&ActiveTransfer::key(id, rel_path.as_str()));
                 self.push_log(
@@ -257,8 +252,6 @@ impl AppState {
                 );
             }
             SyncEvent::Downloaded { rel_path, .. } => {
-                self.active_transfers
-                    .remove(&(id, rel_path.as_str().to_owned()));
                 self.transfers
                     .mark_completed(&ActiveTransfer::key(id, rel_path.as_str()));
                 self.push_log(
@@ -410,36 +403,22 @@ impl AppState {
         direction: TransferDirection,
         phase: TransferPhase,
     ) {
-        let (title, root, folder_name, remote_subfolder) = self.binding_transfer_meta(id);
-        let key = (id, rel_path.as_str().to_owned());
-        let entry = self
-            .active_transfers
-            .entry(key)
-            .or_insert_with(|| ActivityItem {
-                binding_id: id,
-                channel_title: title,
-                local_root: root,
-                rel_path: rel_path.clone(),
-                done,
-                total,
-                started_at: Instant::now(),
-            });
-        entry.done = done;
-        entry.total = total;
+        let (channel_title, local_root, folder_name, remote_subfolder) =
+            self.binding_transfer_meta(id);
         let file_name = rel_path
             .as_str()
             .rsplit('/')
             .next()
             .unwrap_or(rel_path.as_str())
             .to_owned();
-        let local_path = entry.local_root.join(rel_path.as_str());
+        let local_path = local_root.join(rel_path.as_str());
         self.transfers.record_progress(ActiveTransfer {
             id: ActiveTransfer::key(id, rel_path.as_str()),
             binding_id: id,
             file_name,
             local_path,
             folder_name,
-            channel_title: entry.channel_title.clone(),
+            channel_title,
             remote_subfolder,
             direction,
             phase,
@@ -512,7 +491,6 @@ impl AppState {
         if let Some(s) = self.binding_mut(binding_id) {
             s.sync_in_flight = false;
         }
-        self.active_transfers.retain(|(id, _), _| *id != binding_id);
         self.transfers.clear_binding(binding_id);
     }
 
@@ -644,7 +622,7 @@ mod tests {
                 total: 100,
             },
         );
-        assert_eq!(state.active_transfers.len(), 1);
+        assert_eq!(state.transfers.in_progress_items().len(), 1);
         emit(
             &mut state,
             SyncEvent::Uploaded {
@@ -652,7 +630,7 @@ mod tests {
                 msg_id: MessageId::new(11),
             },
         );
-        assert!(state.active_transfers.is_empty());
+        assert_eq!(state.transfers.in_progress_items().len(), 0);
         emit(
             &mut state,
             SyncEvent::DeleteGuardPaused {
