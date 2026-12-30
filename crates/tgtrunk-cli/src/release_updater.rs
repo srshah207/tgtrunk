@@ -938,6 +938,9 @@ mod tests {
         fs::write(staged_dir.join(executable_name()), b"new-exe").expect("write staged exe");
         fs::write(staged_dir.join(&versioned_name), b"new-tdlib").expect("write versioned lib");
         symlink(&versioned_name, staged_dir.join(lib_name)).expect("symlink tdlib lib");
+        for extra in &libs[1..] {
+            fs::write(staged_dir.join(extra), b"new-tdlib").expect("write extra required lib");
+        }
 
         swap_install_dir_with_backup(&install_dir, &staged_dir, &backup_dir)
             .expect("swap with symlinked tdlib lib must succeed");
@@ -958,7 +961,9 @@ mod tests {
 
         fs::create_dir_all(&staged_dir).expect("recreate staged dir");
         fs::write(staged_dir.join(executable_name()), b"new-exe").expect("write staged exe");
-        fs::write(staged_dir.join(lib_name), b"new-tdlib").expect("write staged lib");
+        for lib in libs {
+            fs::write(staged_dir.join(lib), b"new-tdlib").expect("write staged lib");
+        }
         symlink("missing.so", staged_dir.join("extra.so")).expect("create dangling symlink");
         let err = swap_install_dir_with_backup(&install_dir, &staged_dir, &backup_dir)
             .expect_err("dangling symlink must be rejected");

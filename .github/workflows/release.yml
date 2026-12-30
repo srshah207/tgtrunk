@@ -114,7 +114,7 @@ jobs:
               echo "=== readelf -d $stage_dir/$bin ==="
               RPATH_OUT=$(readelf -d "$stage_dir/$bin")
               printf '%s\n' "$RPATH_OUT" | grep -E 'NEEDED|RPATH|RUNPATH' || true
-              printf '%s\n' "$RPATH_OUT" | grep -E 'RPATH|RUNPATH' | grep -F '$ORIGIN' >/dev/null
+              printf '%s\n' "$RPATH_OUT" | grep -E 'RPATH|RUNPATH' | grep -F "\$ORIGIN" >/dev/null
               echo "=== ldd $stage_dir/$bin ==="
               LDD_OUT=$(ldd "$stage_dir/$bin")
               printf '%s\n' "$LDD_OUT"
