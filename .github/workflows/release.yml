@@ -44,29 +44,54 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libfuse3-dev pkg-config libc++-dev libc++abi-dev
-      - name: Build tgtrunk-cli, tgtrunk-daemon, and tgtrunk-tray release binaries
-        run: cargo build --release --locked -p tgtrunk-cli -p tgtrunk-daemon -p tgtrunk-tray --target ${{ matrix.target }}
-      - name: Stage and zip Windows bundle
+      - name: Build tgtrunk-cli, tgtrunk-daemon, and tgtrunk-tray release binaries (static TDLib)
+        if: runner.os != 'Linux'
+        run: cargo build --release --locked -p tgtrunk-cli -p tgtrunk-daemon -p tgtrunk-tray --features tgtrunk-transport-tdlib/static --target ${{ matrix.target }}
+      - name: Build tgtrunk-cli, tgtrunk-daemon, and tgtrunk-tray release binaries (static TDLib + $ORIGIN)
+        if: runner.os == 'Linux'
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-rpath,$ORIGIN"
+        run: cargo build --release --locked -p tgtrunk-cli -p tgtrunk-daemon -p tgtrunk-tray --features tgtrunk-transport-tdlib/static --target ${{ matrix.target }}
+      - name: Stage, smoke-test isolated execution, and zip Windows bundle
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $version = $env:GITHUB_REF_NAME.TrimStart('v')
           $releaseDir = "target/${{ matrix.target }}/release"
           $stageDir = "dist/stage"
+          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           Copy-Item "$releaseDir/${{ matrix.exe }}" "$stageDir/"
           Copy-Item "$releaseDir/${{ matrix.daemon_exe }}" "$stageDir/"
           Copy-Item "$releaseDir/${{ matrix.tray_exe }}" "$stageDir/"
-          $dlls = Get-ChildItem -Path $releaseDir -Filter "*.dll" -File
-          if (-not ($dlls | Where-Object { $_.Name -eq "tdjson.dll" })) {
-            throw "Expected tdjson.dll beside tgtrunk.exe in $releaseDir"
+
+          # Mandatory isolated --version smoke test in a clean dir with zero extra DLLs.
+          $smoke = Join-Path $env:RUNNER_TEMP "smoke-stage"
+          if (Test-Path $smoke) { Remove-Item -Recurse -Force $smoke }
+          Copy-Item -Recurse $stageDir $smoke
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $dumpbin = & $vswhere -latest -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+            if ($dumpbin) {
+              Write-Host "=== dumpbin /dependents tgtrunkd.exe ==="
+              & $dumpbin /dependents "$smoke/${{ matrix.daemon_exe }}"
+              Write-Host "=== dumpbin /dependents tgtrunk.exe ==="
+              & $dumpbin /dependents "$smoke/${{ matrix.exe }}"
+            }
           }
-          foreach ($dll in $dlls) {
-            Copy-Item $dll.FullName "$stageDir/"
+          foreach ($bin in @("${{ matrix.daemon_exe }}", "${{ matrix.exe }}")) {
+            $p = Start-Process -FilePath "$smoke\$bin" -ArgumentList "--version" -Wait -PassThru -NoNewWindow
+            if ($p.ExitCode -ne 0) { throw "isolated $bin --version exited with $($p.ExitCode)" }
+            Write-Host "smoke OK: $bin --version (exit 0)"
           }
+          Remove-Item -Recurse -Force $smoke
+
           $archive = "dist/tgtrunk-$version-${{ matrix.target }}.zip"
           Compress-Archive -Path "$stageDir/*" -DestinationPath $archive -Force
-      - name: Stage and zip Unix bundle
+          Get-ChildItem $stageDir | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,2)}}
+          Get-Item $archive | Select-Object Name, @{N='ZipSizeMB';E={[math]::Round($_.Length/1MB,2)}}
+      - name: Stage, smoke-test isolated execution, and zip Unix bundle
         if: runner.os != 'Windows'
         shell: bash
         run: |
@@ -81,36 +106,42 @@ jobs:
           cp "$release_dir/${{ matrix.tray_exe }}" "$stage_dir/"
           chmod +x "$stage_dir/${{ matrix.exe }}" "$stage_dir/${{ matrix.daemon_exe }}" "$stage_dir/${{ matrix.tray_exe }}"
 
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            lib_name="libtdjson.dylib"
-          else
-            lib_name="libtdjson.so"
-          fi
-
-          # Support both Cargo 1.100 (`tdlib-rs/<hash>`) and classic (`tdlib-rs-<hash>`) layouts.
-          tdlib_lib=$(find "$release_dir/build" \( -path "*/tdlib-rs/*/out/tdlib/lib/$lib_name" -o -path "*/tdlib-rs-*/out/tdlib/lib/$lib_name" \) | head -n 1)
-          if [ -z "$tdlib_lib" ]; then
-            echo "error: could not locate $lib_name under $release_dir/build" >&2
-            exit 1
-          fi
-          tdlib_dir=$(dirname "$tdlib_lib")
-          # Dereference symlinks so release zips hold regular files on every OS.
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            libs=("$tdlib_dir"/*.dylib)
-          else
-            libs=("$tdlib_dir"/*.so*)
-          fi
-          cp -L "${libs[@]}" "$stage_dir/"
-
           if [ "$RUNNER_OS" = "Linux" ]; then
-            echo "=== ldd $stage_dir/${{ matrix.daemon_exe }} ==="
-            ldd "$stage_dir/${{ matrix.daemon_exe }}" || true
-            echo "=== ldd $stage_dir/libtdjson.so ==="
-            ldd "$stage_dir/libtdjson.so" || true
+            # Bundle LLVM libc++/libc++abi beside the binaries so fresh Linux desktops need zero apt installs.
+            cp -L /usr/lib/x86_64-linux-gnu/libc++.so.1 "$stage_dir/"
+            cp -L /usr/lib/x86_64-linux-gnu/libc++abi.so.1 "$stage_dir/"
+            for bin in "${{ matrix.daemon_exe }}" "${{ matrix.exe }}"; do
+              echo "=== readelf -d $stage_dir/$bin ==="
+              RPATH_OUT=$(readelf -d "$stage_dir/$bin")
+              printf '%s\n' "$RPATH_OUT" | grep -E 'NEEDED|RPATH|RUNPATH' || true
+              printf '%s\n' "$RPATH_OUT" | grep -E 'RPATH|RUNPATH' | grep -F '$ORIGIN' >/dev/null
+              echo "=== ldd $stage_dir/$bin ==="
+              LDD_OUT=$(ldd "$stage_dir/$bin")
+              printf '%s\n' "$LDD_OUT"
+              if printf '%s\n' "$LDD_OUT" | grep 'not found' >/dev/null; then
+                echo "error: unresolved shared library in $stage_dir/$bin" >&2
+                exit 1
+              fi
+              env -u LD_LIBRARY_PATH "$stage_dir/$bin" --version
+            done
+          else
+            df -h
+            for bin in "${{ matrix.daemon_exe }}" "${{ matrix.exe }}"; do
+              echo "=== otool -L $stage_dir/$bin ==="
+              OTOOL_OUT=$(otool -L "$stage_dir/$bin")
+              printf '%s\n' "$OTOOL_OUT"
+              if printf '%s\n' "$OTOOL_OUT" | grep -E '/opt/homebrew|/usr/local' >/dev/null; then
+                echo "error: non-portable Homebrew/usr/local dylib leak in $stage_dir/$bin" >&2
+                exit 1
+              fi
+              env -u DYLD_LIBRARY_PATH "$stage_dir/$bin" --version
+            done
           fi
 
+          ls -lh "$stage_dir"
           archive="dist/tgtrunk-${version}-${{ matrix.target }}.zip"
           (cd "$stage_dir" && zip -r "../$(basename "$archive")" .)
+          ls -lh "$archive"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bundle-${{ matrix.target }}

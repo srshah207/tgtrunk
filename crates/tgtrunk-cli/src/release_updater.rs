@@ -53,19 +53,20 @@ pub fn executable_name() -> &'static str {
     }
 }
 
-/// Returns TDLib shared libraries that must sit beside the executable in a valid bundle.
+/// Returns non-OS shared libraries that must sit beside the executable in a static-TDLib bundle.
 pub fn required_tdlib_libs() -> &'static [&'static str] {
     #[cfg(target_os = "windows")]
     {
-        &["tdjson.dll"]
+        &[]
     }
     #[cfg(target_os = "macos")]
     {
-        &["libtdjson.dylib"]
+        &[]
     }
     #[cfg(target_os = "linux")]
     {
-        &["libtdjson.so"]
+        // Static TDLib still links LLVM libc++/libc++abi dynamically; release.yml bundles both with $ORIGIN RPATH.
+        &["libc++.so.1", "libc++abi.so.1"]
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
@@ -168,20 +169,24 @@ fn normalize_version(version: &str) -> &str {
     version.strip_prefix('v').unwrap_or(version)
 }
 
+fn is_prerelease_version(version: &str) -> bool {
+    version
+        .split('+')
+        .next()
+        .is_some_and(|base| base.contains('-'))
+}
+
 #[allow(dead_code)] // Consumed by check_latest_release (Settings updater flow in Task 11).
 fn select_latest_newer_release(
     releases: Vec<self_update::update::Release>,
     current_version: &str,
 ) -> Option<self_update::update::Release> {
     let current = normalize_version(current_version);
+    let current_is_prerelease = is_prerelease_version(current);
     let mut best: Option<self_update::update::Release> = None;
     for candidate in releases {
         let candidate_ver = normalize_version(candidate.version());
-        if candidate_ver
-            .split('+')
-            .next()
-            .is_some_and(|base| base.contains('-'))
-        {
+        if !current_is_prerelease && is_prerelease_version(candidate_ver) {
             continue;
         }
         let baseline = best
@@ -678,6 +683,18 @@ mod tests {
             parse_sha256_manifest("not-a-hash  tgtrunk.zip\n", "tgtrunk.zip"),
             None
         );
+
+        let crlf_manifest = format!(
+            "{hash}  tgtrunk-0.1.0-alpha.2-x86_64-unknown-linux-gnu.zip\r\n\
+             {hash}  tgtrunk-0.1.0-alpha.2-x86_64-pc-windows-msvc.zip\r\n"
+        );
+        assert_eq!(
+            parse_sha256_manifest(
+                &crlf_manifest,
+                "tgtrunk-0.1.0-alpha.2-x86_64-pc-windows-msvc.zip"
+            ),
+            Some(hash.to_ascii_lowercase())
+        );
     }
 
     #[test]
@@ -882,6 +899,20 @@ mod tests {
         let picked_meta = select_latest_newer_release(with_build_metadata, "0.1.0")
             .expect("build metadata with hyphen is not a prerelease");
         assert_eq!(picked_meta.version(), "0.2.0+build-1");
+    }
+
+    #[test]
+    fn select_latest_newer_release_allows_monotonic_prerelease_upgrades_for_alpha_users() {
+        let upgrade = vec![make_release("0.1.0-alpha.2")];
+        let picked = select_latest_newer_release(upgrade, "0.1.0-alpha.1")
+            .expect("alpha.1 must upgrade to alpha.2");
+        assert_eq!(picked.version(), "0.1.0-alpha.2");
+
+        let downgrade = vec![make_release("0.1.0-alpha.1")];
+        assert!(select_latest_newer_release(downgrade, "0.1.0-alpha.2").is_none());
+
+        let equal = vec![make_release("0.1.0-alpha.2")];
+        assert!(select_latest_newer_release(equal, "0.1.0-alpha.2").is_none());
     }
 
     #[cfg(unix)]
