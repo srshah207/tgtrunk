@@ -117,7 +117,7 @@ pub fn spawn_detached_daemon(install_dir: &Path) -> Result<std::process::Child> 
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::os::unix::process::CommandExt;
         // Own process group so Ctrl+C in `tgtrunk watch` never terminates `tgtrunkd`.

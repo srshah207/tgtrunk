@@ -121,7 +121,7 @@ async fn async_main() -> Result<()> {
 }
 
 async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut term = signal(SignalKind::terminate()).ok();
@@ -136,8 +136,15 @@ async fn wait_for_shutdown_signal() {
             } => {}
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        unimplemented!(
+            "shutdown signal handling not implemented on {}: M4+",
+            std::env::consts::OS
+        );
     }
 }

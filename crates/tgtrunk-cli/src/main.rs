@@ -529,17 +529,25 @@ fn maybe_redirect_tui_stderr(data_dir: &Path) -> Result<Option<i32>> {
     let exe = std::env::current_exe().context("failed to locate current executable")?;
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let mut cmd = build_tui_stderr_reexec_command(&exe, &args, stderr_file);
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::os::unix::process::CommandExt;
         return Err(cmd.exec()).context("failed to re-exec TUI with redirected stderr");
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
     {
         let status = cmd
             .status()
             .context("failed to launch TUI process with redirected stderr")?;
         Ok(Some(status.code().unwrap_or(1)))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = cmd;
+        Err(anyhow::anyhow!(
+            "unsupported OS '{}' for TUI stderr re-exec (M4+)",
+            std::env::consts::OS
+        ))
     }
 }
 

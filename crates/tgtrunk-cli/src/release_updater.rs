@@ -844,7 +844,7 @@ mod tests {
             backup_dir_for(Path::new(".")),
             Path::new(".").join(BACKUP_DIR_NAME)
         );
-        #[cfg(unix)]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         assert_eq!(
             backup_dir_for(Path::new("/")),
             Path::new("/").join(BACKUP_DIR_NAME)
@@ -910,7 +910,7 @@ mod tests {
         assert!(select_latest_newer_release(equal, "0.1.0-alpha.2").is_none());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn swap_and_rollback_preserve_symlinked_tdlib_lib_and_reject_dangling_symlink() {
         use std::os::unix::fs::symlink;

@@ -47,7 +47,7 @@ pub(crate) fn endpoint_to_name(endpoint: &IpcEndpoint) -> Result<Name<'static>, 
         })
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn reject_if_symlink_dir(parent: &std::path::Path) -> Result<(), TgTrunkError> {
     match std::fs::symlink_metadata(parent) {
         Ok(meta) if meta.file_type().is_symlink() => Err(TgTrunkError::InvalidPath {
@@ -60,7 +60,7 @@ fn reject_if_symlink_dir(parent: &std::path::Path) -> Result<(), TgTrunkError> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn prepare_unix_socket_dir(endpoint: &IpcEndpoint) -> Result<(), TgTrunkError> {
     use std::os::unix::fs::PermissionsExt;
     let Some(path) = endpoint.unix_socket_path() else {
@@ -150,38 +150,49 @@ impl IpcDaemonServer {
         handler: Arc<dyn DaemonRequestHandler>,
         cancel: CancellationToken,
     ) -> Result<Self, TgTrunkError> {
-        #[cfg(unix)]
-        prepare_unix_socket_dir(&endpoint)?;
-
-        let name = endpoint_to_name(&endpoint)?;
-        let opts = ListenerOptions::new().name(name);
-        // macOS rejects `fchmod` on socket fds inside `interprocess::mode`; chmod path below instead.
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let opts = {
-            use interprocess::os::unix::local_socket::ListenerOptionsExt;
-            opts.mode(0o600)
-        };
-        #[cfg(target_os = "windows")]
-        let opts = {
-            use interprocess::os::windows::local_socket::ListenerOptionsExt;
-            opts.security_descriptor(current_user_pipe_sd()?)
-        };
-        let listener = opts
-            .create_tokio()
-            .map_err(|err| TgTrunkError::DaemonUnavailable(format!("ipc bind failed: {err}")))?;
-        #[cfg(target_os = "macos")]
-        if let Some(path) = endpoint.unix_socket_path() {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|err| TgTrunkError::Filesystem(err.to_string()))?;
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (endpoint, handler, cancel);
+            return Err(TgTrunkError::UnsupportedOs {
+                os: std::env::consts::OS,
+                feature: "local_ipc",
+            });
         }
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            prepare_unix_socket_dir(&endpoint)?;
 
-        Ok(Self {
-            endpoint,
-            listener,
-            handler,
-            cancel,
-        })
+            let name = endpoint_to_name(&endpoint)?;
+            let opts = ListenerOptions::new().name(name);
+            // macOS rejects `fchmod` on socket fds inside `interprocess::mode`; chmod path below instead.
+            #[cfg(target_os = "linux")]
+            let opts = {
+                use interprocess::os::unix::local_socket::ListenerOptionsExt;
+                opts.mode(0o600)
+            };
+            #[cfg(target_os = "windows")]
+            let opts = {
+                use interprocess::os::windows::local_socket::ListenerOptionsExt;
+                opts.security_descriptor(current_user_pipe_sd()?)
+            };
+            let listener = opts.create_tokio().map_err(|err| {
+                TgTrunkError::DaemonUnavailable(format!("ipc bind failed: {err}"))
+            })?;
+            #[cfg(target_os = "macos")]
+            if let Some(path) = endpoint.unix_socket_path() {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|err| TgTrunkError::Filesystem(err.to_string()))?;
+            }
+
+            Ok(Self {
+                endpoint,
+                listener,
+                handler,
+                cancel,
+            })
+        }
     }
 
     pub fn endpoint(&self) -> &IpcEndpoint {
@@ -220,7 +231,7 @@ impl IpcDaemonServer {
         })
         .await;
         tasks.abort_all();
-        #[cfg(unix)]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(path) = self.endpoint.unix_socket_path() {
             let _ = std::fs::remove_file(path);
         }
