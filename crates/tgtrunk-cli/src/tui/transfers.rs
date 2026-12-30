@@ -133,7 +133,7 @@ pub fn compute_sync_progress(
     let has_downloading = in_prog
         .iter()
         .any(|t| t.phase == TransferPhase::Downloading);
-    let has_hashing = in_prog.iter().any(|t| t.phase == TransferPhase::Hashing);
+    let has_hashing = queued.iter().any(|t| t.phase == TransferPhase::Hashing);
     let any_in_flight = has_uploading
         || has_downloading
         || has_hashing
@@ -197,15 +197,13 @@ impl TransferTracker {
     }
 
     pub fn in_progress_items(&self) -> Vec<&ActiveTransfer> {
+        // Show only active/paused network transfers here; hashing stays in QUEUED.
         self.active
             .iter()
             .filter(|t| {
                 matches!(
                     t.phase,
-                    TransferPhase::Hashing
-                        | TransferPhase::Uploading
-                        | TransferPhase::Downloading
-                        | TransferPhase::Paused
+                    TransferPhase::Uploading | TransferPhase::Downloading | TransferPhase::Paused
                 )
             })
             .collect()
@@ -214,7 +212,7 @@ impl TransferTracker {
     pub fn queued_items(&self) -> Vec<&ActiveTransfer> {
         self.active
             .iter()
-            .filter(|t| t.phase == TransferPhase::Queued)
+            .filter(|t| matches!(t.phase, TransferPhase::Queued | TransferPhase::Hashing))
             .collect()
     }
 

@@ -16,6 +16,7 @@ pub struct MacCard;
 impl MacCard {
     /// Draws an optional uppercase muted header above a rounded `#2A2A2D` card with 2-col inner pad.
     pub fn render(f: &mut Frame<'_>, area: Rect, title: Option<&str>, t: &ThemeTokens) -> Rect {
+        let area = area.intersection(f.area());
         if area.width < 6 || area.height < 3 {
             return Rect::default();
         }

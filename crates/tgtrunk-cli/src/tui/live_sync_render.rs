@@ -70,11 +70,11 @@ pub fn render(
     }
 
     if !in_progress.is_empty() && y < inner.bottom().saturating_sub(4) {
-        // Exact height so IN PROGRESS (N) never silently clips rows 3..N (scroll handles overflow).
         let n = in_progress.len() as u16;
         let card_h = (n * 3)
             .saturating_add(n.saturating_sub(1))
-            .saturating_add(3);
+            .saturating_add(3)
+            .min(inner.bottom().saturating_sub(y));
         let title = format!("IN PROGRESS ({})", in_progress.len());
         let body = MacCard::render(
             f,
@@ -100,7 +100,9 @@ pub fn render(
 
     if !queued.is_empty() && y < inner.bottom().saturating_sub(3) {
         let visible = queued.len().min(5);
-        let card_h = (visible as u16).saturating_add(3);
+        let card_h = (visible as u16)
+            .saturating_add(3)
+            .min(inner.bottom().saturating_sub(y));
         let title = format!("QUEUED ({})", queued.len());
         let body = MacCard::render(
             f,
@@ -116,8 +118,13 @@ pub fn render(
             let cancel_w = MacButton::width("Cancel", ButtonVariant::Secondary);
             let cols = Layout::horizontal([C::Min(10), C::Length(1), C::Length(cancel_w)])
                 .split(Rect::new(body.x, ry, body.width, 1));
+            let state_lbl = if item.phase == TransferPhase::Hashing {
+                "Preparing…"
+            } else {
+                "Queued"
+            };
             let line = format!(
-                "  {}   {} · Queued",
+                "  {}   {} · {state_lbl}",
                 item.file_name,
                 HumanBytes(item.bytes_total)
             );
@@ -145,7 +152,9 @@ pub fn render(
 
     if !completed.is_empty() && y < inner.bottom().saturating_sub(3) {
         let visible = completed.len().min(4);
-        let card_h = (visible as u16).saturating_add(3);
+        let card_h = (visible as u16)
+            .saturating_add(3)
+            .min(inner.bottom().saturating_sub(y));
         let title = format!("RECENTLY COMPLETED ({})", completed.len());
         let body = MacCard::render(
             f,
@@ -189,7 +198,9 @@ pub fn render(
 
     if !issues.is_empty() && y < inner.bottom().saturating_sub(3) {
         let visible = issues.len().min(4);
-        let card_h = (visible as u16).saturating_add(3);
+        let card_h = (visible as u16)
+            .saturating_add(3)
+            .min(inner.bottom().saturating_sub(y));
         let title = format!("SKIPPED & ERRORS ({})", issues.len());
         let body = MacCard::render(
             f,
@@ -351,18 +362,12 @@ fn render_progress_item(
     .split(rows[0]);
     let glyph = if item.phase == TransferPhase::Paused {
         "⏸"
-    } else if item.phase == TransferPhase::Hashing {
-        "…"
     } else if item.direction == TransferDirection::Upload {
         "↑"
     } else {
         "↓"
     };
-    let title_str = if item.phase == TransferPhase::Hashing {
-        format!("{glyph} {} · Preparing (hashing)…", item.file_name)
-    } else {
-        format!("{glyph} {}", item.file_name)
-    };
+    let title_str = format!("{glyph} {}", item.file_name);
     f.render_widget(
         Paragraph::new(Line::styled(
             truncate_end(&title_str, usize::from(top[0].width)),

@@ -253,8 +253,16 @@ fn hashing_phase_streams_live_progress_before_tdlib_upload_begins() {
     v.workspace.scope = WorkspaceScope::LiveSync;
     let live_txt = buf_text(&draw(120, 32, &s, &mut v, &t));
     assert!(
-        live_txt.contains("Preparing") && live_txt.contains("40%") && !live_txt.contains("Idle"),
-        "expected Preparing + 40% (never Idle) on Live Sync:\n{live_txt}"
+        s.transfers.in_progress_items().is_empty() && s.transfers.queued_items().len() == 1,
+        "hashing must stay in QUEUED until upload starts"
+    );
+    assert!(
+        live_txt.contains("QUEUED (1)")
+            && live_txt.contains("Preparing…")
+            && !live_txt.contains("IN PROGRESS")
+            && !live_txt.contains("40%")
+            && !live_txt.contains("Idle"),
+        "expected Hashing inside QUEUED as Preparing… without % or IN PROGRESS:\n{live_txt}"
     );
 
     v.workspace.scope = WorkspaceScope::AllFiles;
@@ -744,4 +752,27 @@ fn resumed_tdlib_jump_resets_speed_instead_of_spiking_to_hundreds_of_mbps() {
         "resumed 422 MiB jump must re-anchor baseline instead of spiking speed"
     );
     assert_eq!(s.transfers.active[0].pct(), 27);
+}
+
+#[test]
+fn live_sync_never_panics_when_in_progress_exceeds_viewport_height() {
+    let t = graphite();
+    let (mut s, mut v, bid) = app_with_binding(11, true);
+    let mib = 1_048_576_u64;
+    for i in 0..11 {
+        s.transfers.record_progress(mk_transfer(
+            bid,
+            &format!("algo_{i:02}.mp4"),
+            TransferPhase::Uploading,
+            (i as u64 + 1) * mib,
+            20 * mib,
+            0,
+            None,
+        ));
+    }
+    v.workspace.scope = WorkspaceScope::LiveSync;
+    // Exact terminal dimensions from live panic log (156x44) plus compact 80x24.
+    let wide = buf_text(&draw(156, 44, &s, &mut v, &t));
+    assert!(wide.contains("IN PROGRESS (11)") && wide.contains("algo_00.mp4"));
+    let _ = draw(80, 24, &s, &mut v, &t);
 }

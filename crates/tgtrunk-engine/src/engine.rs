@@ -750,7 +750,20 @@ where
             }
         }
         if !seeded.is_empty() {
+            // Clear any finished Hashing phase on all planned uploads immediately (even beyond join_set cap).
+            let queued_resets: Vec<(RelPath, u64, TransferDirection)> = seeded
+                .iter()
+                .filter(|it| it.direction == TransferDirection::Upload)
+                .map(|it| (it.rel_path.clone(), it.total, it.direction))
+                .collect();
             self.emit(SyncEvent::QueueSeeded { items: seeded });
+            for (rel_path, total, direction) in queued_resets {
+                self.emit(SyncEvent::WaitingForSlot {
+                    rel_path,
+                    total,
+                    direction,
+                });
+            }
         }
 
         let skipped_dir_prefixes = {
