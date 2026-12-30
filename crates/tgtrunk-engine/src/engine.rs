@@ -1730,6 +1730,15 @@ where
             let active_transfers = Arc::clone(&self.active_transfers);
             let transfer_limiter = Arc::clone(&self.transfer_limiter);
             join_set.spawn(async move {
+                emit_to(
+                    &events,
+                    event_sink.as_deref(),
+                    SyncEvent::WaitingForSlot {
+                        rel_path: item.rel_path.clone(),
+                        total: item.size,
+                        direction: TransferDirection::Upload,
+                    },
+                );
                 let _permit = transfer_limiter.acquire().await;
                 let _transfer_guard = ActiveTransferGuard::enter(&active_transfers);
                 let file_name = file_name_of(&item.rel_path);
@@ -1907,6 +1916,15 @@ where
             let active_transfers = Arc::clone(&self.active_transfers);
             let transfer_limiter = Arc::clone(&self.transfer_limiter);
             join_set.spawn(async move {
+                emit_to(
+                    &events,
+                    event_sink.as_deref(),
+                    SyncEvent::WaitingForSlot {
+                        rel_path: item.remote_entry.rel_path.clone(),
+                        total: item.remote_entry.size,
+                        direction: TransferDirection::Download,
+                    },
+                );
                 let _permit = transfer_limiter.acquire().await;
                 let _transfer_guard = ActiveTransferGuard::enter(&active_transfers);
                 let res = download_commit_and_cleanup(

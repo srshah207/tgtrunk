@@ -619,6 +619,12 @@ pub enum SyncEvent {
         done: u64,
         total: u64,
     },
+    /// Demotes a hashed item back to `Queued` until a shared `1..=4` transfer slot is free.
+    WaitingForSlot {
+        rel_path: RelPath,
+        total: u64,
+        direction: TransferDirection,
+    },
     /// Result of safe verified local eviction for `OnDemand` or `Free Space`.
     EvictionCompleted {
         evicted_files: usize,

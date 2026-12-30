@@ -3,7 +3,6 @@
 //! INVARIANT: Zero `"24 left"` on file rows, zero `(l)`/`[u]`/`(p)` in Settings, zero `U+26A0`, blue `+ Sync`.
 
 use std::path::PathBuf;
-use std::time::Instant;
 
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
@@ -131,26 +130,22 @@ fn seeded_syncing_app() -> (AppState, UiViews, BindingId, BindingId) {
             FileStatusKind::Skipped,
         ),
     ];
-    let now = Instant::now();
-    s.transfers.record_progress(
-        ActiveTransfer {
-            id: ActiveTransfer::key(b_java, "lecture01.zip"),
-            binding_id: b_java,
-            file_name: "lecture01.zip".to_owned(),
-            local_path: PathBuf::from(r"D:\Courses-Telegram\ABC_Java\lecture01.zip"),
-            folder_name: "ABC_Java".to_owned(),
-            channel_title: "Shubham-TelegramDrive".to_owned(),
-            remote_subfolder: "/ABC_Java".to_owned(),
-            direction: TransferDirection::Upload,
-            phase: TransferPhase::Uploading,
-            bytes_done: 510_000_000,
-            bytes_total: 1_500_000_000,
-            speed_bps: 14_800_000,
-            eta_secs: Some(68),
-            error_reason: None,
-        },
-        now,
-    );
+    s.transfers.record_progress(ActiveTransfer {
+        id: ActiveTransfer::key(b_java, "lecture01.zip"),
+        binding_id: b_java,
+        file_name: "lecture01.zip".to_owned(),
+        local_path: PathBuf::from(r"D:\Courses-Telegram\ABC_Java\lecture01.zip"),
+        folder_name: "ABC_Java".to_owned(),
+        channel_title: "Shubham-TelegramDrive".to_owned(),
+        remote_subfolder: "/ABC_Java".to_owned(),
+        direction: TransferDirection::Upload,
+        phase: TransferPhase::Uploading,
+        bytes_done: 510_000_000,
+        bytes_total: 1_500_000_000,
+        speed_bps: 14_800_000,
+        eta_secs: Some(68),
+        error_reason: None,
+    });
     s.transfers.active.push(ActiveTransfer {
         id: ActiveTransfer::key(b_java, "lecture02.zip"),
         binding_id: b_java,

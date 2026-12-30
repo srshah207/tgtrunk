@@ -1,10 +1,11 @@
-//! GOAL: Real-time transfer telemetry, EWMA speed/ETA, single-source snapshot, and per-file status.
+//! GOAL: Real-time transfer telemetry via `indicatif::ProgressBar::hidden()` estimator, single-source snapshot, and per-file status.
 //! FLOW: `SyncEvent` -> `TransferTracker` -> `compute_sync_progress` -> Sidebar/Footer/KPIs/LiveSync.
-//! INVARIANT: Pending > 0 must NEVER display `"All folders are up to date"` or `"24 left"` on file rows.
+//! INVARIANT: Pending > 0 must NEVER display `"All folders are up to date"`; network speed excludes disk hashing.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::time::Instant;
+
+use indicatif::ProgressBar;
 
 pub use tgtrunk_model::TransferDirection;
 use tgtrunk_model::{BindingId, BindingStatus};
@@ -172,13 +173,13 @@ pub fn resolve_file_status(row: &FileRow, transfers: &[ActiveTransfer]) -> FileS
     }
 }
 
-/// Tracks active/queued/completed/failed transfers with smoothed EWMA speed and ETA.
+/// Tracks active/queued/completed/failed transfers using `indicatif::ProgressBar::hidden()` for speed/ETA.
 #[derive(Debug, Clone, Default)]
 pub struct TransferTracker {
     pub active: Vec<ActiveTransfer>,
     pub completed: VecDeque<ActiveTransfer>,
     pub issues: VecDeque<ActiveTransfer>,
-    samples: HashMap<String, (u64, Instant)>,
+    estimators: HashMap<String, ProgressBar>,
 }
 
 impl TransferTracker {
@@ -214,12 +215,13 @@ impl TransferTracker {
     }
 
     pub fn total_speed_bps(&self) -> u64 {
+        // Network throughput ONLY — exclude local NVMe/SSD hashing reads (~1,900 MB/s).
         self.active
             .iter()
             .filter(|t| {
                 matches!(
                     t.phase,
-                    TransferPhase::Hashing | TransferPhase::Uploading | TransferPhase::Downloading
+                    TransferPhase::Uploading | TransferPhase::Downloading
                 )
             })
             .map(|t| t.speed_bps)
@@ -227,12 +229,29 @@ impl TransferTracker {
     }
 
     pub fn overall_pct(&self) -> Option<u8> {
-        let mut done = 0_u64;
-        let mut total = 0_u64;
-        for t in self.in_progress_items() {
-            done = done.saturating_add(t.bytes_done);
-            total = total.saturating_add(t.bytes_total);
+        // Match active network uploads/downloads strictly so KPIs never blend Hashing 100% with Uploading 0%.
+        let mut net_done = 0_u64;
+        let mut net_total = 0_u64;
+        let mut hash_done = 0_u64;
+        let mut hash_total = 0_u64;
+        for t in &self.active {
+            match t.phase {
+                TransferPhase::Uploading | TransferPhase::Downloading => {
+                    net_done = net_done.saturating_add(t.bytes_done);
+                    net_total = net_total.saturating_add(t.bytes_total);
+                }
+                TransferPhase::Hashing => {
+                    hash_done = hash_done.saturating_add(t.bytes_done);
+                    hash_total = hash_total.saturating_add(t.bytes_total);
+                }
+                _ => {}
+            }
         }
+        let (done, total) = if net_total > 0 {
+            (net_done, net_total)
+        } else {
+            (hash_done, hash_total)
+        };
         (total > 0).then(|| ((done.saturating_mul(100)) / total).min(100) as u8)
     }
 
@@ -243,6 +262,20 @@ impl TransferTracker {
                 t.saturating_add(item.bytes_total),
             )
         })
+    }
+
+    /// Demotes a hashed item back to `Queued` and clears local-disk speed/bytes until a network slot opens.
+    pub fn mark_waiting_for_slot(&mut self, item: ActiveTransfer) {
+        self.estimators.remove(&item.id);
+        if let Some(existing) = self.active.iter_mut().find(|x| x.id == item.id) {
+            existing.phase = TransferPhase::Queued;
+            existing.bytes_done = 0;
+            existing.bytes_total = item.bytes_total;
+            existing.speed_bps = 0;
+            existing.eta_secs = None;
+        } else {
+            self.active.push(item);
+        }
     }
 
     /// Adds missing queued transfers without overwriting any active or paused item.
@@ -270,38 +303,36 @@ impl TransferTracker {
         self.seed_queue(db_items);
     }
 
-    pub fn record_progress(&mut self, mut item: ActiveTransfer, now: Instant) {
+    pub fn record_progress(&mut self, mut item: ActiveTransfer) {
         let phase_changed = self
             .active
             .iter()
             .find(|x| x.id == item.id)
             .is_some_and(|x| x.phase != item.phase);
         if phase_changed {
-            // Reset EWMA baseline on Hashing -> Uploading so speed reflects network bytes only.
-            self.samples.remove(&item.id);
+            // Reset estimator on Hashing -> Uploading so SSD read speed never leaks into network rate.
+            self.estimators.remove(&item.id);
+            item.speed_bps = 0;
+            item.eta_secs = None;
         }
-        let mut update_sample = true;
-        if let Some((prev_bytes, prev_at)) = self.samples.get(&item.id) {
-            let dt = now.saturating_duration_since(*prev_at).as_secs_f64();
-            if dt >= 0.05 && item.bytes_done >= *prev_bytes {
-                let inst = ((item.bytes_done - *prev_bytes) as f64 / dt) as u64;
-                let prev_speed = self
-                    .active
-                    .iter()
-                    .find(|x| x.id == item.id)
-                    .map_or(inst, |x| x.speed_bps);
-                // Smooth throughput with 0.35 EWMA so MB/s and ETA stay calm to read.
-                item.speed_bps = ((prev_speed as f64 * 0.65) + (inst as f64 * 0.35)) as u64;
-                if item.speed_bps > 0 && item.bytes_total > item.bytes_done {
-                    item.eta_secs = Some((item.bytes_total - item.bytes_done) / item.speed_bps);
+        // Reuse indicatif's exponential rate, ETA, and automatic stall-decay estimator.
+        let is_new = !self.estimators.contains_key(&item.id);
+        let pb = self.estimators.entry(item.id.clone()).or_insert_with(|| {
+            let bar = ProgressBar::hidden();
+            bar.set_length(item.bytes_total);
+            bar.set_position(item.bytes_done);
+            bar
+        });
+        if !is_new {
+            pb.set_length(item.bytes_total);
+            pb.set_position(item.bytes_done);
+            let per_sec = pb.per_sec();
+            if per_sec.is_finite() && per_sec > 0.0 {
+                item.speed_bps = per_sec as u64;
+                if item.bytes_total > item.bytes_done {
+                    item.eta_secs = Some(pb.eta().as_secs());
                 }
-            } else if dt < 0.05 {
-                // Keep prior sample anchor so rapid <50ms ticks accumulate into a valid dt window.
-                update_sample = false;
             }
-        }
-        if update_sample {
-            self.samples.insert(item.id.clone(), (item.bytes_done, now));
         }
         if let Some(existing) = self.active.iter_mut().find(|x| x.id == item.id) {
             if !phase_changed && item.speed_bps == 0 && existing.speed_bps > 0 {
@@ -322,7 +353,7 @@ impl TransferTracker {
     }
 
     pub fn mark_completed(&mut self, id: &str) {
-        self.samples.remove(id);
+        self.estimators.remove(id);
         if let Some(pos) = self.active.iter().position(|x| x.id == id) {
             let mut done = self.active.remove(pos);
             done.phase = TransferPhase::Completed;
@@ -336,7 +367,7 @@ impl TransferTracker {
     }
 
     pub fn mark_issue(&mut self, mut item: ActiveTransfer) {
-        self.samples.remove(&item.id);
+        self.estimators.remove(&item.id);
         self.active.retain(|x| x.id != item.id);
         if item.phase != TransferPhase::SkippedTooLarge {
             item.phase = TransferPhase::Failed;
@@ -363,7 +394,7 @@ impl TransferTracker {
     }
 
     pub fn cancel_item(&mut self, id: &str) {
-        self.samples.remove(id);
+        self.estimators.remove(id);
         self.active.retain(|x| x.id != id);
     }
 
@@ -389,7 +420,7 @@ impl TransferTracker {
             .map(|t| t.id.clone())
             .collect();
         for id in ids {
-            self.samples.remove(&id);
+            self.estimators.remove(&id);
         }
         self.active.retain(|t| t.binding_id != binding_id);
     }

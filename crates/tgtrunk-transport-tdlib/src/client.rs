@@ -325,6 +325,7 @@ impl Drop for ProgressGuard {
 #[derive(Default)]
 struct TransferProgressRegistry {
     state: Mutex<TransferProgressState>,
+    first_update_logged: AtomicBool,
 }
 
 #[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -561,6 +562,18 @@ impl TransferProgressRegistry {
             || file.remote.is_uploading_completed
             || file.remote.uploaded_size > 0
         {
+            if !self.first_update_logged.swap(true, Ordering::AcqRel) {
+                tracing::info!(
+                    file_id = file.id,
+                    size = file.size,
+                    expected_size = file.expected_size,
+                    uploaded = file.remote.uploaded_size,
+                    active = file.remote.is_uploading_active,
+                    completed = file.remote.is_uploading_completed,
+                    local_empty = file.local.path.is_empty(),
+                    "first TDLib upload File status observed"
+                );
+            }
             let uploaded = u64::try_from(file.remote.uploaded_size.max(0)).unwrap_or(0);
             self.record_upload_progress(
                 Path::new(&file.local.path),
@@ -946,15 +959,64 @@ impl TdlibTransport {
                 .await
                 .map_err(|err| map_tdlib_error("send_message", err))?;
 
+        let mut bound_file_id = None;
         if let Some(guard) = &progress_guard
             && let MessageContent::MessageDocument(doc) = &sent.content
         {
-            guard.bind_file_id(doc.document.document.id);
+            let fid = doc.document.document.id;
+            guard.bind_file_id(fid);
+            if fid > 0 {
+                bound_file_id = Some(fid);
+            }
         }
 
         if sent.sending_state.is_none() {
             return Ok(map_message(&sent));
         }
+
+        // Poll `get_file` every 500ms as an authoritative fallback when push `Update::File` stays silent.
+        let _poll_guard = bound_file_id.map(|fid| {
+            let client_id = self.client_id;
+            let progress = Arc::clone(&self.progress);
+            AbortOnDrop(tokio::spawn(async move {
+                let mut logged_first = false;
+                let mut interval = tokio::time::interval(Duration::from_millis(500));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    match functions::get_file(fid, client_id).await {
+                        Ok(FileEnum::File(file)) => {
+                            if !logged_first {
+                                logged_first = true;
+                                tracing::info!(
+                                    file_id = fid,
+                                    size = file.size,
+                                    expected_size = file.expected_size,
+                                    uploaded = file.remote.uploaded_size,
+                                    active = file.remote.is_uploading_active,
+                                    completed = file.remote.is_uploading_completed,
+                                    local_empty = file.local.path.is_empty(),
+                                    "TDLib get_file upload snapshot"
+                                );
+                            }
+                            let done = file.remote.is_uploading_completed;
+                            progress.on_file_update(&file);
+                            if done {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                file_id = fid,
+                                code = err.code,
+                                "TDLib get_file upload poll failed"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }))
+        });
 
         // Wait for TDLib to replace the temp id; `PendingSends` buffers early updates across this gap.
         let key = SendKey {
@@ -964,6 +1026,16 @@ impl TdlibTransport {
         let rx = self.pending_sends.register(key)?;
         rx.await
             .unwrap_or_else(|_| Err(TgTrunkError::Transport(RECEIVE_LOOP_CLOSED_MSG.to_owned())))
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

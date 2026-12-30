@@ -292,6 +292,12 @@ fn handle_scroll(mouse: MouseEvent, state: &AppState, ws: &mut WorkspaceState) {
         } else {
             ws.overview_scroll = ws.overview_scroll.saturating_sub(2);
         }
+    } else if ws.scope == WorkspaceScope::LiveSync {
+        if down {
+            ws.live_sync_scroll = ws.live_sync_scroll.saturating_add(2).min(40);
+        } else {
+            ws.live_sync_scroll = ws.live_sync_scroll.saturating_sub(2);
+        }
     } else {
         let len = ws.filtered_files(state).len();
         if len > 0 {

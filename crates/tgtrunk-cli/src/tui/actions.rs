@@ -189,6 +189,39 @@ impl AppState {
                 );
                 self.refresh_file_index_rows();
             }
+            SyncEvent::WaitingForSlot {
+                rel_path,
+                total,
+                direction,
+            } => {
+                let (channel_title, local_root, folder_name, remote_subfolder) =
+                    self.binding_transfer_meta(id);
+                let file_name = rel_path
+                    .as_str()
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(rel_path.as_str())
+                    .to_owned();
+                self.active_transfers
+                    .remove(&(id, rel_path.as_str().to_owned()));
+                self.transfers.mark_waiting_for_slot(ActiveTransfer {
+                    id: ActiveTransfer::key(id, rel_path.as_str()),
+                    binding_id: id,
+                    file_name,
+                    local_path: local_root.join(rel_path.as_str()),
+                    folder_name,
+                    channel_title,
+                    remote_subfolder,
+                    direction: *direction,
+                    phase: TransferPhase::Queued,
+                    bytes_done: 0,
+                    bytes_total: *total,
+                    speed_bps: 0,
+                    eta_secs: None,
+                    error_reason: None,
+                });
+                self.refresh_file_index_rows();
+            }
             SyncEvent::EvictionCompleted {
                 evicted_files,
                 freed_bytes,
@@ -400,25 +433,22 @@ impl AppState {
             .unwrap_or(rel_path.as_str())
             .to_owned();
         let local_path = entry.local_root.join(rel_path.as_str());
-        self.transfers.record_progress(
-            ActiveTransfer {
-                id: ActiveTransfer::key(id, rel_path.as_str()),
-                binding_id: id,
-                file_name,
-                local_path,
-                folder_name,
-                channel_title: entry.channel_title.clone(),
-                remote_subfolder,
-                direction,
-                phase,
-                bytes_done: done,
-                bytes_total: total,
-                speed_bps: 0,
-                eta_secs: None,
-                error_reason: None,
-            },
-            Instant::now(),
-        );
+        self.transfers.record_progress(ActiveTransfer {
+            id: ActiveTransfer::key(id, rel_path.as_str()),
+            binding_id: id,
+            file_name,
+            local_path,
+            folder_name,
+            channel_title: entry.channel_title.clone(),
+            remote_subfolder,
+            direction,
+            phase,
+            bytes_done: done,
+            bytes_total: total,
+            speed_bps: 0,
+            eta_secs: None,
+            error_reason: None,
+        });
     }
 
     /// Re-merges `file_rows` in place whenever local scans or transfer phases change.

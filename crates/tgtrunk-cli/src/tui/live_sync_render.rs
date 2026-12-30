@@ -70,7 +70,11 @@ pub fn render(
     }
 
     if !in_progress.is_empty() && y < inner.bottom().saturating_sub(4) {
-        let card_h = (in_progress.len() as u16 * 3).saturating_add(3).min(12);
+        // Exact height so IN PROGRESS (N) never silently clips rows 3..N (scroll handles overflow).
+        let n = in_progress.len() as u16;
+        let card_h = (n * 3)
+            .saturating_add(n.saturating_sub(1))
+            .saturating_add(3);
         let title = format!("IN PROGRESS ({})", in_progress.len());
         let body = MacCard::render(
             f,
@@ -80,7 +84,8 @@ pub fn render(
         );
         let mut ry = body.y;
         for (idx, item) in in_progress.iter().enumerate() {
-            if ry.saturating_add(3) > body.bottom() {
+            let needed = if idx > 0 { 4 } else { 3 };
+            if ry.saturating_add(needed) > body.bottom() {
                 break;
             }
             if idx > 0 {

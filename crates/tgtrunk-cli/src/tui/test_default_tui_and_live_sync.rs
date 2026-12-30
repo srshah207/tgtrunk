@@ -3,7 +3,7 @@
 //! INVARIANT: Pending > 0 must NEVER display `"All folders are up to date"` or `"Idle"`.
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -133,20 +133,16 @@ fn mk_transfer(
 fn live_sync_never_renders_up_to_date_when_pending_transfers_exist() {
     let t = graphite();
     let (mut s, mut v, bid) = app_with_binding(11, true);
-    let now = Instant::now();
     // 14.2 * 1_048_576 = 14_889_779 B/s
-    s.transfers.record_progress(
-        mk_transfer(
-            bid,
-            "lecture01.zip",
-            TransferPhase::Uploading,
-            418 * 1_048_576,
-            1_484 * 1_048_576,
-            14_889_779,
-            Some(75),
-        ),
-        now,
-    );
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "lecture01.zip",
+        TransferPhase::Uploading,
+        418 * 1_048_576,
+        1_484 * 1_048_576,
+        14_889_779,
+        Some(75),
+    ));
     for i in 2..=11 {
         s.transfers.active.push(mk_transfer(
             bid,
@@ -190,50 +186,41 @@ fn pending_scan_fallback_shows_preparing_not_up_to_date() {
 #[test]
 fn tdlib_update_file_stream_updates_bytes_speed_and_completion_in_transfer_store() {
     let (mut s, _, bid) = app_with_binding(1, true);
-    let base = Instant::now();
     let total = 100 * 1_048_576_u64;
-    s.transfers.record_progress(
-        mk_transfer(
-            bid,
-            "lecture01.zip",
-            TransferPhase::Uploading,
-            0,
-            total,
-            0,
-            None,
-        ),
-        base,
-    );
-    s.transfers.record_progress(
-        mk_transfer(
-            bid,
-            "lecture01.zip",
-            TransferPhase::Uploading,
-            35 * 1_048_576,
-            total,
-            0,
-            None,
-        ),
-        base + Duration::from_secs(2),
-    );
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "lecture01.zip",
+        TransferPhase::Uploading,
+        0,
+        total,
+        0,
+        None,
+    ));
+    std::thread::sleep(Duration::from_millis(80));
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "lecture01.zip",
+        TransferPhase::Uploading,
+        35 * 1_048_576,
+        total,
+        0,
+        None,
+    ));
     let active = &s.transfers.active[0];
     assert_eq!(active.bytes_done, 35 * 1_048_576);
     assert_eq!(active.pct(), 35);
     assert!(active.speed_bps > 0);
     assert!(active.eta_secs.is_some());
 
-    s.transfers.record_progress(
-        mk_transfer(
-            bid,
-            "lecture01.zip",
-            TransferPhase::Uploading,
-            total,
-            total,
-            0,
-            None,
-        ),
-        base + Duration::from_secs(4),
-    );
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "lecture01.zip",
+        TransferPhase::Uploading,
+        total,
+        total,
+        0,
+        None,
+    ));
     s.apply_binding_event(
         &BindingEvent {
             binding_id: bid,
@@ -254,19 +241,15 @@ fn tdlib_update_file_stream_updates_bytes_speed_and_completion_in_transfer_store
 fn hashing_phase_streams_live_progress_before_tdlib_upload_begins() {
     let t = graphite();
     let (mut s, mut v, bid) = app_with_binding(1, true);
-    let now = Instant::now();
-    s.transfers.record_progress(
-        mk_transfer(
-            bid,
-            "lecture01.zip",
-            TransferPhase::Hashing,
-            400 * 1_048_576,
-            1_000 * 1_048_576,
-            0,
-            None,
-        ),
-        now,
-    );
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "lecture01.zip",
+        TransferPhase::Hashing,
+        400 * 1_048_576,
+        1_000 * 1_048_576,
+        0,
+        None,
+    ));
     v.workspace.scope = WorkspaceScope::LiveSync;
     let live_txt = buf_text(&draw(120, 32, &s, &mut v, &t));
     assert!(
@@ -286,32 +269,25 @@ fn hashing_phase_streams_live_progress_before_tdlib_upload_begins() {
 fn hashing_100_to_uploading_0_switches_label_and_bytes_immediately() {
     let t = graphite();
     let (mut s, mut v, bid) = app_with_binding(1, true);
-    let base = Instant::now();
     let total = 1_000 * 1_048_576_u64;
-    s.transfers.record_progress(
-        mk_transfer(
-            bid,
-            "lecture01.zip",
-            TransferPhase::Hashing,
-            total,
-            total,
-            0,
-            None,
-        ),
-        base,
-    );
-    s.transfers.record_progress(
-        mk_transfer(
-            bid,
-            "lecture01.zip",
-            TransferPhase::Uploading,
-            0,
-            total,
-            0,
-            None,
-        ),
-        base + Duration::from_millis(100),
-    );
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "lecture01.zip",
+        TransferPhase::Hashing,
+        total,
+        total,
+        0,
+        None,
+    ));
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "lecture01.zip",
+        TransferPhase::Uploading,
+        0,
+        total,
+        0,
+        None,
+    ));
     v.workspace.scope = WorkspaceScope::LiveSync;
     let live_txt = buf_text(&draw(120, 32, &s, &mut v, &t));
     assert!(
@@ -329,19 +305,15 @@ fn newly_added_unsynced_folder_appears_in_live_sync_queued_while_peer_uploads() 
     let cid = s.bindings[0].binding.channel_id;
     let dsa_bid = BindingId::new();
     let paused_bid = BindingId::new();
-    let now = Instant::now();
-    s.transfers.record_progress(
-        mk_transfer(
-            busy_bid,
-            "lecture01.zip",
-            TransferPhase::Uploading,
-            100 * 1_048_576,
-            1_000 * 1_048_576,
-            5 * 1_048_576,
-            Some(180),
-        ),
-        now,
-    );
+    s.transfers.record_progress(mk_transfer(
+        busy_bid,
+        "lecture01.zip",
+        TransferPhase::Uploading,
+        100 * 1_048_576,
+        1_000 * 1_048_576,
+        5 * 1_048_576,
+        Some(180),
+    ));
     let mut bindings = s.bindings.clone();
     bindings.push(BindingStatus {
         binding: SyncBinding {
@@ -448,21 +420,20 @@ fn newly_added_unsynced_folder_appears_in_live_sync_queued_while_peer_uploads() 
 #[test]
 fn fast_progress_ticks_still_compute_speed_and_eta() {
     let (mut s, _, bid) = app_with_binding(1, true);
-    let base = Instant::now();
     let total = 100 * 1_048_576_u64;
     for step in 0..=4_u64 {
-        s.transfers.record_progress(
-            mk_transfer(
-                bid,
-                "lecture01.zip",
-                TransferPhase::Uploading,
-                step * 1_048_576,
-                total,
-                0,
-                None,
-            ),
-            base + Duration::from_millis(step * 20),
-        );
+        if step > 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        s.transfers.record_progress(mk_transfer(
+            bid,
+            "lecture01.zip",
+            TransferPhase::Uploading,
+            step * 1_048_576,
+            total,
+            0,
+            None,
+        ));
     }
     let active = &s.transfers.active[0];
     assert!(
@@ -470,4 +441,104 @@ fn fast_progress_ticks_still_compute_speed_and_eta() {
         "ticks spaced 20ms apart must still accumulate dt>=50ms and compute speed (got {} bps)",
         active.speed_bps
     );
+}
+
+#[test]
+fn live_sync_renders_all_four_in_progress_items_without_clipping() {
+    let t = graphite();
+    let (mut s, mut v, bid) = app_with_binding(4, true);
+    for i in 1_u64..=4 {
+        s.transfers.record_progress(mk_transfer(
+            bid,
+            &format!("video{i}.zip"),
+            TransferPhase::Uploading,
+            i * 10 * 1_048_576,
+            100 * 1_048_576,
+            5 * 1_048_576,
+            Some(20),
+        ));
+    }
+    v.workspace.scope = WorkspaceScope::LiveSync;
+    let txt = buf_text(&draw(120, 32, &s, &mut v, &t));
+    for expected in [
+        "IN PROGRESS (4)",
+        "video1.zip",
+        "video2.zip",
+        "video3.zip",
+        "video4.zip",
+    ] {
+        assert!(
+            txt.contains(expected),
+            "expected '{expected}' visible without clipping:\n{txt}"
+        );
+    }
+}
+
+#[test]
+fn network_speed_and_overall_pct_exclude_hashing_disk_reads() {
+    let (mut s, _, bid) = app_with_binding(2, true);
+    let total = 1_000 * 1_048_576_u64;
+    // NVMe SSD hashing speed (1916 MB/s at 100%) must NEVER pollute Telegram upload speed or pct.
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "dsa.zip",
+        TransferPhase::Hashing,
+        total,
+        total,
+        1_916 * 1_048_576,
+        Some(0),
+    ));
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "java.zip",
+        TransferPhase::Uploading,
+        100 * 1_048_576,
+        total,
+        4 * 1_048_576,
+        Some(225),
+    ));
+    let snap = super::transfers::compute_sync_progress(&s.bindings, &s.transfers);
+    assert_eq!(
+        snap.speed_bps,
+        4 * 1_048_576,
+        "network speed must exclude local SSD hashing"
+    );
+    assert_eq!(
+        snap.overall_pct,
+        Some(10),
+        "overall pct must match active upload pct, not blend Hashing 100%"
+    );
+}
+
+#[test]
+fn waiting_for_slot_moves_hashed_item_back_to_queued_and_clears_disk_speed() {
+    let (mut s, _, bid) = app_with_binding(1, true);
+    let cid = s.bindings[0].binding.channel_id;
+    let total = 500 * 1_048_576_u64;
+    s.transfers.record_progress(mk_transfer(
+        bid,
+        "dsa.zip",
+        TransferPhase::Hashing,
+        total,
+        total,
+        1_916 * 1_048_576,
+        Some(0),
+    ));
+    s.apply_binding_event(
+        &BindingEvent {
+            binding_id: bid,
+            channel_id: cid,
+            event: SyncEvent::WaitingForSlot {
+                rel_path: RelPath::parse("dsa.zip").unwrap(),
+                total,
+                direction: TransferDirection::Upload,
+            },
+        },
+        2_000,
+    );
+    assert_eq!(s.transfers.in_progress_items().len(), 0);
+    let queued = s.transfers.queued_items();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].bytes_done, 0);
+    assert_eq!(queued[0].speed_bps, 0);
 }

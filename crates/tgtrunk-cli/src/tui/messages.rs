@@ -109,6 +109,7 @@ pub fn apply_runtime_msg(
                 ev.event,
                 tgtrunk_model::SyncEvent::Progress { .. }
                     | tgtrunk_model::SyncEvent::Preparing { .. }
+                    | tgtrunk_model::SyncEvent::WaitingForSlot { .. }
                     | tgtrunk_model::SyncEvent::QueueSeeded { .. }
             );
             state.apply_binding_event(&ev, now_unix());

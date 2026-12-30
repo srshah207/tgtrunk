@@ -1606,6 +1606,7 @@ async fn run_watch_command(data_dir: &Path) -> Result<()> {
                     SyncEvent::Finished => println!("Sync finished"),
                     SyncEvent::QueueSeeded { .. }
                     | SyncEvent::Preparing { .. }
+                    | SyncEvent::WaitingForSlot { .. }
                     | SyncEvent::EvictionCompleted { .. }
                     | SyncEvent::Progress { .. }
                     | SyncEvent::CheckpointWritten { .. } => {}
@@ -1941,6 +1942,7 @@ fn render_progress_event(
         }
         SyncEvent::QueueSeeded { .. }
         | SyncEvent::Preparing { .. }
+        | SyncEvent::WaitingForSlot { .. }
         | SyncEvent::EvictionCompleted { .. }
         | SyncEvent::Finished => {}
     }
