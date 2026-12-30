@@ -21,6 +21,14 @@ use tracing_subscriber::EnvFilter;
 const TOKIO_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> Result<()> {
+    // Handle --version / -V before touching app_data_dir, lockfile, or Tokio so CI smoke checks exit cleanly.
+    if std::env::args()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("tgtrunkd {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(TOKIO_WORKER_STACK_BYTES)

@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -11,6 +12,7 @@ env:
 jobs:
   build-bundle:
     name: Build Release Bundle (${{ matrix.target }})
+    if: github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -26,7 +28,7 @@ jobs:
             exe: tgtrunk
             daemon_exe: tgtrunkd
             tray_exe: tgtrunk-tray
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             exe: tgtrunk
             daemon_exe: tgtrunkd
@@ -117,6 +119,7 @@ jobs:
 
   check-tdlib-static:
     name: Probe tdlib-rs static link (${{ matrix.target }})
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     strategy:
@@ -127,7 +130,7 @@ jobs:
             target: x86_64-pc-windows-msvc
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -142,10 +145,57 @@ jobs:
           sudo apt-get install -y libfuse3-dev pkg-config libc++-dev libc++abi-dev
       - name: Build tgtrunk-daemon with static TDLib (verifies native linking)
         run: cargo build --release --locked -p tgtrunk-daemon --features tgtrunk-transport-tdlib/static --target ${{ matrix.target }}
+      - name: Inspect static Linux NEEDED libs, size, and isolated --version
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/tgtrunkd"
+          ls -lh "$BIN"
+          echo "=== readelf -d ==="
+          readelf -d "$BIN" | grep NEEDED || true
+          echo "=== ldd ==="
+          ldd "$BIN" || true
+          echo "=== isolated --version ==="
+          env -u LD_LIBRARY_PATH "$BIN" --version
+      - name: Inspect static Windows DLL imports, size, and isolated --version
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "target/${{ matrix.target }}/release/tgtrunkd.exe"
+          Get-Item $bin | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,2)}}
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $dumpbin = & $vswhere -latest -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+            if ($dumpbin) {
+              Write-Host "=== dumpbin /dependents ==="
+              & $dumpbin /dependents $bin
+            }
+          }
+          $probe = Join-Path $env:RUNNER_TEMP "static-probe"
+          if (Test-Path $probe) { Remove-Item -Recurse -Force $probe }
+          New-Item -ItemType Directory -Path $probe | Out-Null
+          Copy-Item $bin $probe\tgtrunkd.exe
+          Write-Host "=== isolated --version (zero DLLs beside exe) ==="
+          $p = Start-Process -FilePath "$probe\tgtrunkd.exe" -ArgumentList "--version" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "isolated tgtrunkd.exe --version exited with $($p.ExitCode)" }
+          Write-Host "tgtrunkd.exe --version exit code: $($p.ExitCode)"
+      - name: Inspect static macOS dylibs, size, and isolated --version
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/tgtrunkd"
+          ls -lh "$BIN"
+          echo "=== otool -L ==="
+          otool -L "$BIN"
+          echo "=== isolated --version ==="
+          env -u DYLD_LIBRARY_PATH "$BIN" --version
 
   sign-and-release:
     name: Sign and Publish GitHub Release
     needs: build-bundle
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
