@@ -21,3 +21,5 @@ Whenever you build, modify, or fix behavior in this repository, you MUST complet
 5. **Open in VLC and wait for user approval.**
    - Launch VLC with `Start-Process -Wait` inside `IsDaemon: true` so the window stays open until the user closes it.
    - Share clickable `file://` links to the MP4 (and key PNG frames) and wait for the user's approval before moving to the next step.
+6. **Clean up proof artifacts once moving on.**
+   - After approval (or when replacing with a newer proof run), close VLC and delete the proof MP4s, PNG frames, WAV/SRT audio, and temp test artifacts so disk and memory stay free. Keep DB backups only until the user confirms the run is good.

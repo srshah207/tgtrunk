@@ -55,7 +55,8 @@ Portable, zero-hardcoded-path workflow stored in `.agents/skills/live-proof-vide
    ```
    Run with `IsDaemon: true` so the command runner does not kill VLC when the shell exits.
 
-## Verification
+## Verification & Cleanup
 - Confirm every slide PNG renders with zero clipped text and zero personal chats.
 - Confirm the MP4 exists, plays with `-14 LUFS` 48 kHz AAC audio (or explicitly note silent fallback), and stays open in VLC.
 - Remove any temporary capture/test edits from source crates before committing.
+- Once the user approves and we move on (or when re-recording), delete old proof MP4s, PNGs, WAV/SRT files, and scratch capture folders to free disk and memory.
