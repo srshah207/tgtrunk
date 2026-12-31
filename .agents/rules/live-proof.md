@@ -16,7 +16,7 @@ Whenever you build, modify, or fix behavior in this repository, you MUST complet
      - **Real Telegram Desktop UI** (`%APPDATA%\Telegram Desktop\Telegram.exe` on Windows, automated via `.agents/skills/live-proof-video/scripts/capture_telegram_pane.py`, cropped to the right chat pane only so personal chats/login codes are never exposed — delete any uncropped frame immediately).
      - **Exact backend readout** (TDLib `msg_id`/size/date, SQLite `up -> down -> up` + row state, Windows CFAPI/NTFS smoke via `TGTRUNK_RUN_LIVE_CFAPI=1`, named-pipe IPC output).
 4. **Build a side-by-side narrated video proof.**
-   - Follow `.agents/skills/live-proof-video/SKILL.md` (`scripts/build_proof_video.py`) to place **real App UI** on the left and **real Telegram Desktop** on the right, narrated with offline Kokoro-82M (`af_heart`, `-14 LUFS`, 48 kHz AAC via `ffmpeg`) explaining **what** was tested, **where**, and the **exact output**.
+   - Follow `.agents/skills/live-proof-video/SKILL.md` (`headless_tui.py` + `capture_telegram_pane.py` + `build_proof_video.py`) to run the real app headlessly (ConPTY + `pyte`), place **real App UI** on the left and **real Telegram Desktop** on the right, narrated with fast built-in machine TTS (Windows SAPI `--tts auto`, optional Kokoro `--tts kokoro`; `-14 LUFS`, 48 kHz AAC via `ffmpeg`) explaining **what** was tested, **where**, and the **exact output**.
    - Never fabricate mock output or label offline tests as live Telegram proof; state any skipped/unavailable proof explicitly.
 5. **Open in VLC and wait for user approval.**
    - Launch VLC with `Start-Process -Wait` inside `IsDaemon: true` so the window stays open until the user closes it.

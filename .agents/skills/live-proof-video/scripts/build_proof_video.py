@@ -166,6 +166,21 @@ def resolve_kokoro_models(explicit: pathlib.Path | None) -> pathlib.Path | None:
     return None
 
 
+def synthesize_sapi_wav(text: str, out_wav: pathlib.Path, rate: int = 1) -> float:
+    """Fast built-in Windows machine TTS (zero downloads, zero extra tokens)."""
+    script = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        f"$s.Rate = {rate}; "
+        f"$s.SetOutputToWaveFile('{str(out_wav).replace(chr(39), chr(39)*2)}'); "
+        f"$s.Speak('{text.replace(chr(39), chr(39)*2)}'); "
+        "$s.Dispose()"
+    )
+    subprocess.run(["powershell", "-NoProfile", "-Command", script], check=True)
+    with wave.open(str(out_wav), "rb") as wf:
+        return wf.getnframes() / float(wf.getframerate())
+
+
 def synthesize_narration(
     texts: list[str],
     models_dir: pathlib.Path,
@@ -229,6 +244,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pause-secs", type=float, default=0.45)
     parser.add_argument("--silent-secs", type=float, default=3.5)
     parser.add_argument("--no-audio", action="store_true")
+    parser.add_argument(
+        "--tts",
+        choices=["auto", "sapi", "kokoro", "none"],
+        default="auto",
+        help="Voiceover engine (default: auto = Windows SAPI machine voice, fallback Kokoro/silent).",
+    )
     parser.add_argument("--render-only", action="store_true")
     parser.add_argument("--skip-render", action="store_true")
     parser.add_argument("--open-vlc", action="store_true")
@@ -265,16 +286,53 @@ def main() -> int:
     wav_path = args.out_dir / "vo_raw.wav"
     has_audio = False
     durations = [args.silent_secs] * len(slides)
-    if not args.no_audio:
-        models_dir = resolve_kokoro_models(args.kokoro_models_dir)
+    if not args.no_audio and args.tts != "none":
         texts = [s.get("narration", "") for s in slides]
-        if models_dir and any(t.strip() for t in texts):
-            durations = synthesize_narration(
-                texts, models_dir, wav_path, args.voice, args.speed, args.pause_secs
-            )
-            has_audio = True
-        else:
-            print("Kokoro models unavailable; encoding silent video.", file=sys.stderr)
+        if any(t.strip() for t in texts):
+            if args.tts in ("auto", "sapi") and sys.platform == "win32":
+                # Concatenate fast offline SAPI clips via ffmpeg concat list.
+                clip_paths = []
+                durations = []
+                for idx, text in enumerate(texts, 1):
+                    clip_wav = args.out_dir / f"sapi-{idx:02d}.wav"
+                    spoken = text.strip() or f"Step {idx}."
+                    dur = synthesize_sapi_wav(spoken, clip_wav) + args.pause_secs
+                    clip_paths.append(clip_wav)
+                    durations.append(dur)
+                wav_concat = args.out_dir / "wav_concat.txt"
+                wav_concat.write_text(
+                    "\n".join(f"file '{p.as_posix()}'" for p in clip_paths),
+                    encoding="utf-8",
+                )
+                ffmpeg_bin = ffmpeg
+                subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-f",
+                        "concat",
+                        "-safe",
+                        "0",
+                        "-i",
+                        str(wav_concat),
+                        "-ar",
+                        "24000",
+                        "-ac",
+                        "1",
+                        str(wav_path),
+                    ],
+                    check=True,
+                )
+                has_audio = True
+            else:
+                models_dir = resolve_kokoro_models(args.kokoro_models_dir)
+                if models_dir:
+                    durations = synthesize_narration(
+                        texts, models_dir, wav_path, args.voice, args.speed, args.pause_secs
+                    )
+                    has_audio = True
+                else:
+                    print("No local TTS engine available; encoding silent video.", file=sys.stderr)
 
     concat_path = args.out_dir / "concat.txt"
     lines = []

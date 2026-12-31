@@ -69,27 +69,16 @@ def find_telegram_hwnd() -> int | None:
     return matched[0][1]
 
 
-def capture_chat_pane(
-    hwnd: int,
-    out_path: pathlib.Path,
-    crop_ratio: float,
-    width_px: int,
-    height_px: int,
-) -> tuple[int, int]:
+def grab_chat_pane_image(hwnd: int, crop_ratio: float = 0.526):
+    """Captures and returns only the right chat pane in memory (discards personal sidebar)."""
     from PIL import Image
 
     user32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
-
-    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-    user32.SetForegroundWindow(hwnd)
-    user32.MoveWindow(hwnd, 60, 20, width_px, height_px, True)
-    time.sleep(0.4)
-
     rect = w.RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(rect))
-    win_w = rect.right - rect.left
-    win_h = rect.bottom - rect.top
+    win_w = max(1, rect.right - rect.left)
+    win_h = max(1, rect.bottom - rect.top)
 
     hdc_win = user32.GetWindowDC(hwnd)
     hdc_mem = gdi32.CreateCompatibleDC(hdc_win)
@@ -106,15 +95,29 @@ def capture_chat_pane(
         buf = ctypes.create_string_buffer(win_w * win_h * 4)
         gdi32.GetDIBits(hdc_mem, hbmp, 0, win_h, buf, ctypes.byref(bmi), 0)
         full = Image.frombuffer("RGB", (win_w, win_h), buf, "raw", "BGRX", 0, 1)
+        crop_x = max(0, min(win_w - 100, int(win_w * crop_ratio)))
+        chat = full.crop((crop_x, 0, win_w, win_h)).copy()
+        del full
+        return chat
     finally:
         gdi32.DeleteObject(hbmp)
         gdi32.DeleteDC(hdc_mem)
         user32.ReleaseDC(hwnd, hdc_win)
 
-    # Privacy boundary: discard the left chat list sidebar before writing to disk.
-    crop_x = max(0, min(win_w - 100, int(win_w * crop_ratio)))
-    chat = full.crop((crop_x, 0, win_w, win_h))
-    del full
+
+def capture_chat_pane(
+    hwnd: int,
+    out_path: pathlib.Path,
+    crop_ratio: float,
+    width_px: int,
+    height_px: int,
+) -> tuple[int, int]:
+    user32 = ctypes.windll.user32
+    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    user32.SetForegroundWindow(hwnd)
+    user32.MoveWindow(hwnd, 60, 20, width_px, height_px, True)
+    time.sleep(0.4)
+    chat = grab_chat_pane_image(hwnd, crop_ratio)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     chat.save(out_path)
     return chat.size
