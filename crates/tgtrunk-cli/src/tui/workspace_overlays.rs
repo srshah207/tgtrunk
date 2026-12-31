@@ -18,16 +18,36 @@ use super::text_fit::{truncate_end, truncate_filename, truncate_middle};
 use super::theme::ThemeTokens;
 use super::widgets::render_progress_track;
 
-pub const CONTEXT_MENU_ITEMS: [&str; 8] = [
-    "Quick Look            Space",
-    "Open Locally          Enter",
-    "Reveal in Explorer    Ctrl+O",
-    "Sync Now              R",
-    "Copy Path             Ctrl+C",
-    "Free Up Local Space",
-    "Settings…",
-    "Remove from Sync…     Del",
-];
+/// Returns `(action_id, label)` entries tailored to file vs folder context menus and host OS.
+pub fn context_menu_items(is_folder: bool) -> Vec<(usize, String)> {
+    let reveal_lbl = format!(
+        "{:<21} Ctrl+O",
+        format!(
+            "Reveal in {}",
+            super::folder_picker_port::os_file_manager_name()
+        )
+    );
+    if is_folder {
+        vec![
+            (1, "Open Folder           Enter".to_owned()),
+            (3, "Sync Now              R".to_owned()),
+            (5, "Free Up Local Space".to_owned()),
+            (6, "Settings…".to_owned()),
+            (7, "Remove from Sync…     Del".to_owned()),
+        ]
+    } else {
+        vec![
+            (0, "Quick Look            Space".to_owned()),
+            (1, "Open Locally          Enter".to_owned()),
+            (2, reveal_lbl),
+            (3, "Sync Now              R".to_owned()),
+            (4, "Copy Path             Ctrl+C".to_owned()),
+            (5, "Free Up Local Space".to_owned()),
+            (6, "Settings…".to_owned()),
+            (7, "Remove from Sync…     Del".to_owned()),
+        ]
+    }
+}
 
 pub fn render_transfers_popover(
     f: &mut Frame<'_>,
@@ -107,18 +127,21 @@ pub fn render_transfers_popover(
     chrome
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_context_menu(
     f: &mut Frame<'_>,
     bounds: Rect,
     sel: usize,
     anchor: Option<(u16, u16)>,
+    is_folder: bool,
     hitmap: &mut HomeHitMap,
     close_hovered: bool,
     t: &ThemeTokens,
 ) -> ModalChromeHitbox {
+    let items = context_menu_items(is_folder);
     hitmap.push(bounds, HomeHitTarget::Backdrop);
-    let w = 34_u16.min(bounds.width.saturating_sub(4));
-    let h = (CONTEXT_MENU_ITEMS.len() as u16 + 4).min(bounds.height.saturating_sub(2));
+    let w = 38_u16.min(bounds.width.saturating_sub(4));
+    let h = (items.len() as u16 + 4).min(bounds.height.saturating_sub(2));
     let rect = match anchor {
         Some((ax, ay)) => Rect::new(
             ax.min(bounds.right().saturating_sub(w + 1)),
@@ -130,14 +153,14 @@ pub fn render_context_menu(
     };
     let (inner, chrome) = mac_sheet::render_chrome(f, rect, bounds, t, "Actions", close_hovered);
     hitmap.modal_area = chrome.outer;
-    for (i, lbl) in CONTEXT_MENU_ITEMS.iter().enumerate() {
-        let y = inner.y.saturating_add(i as u16);
+    for (pos, (action_id, lbl)) in items.iter().enumerate() {
+        let y = inner.y.saturating_add(pos as u16);
         if y >= inner.bottom() {
             break;
         }
         let row_rect = Rect::new(inner.x, y, inner.width, 1);
-        let is_sel = i == sel || hitmap.is_hovered(HomeHitTarget::ContextMenuItem(i));
-        let danger = i == CONTEXT_MENU_ITEMS.len() - 1;
+        let is_sel = pos == sel || hitmap.is_hovered(HomeHitTarget::ContextMenuItem(*action_id));
+        let danger = *action_id == 7;
         let bg = if is_sel { t.btn_bg } else { t.sheet_bg };
         let fg = if is_sel {
             t.btn_fg
@@ -154,7 +177,7 @@ pub fn render_context_menu(
             .style(Style::default().bg(bg)),
             row_rect,
         );
-        hitmap.push(row_rect, HomeHitTarget::ContextMenuItem(i));
+        hitmap.push(row_rect, HomeHitTarget::ContextMenuItem(*action_id));
     }
     chrome
 }
@@ -183,11 +206,15 @@ pub fn render_shortcuts_hud(
             Style::default().fg(t.text).bg(t.sheet_bg),
         ),
         Line::styled(
-            "Ctrl+T   Transfers Popover     Ctrl+,  Settings",
+            "Ctrl+T   Live Sync View        Ctrl+,  Settings",
             Style::default().fg(t.text).bg(t.sheet_bg),
         ),
         Line::styled(
             "m / .    Context Menu          R       Sync Now",
+            Style::default().fg(t.text).bg(t.sheet_bg),
+        ),
+        Line::styled(
+            "Ctrl+C   Copy Path (file)      Ctrl+Q  Quit",
             Style::default().fg(t.text).bg(t.sheet_bg),
         ),
         Line::styled(

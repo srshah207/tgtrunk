@@ -441,3 +441,104 @@ fn onboarding_finish_helper_keeps_valid_mappings_and_reports_errors() {
     );
     assert!(errors[1].contains("virtual cloud drive"), "got {errors:?}");
 }
+
+#[test]
+fn ctrl_c_copies_selected_file_path_instead_of_quitting() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut state, mut views, mut ctx, _rx) = test_harness(&temp);
+    state.screen = ActiveScreen::Files;
+    views.workspace.scope = super::workspace::WorkspaceScope::AllFiles;
+    let bid = BindingId::new();
+    state.file_rows.push(super::state::FileRow {
+        binding_id: bid,
+        node_id: NodeId::new(),
+        name: "notes.txt".to_owned(),
+        rel_path: RelPath::parse("notes.txt").expect("rel"),
+        local_root: temp.path().to_path_buf(),
+        size: 10,
+        modified_unix: 100,
+        status: FileStatusKind::Synced,
+        primary_channel_title: "Main".to_owned(),
+        channel_id: ChannelId::new(-1_001),
+        other_channels: Vec::new(),
+        checkpoint_msg_id: None,
+        msg_id: Some(MessageId::new(1)),
+        sha256: None,
+        skip_reason: None,
+    });
+    let act = handle_key_event(
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        &mut state,
+        &mut views,
+        &mut ctx,
+    );
+    assert!(
+        matches!(act, Some(Action::CopyPath(ref p)) if p.ends_with("notes.txt")),
+        "Ctrl+C on selected file must copy path, got {act:?}"
+    );
+}
+
+#[tokio::test]
+async fn disconnected_coordinator_actions_show_warning_toast() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut state, mut views, mut ctx, _rx) = test_harness(&temp);
+    let bid = BindingId::new();
+    let actions = vec![
+        Action::TriggerSyncBinding(bid),
+        Action::FetchNode {
+            binding_id: bid,
+            node_id: NodeId::new(),
+        },
+        Action::ConfirmBlockedDeletes(bid),
+        Action::ClearDismissedNodes(bid),
+        Action::EvictAllCloudOnly,
+    ];
+    for act in actions {
+        state.warnings.clear();
+        let before = views.workspace.toasts.visible_count();
+        dispatch_action(act, &mut state, &mut views, &mut ctx).await;
+        assert!(
+            !state.warnings.is_empty() || views.workspace.toasts.visible_count() > before,
+            "disconnected action must surface warning instead of silent no-op"
+        );
+    }
+}
+
+#[test]
+fn spotlight_file_selection_maps_through_filtered_files() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut state, mut views, _ctx, _rx) = test_harness(&temp);
+    let bid_a = BindingId::new();
+    let bid_b = BindingId::new();
+    let mk_row = |bid, name: &str| super::state::FileRow {
+        binding_id: bid,
+        node_id: NodeId::new(),
+        name: name.to_owned(),
+        rel_path: RelPath::parse(name).expect("rel"),
+        local_root: temp.path().to_path_buf(),
+        size: 10,
+        modified_unix: 100,
+        status: FileStatusKind::Synced,
+        primary_channel_title: "Main".to_owned(),
+        channel_id: ChannelId::new(-1_001),
+        other_channels: Vec::new(),
+        checkpoint_msg_id: None,
+        msg_id: Some(MessageId::new(1)),
+        sha256: None,
+        skip_reason: None,
+    };
+    state.file_rows.push(mk_row(bid_a, "alpha.txt"));
+    state.file_rows.push(mk_row(bid_b, "beta.txt"));
+    views.workspace.scope = super::workspace::WorkspaceScope::Folder(bid_b);
+    views.spotlight_query = "beta".to_owned();
+    let hits = super::spotlight::search(&state, &views.spotlight_query);
+    let sel_idx = hits
+        .iter()
+        .position(|h| h.label == "beta.txt")
+        .expect("beta hit");
+    let _ = super::dispatch::execute_spotlight_hit(sel_idx, &mut state, &mut views);
+    assert_eq!(
+        views.workspace.selected_row, 0,
+        "selected_row must match index inside filtered_files, not raw file_rows"
+    );
+}

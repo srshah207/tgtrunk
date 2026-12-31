@@ -261,7 +261,19 @@ fn quick_look_cloud_and_spotlight_search_return_clean_results() {
     let mut sp_hits = spotlight::SpotlightHits::default();
     let mut term2 = Terminal::new(TestBackend::new(100, 28)).expect("term");
     term2
-        .draw(|f| spotlight::render(f, f.area(), "work", &hits, 0, &mut sp_hits, false, &t))
+        .draw(|f| {
+            spotlight::render(
+                f,
+                f.area(),
+                "work",
+                &hits,
+                0,
+                &mut sp_hits,
+                false,
+                100 + 7 * 86_400,
+                &t,
+            );
+        })
         .expect("draw");
     let sp: String = term2
         .backend()
@@ -271,6 +283,35 @@ fn quick_look_cloud_and_spotlight_search_return_clean_results() {
         .map(ratatui::buffer::Cell::symbol)
         .collect();
     assert!(sp.contains("Spotlight") && sp.contains("Work Vault") && !sp.contains("-100999888"));
+    let file_hits = spotlight::search(&s, "notes");
+    let mut sp_hits2 = spotlight::SpotlightHits::default();
+    let mut term3 = Terminal::new(TestBackend::new(100, 28)).expect("term");
+    term3
+        .draw(|f| {
+            spotlight::render(
+                f,
+                f.area(),
+                "notes",
+                &file_hits,
+                0,
+                &mut sp_hits2,
+                false,
+                s.file_rows[0].modified_unix + 7 * 86_400,
+                &t,
+            );
+        })
+        .expect("draw");
+    let sp_file: String = term3
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    assert!(
+        sp_file.contains("Modified: 7d ago"),
+        "Spotlight must use real modified age, got:\n{sp_file}"
+    );
 }
 
 #[test]

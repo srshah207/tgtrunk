@@ -149,11 +149,13 @@ pub fn render(
             ws.modals.set_chrome(ModalKind::TransfersPopover, ch);
         }
         WorkspaceOverlay::ContextMenu => {
+            let is_folder = ws.menu_target_binding.is_some() && ws.menu_target_row.is_none();
             let ch = workspace_overlays::render_context_menu(
                 f,
                 area,
                 ws.menu_idx,
                 ws.menu_anchor,
+                is_folder,
                 &mut ws.hitmap,
                 ws.modals.is_close_hovered(ModalKind::ContextMenu),
                 t,

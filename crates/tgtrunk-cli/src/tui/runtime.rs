@@ -544,6 +544,7 @@ pub fn render_screen(
                 .workspace
                 .modals
                 .is_close_hovered(super::modal_host::ModalKind::Spotlight),
+            now,
             theme,
         );
         views.workspace.modals.set_chrome(

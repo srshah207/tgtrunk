@@ -241,7 +241,11 @@ fn workspace_inspector_transfers_context_menu_and_shortcuts_work() {
     );
     assert_eq!(ws.overlay, WorkspaceOverlay::ContextMenu);
     let menu = render_ws(120, 32, &state, &mut ws);
-    assert!(menu.contains("Quick Look") && menu.contains("Reveal in Explorer"));
+    let expected_reveal = format!(
+        "Reveal in {}",
+        super::folder_picker_port::os_file_manager_name()
+    );
+    assert!(menu.contains("Quick Look") && menu.contains(&expected_reveal));
 
     let _ = workspace::handle_key(
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
@@ -256,6 +260,19 @@ fn workspace_inspector_transfers_context_menu_and_shortcuts_work() {
     assert_eq!(ws.overlay, WorkspaceOverlay::Shortcuts);
     let hud = render_ws(120, 32, &state, &mut ws);
     assert!(hud.contains("Ctrl+K") && hud.contains("Ctrl+T"));
+    assert!(
+        hud.contains("Live Sync") && hud.contains("Ctrl+Q"),
+        "HUD must match real Ctrl+T/Ctrl+Q bindings:\n{hud}"
+    );
+
+    ws.menu_target_row = None;
+    ws.menu_target_binding = Some(state.bindings[0].binding.binding_id);
+    ws.overlay = WorkspaceOverlay::ContextMenu;
+    let folder_menu = render_ws(120, 32, &state, &mut ws);
+    assert!(
+        !folder_menu.contains("Quick Look") && !folder_menu.contains("Copy Path"),
+        "Folder context menu must hide file-only items:\n{folder_menu}"
+    );
 
     // Narrow 80x24 stage routes Ctrl+I to floating InspectorSheet overlay.
     ws.overlay = WorkspaceOverlay::None;

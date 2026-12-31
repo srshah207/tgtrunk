@@ -26,11 +26,19 @@ pub fn handle_key_event(
     views: &mut UiViews,
     ctx: &mut LiveContext,
 ) -> Option<Action> {
-    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-        return Some(Action::Quit);
-    }
     if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
         return Some(Action::Quit);
+    }
+    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        let on_files_with_row = state.screen == ActiveScreen::Files
+            && views.workspace.modals.is_empty()
+            && !views.spotlight_open
+            && views.quick_look.is_none()
+            && views.workspace.scope != super::workspace::WorkspaceScope::Home
+            && !views.workspace.filtered_files(state).is_empty();
+        if !on_files_with_row {
+            return Some(Action::Quit);
+        }
     }
     // Route 100% of events through central `ModalHost` first whenever any popup is open.
     if !views.workspace.modals.is_empty() {
@@ -176,7 +184,10 @@ pub fn handle_key_event(
             let clip = LocalClipboard::new();
             handle_onboarding_event_live(&Event::Key(key), &clip, state, views, ctx)
         }
-        ActiveScreen::Files if key.code == KeyCode::Char(' ') => {
+        ActiveScreen::Files
+            if key.code == KeyCode::Char(' ')
+                && views.workspace.scope != super::workspace::WorkspaceScope::Home =>
+        {
             open_quick_look_selected(state, views);
             None
         }
@@ -324,11 +335,24 @@ pub(super) fn execute_spotlight_hit(
     }
     match hit.kind {
         super::spotlight::SpotlightHitKind::File(i) => {
-            views.workspace.selected_row = i;
-            state
-                .file_rows
-                .get(i)
-                .map(super::home_events::open_or_fetch_row)
+            let target = state.file_rows.get(i)?;
+            let filtered = views.workspace.filtered_files(state);
+            if let Some(pos) = filtered
+                .iter()
+                .position(|r| r.binding_id == target.binding_id && r.rel_path == target.rel_path)
+            {
+                views.workspace.selected_row = pos;
+            } else {
+                // Jump to All Files when the Spotlight hit lies outside the current folder filter.
+                views
+                    .workspace
+                    .push_scope(super::workspace::WorkspaceScope::AllFiles);
+                let all_pos = views.workspace.filtered_files(state).iter().position(|r| {
+                    r.binding_id == target.binding_id && r.rel_path == target.rel_path
+                });
+                views.workspace.selected_row = all_pos.unwrap_or(0);
+            }
+            Some(super::home_events::open_or_fetch_row(target))
         }
         super::spotlight::SpotlightHitKind::Folder(i) => {
             if let Some(b) = state.bindings.get(i) {
@@ -726,7 +750,15 @@ fn apply_onboarding_intent(
             // Persist `start_at_login` immediately into SQLite `ui_preferences` (migration 0004).
             if state.preferences.start_at_login != start_at_login {
                 state.preferences.start_at_login = start_at_login;
-                let _ = ctx.ws.save_ui_preferences(&state.preferences);
+                if let Err(err) = ctx.ws.save_ui_preferences(&state.preferences) {
+                    let msg = format!("Couldn't save start-at-login preference: {err}");
+                    views.workspace.toasts.push(
+                        msg.clone(),
+                        super::toast::ToastTone::Warn,
+                        std::time::Instant::now(),
+                    );
+                    state.record_warning(msg, now_unix());
+                }
             }
             if mappings.is_empty() {
                 return Some(Action::Navigate(ActiveScreen::Files));
@@ -755,8 +787,17 @@ fn apply_onboarding_intent(
             } else {
                 // Pre-fill AddFolder if the coordinator is still starting up.
                 let first = &mappings[0];
-                let _ =
-                    ensure_channel_row(&ctx.ws, first.channel_id, &first.channel_title, now_unix());
+                if let Err(err) =
+                    ensure_channel_row(&ctx.ws, first.channel_id, &first.channel_title, now_unix())
+                {
+                    let msg = format!("Couldn't save channel metadata: {err}");
+                    views.workspace.toasts.push(
+                        msg.clone(),
+                        super::toast::ToastTone::Warn,
+                        std::time::Instant::now(),
+                    );
+                    state.record_warning(msg, now_unix());
+                }
                 ctx.sync_channel_lists(views);
                 views.add_folder.folder_input =
                     tui_input::Input::new(crate::display_path(&first.local_root));
@@ -1008,7 +1049,10 @@ pub(super) fn submit_add_folder(state: &mut AppState, views: &mut UiViews, ctx: 
             paused: false,
             created_at: now_unix(),
         };
-        let _ = ensure_channel_row(&ctx.ws, ch.channel_id, &ch.title, now_unix());
+        if let Err(err) = ensure_channel_row(&ctx.ws, ch.channel_id, &ch.title, now_unix()) {
+            views.add_folder.error = Some(format!("Couldn't save channel metadata: {err}"));
+            return;
+        }
         if let Err(err) = ctx.ws.create_binding(&binding) {
             views.add_folder.error = Some(err.to_string());
             return;

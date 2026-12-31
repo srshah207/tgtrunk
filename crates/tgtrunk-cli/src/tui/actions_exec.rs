@@ -87,7 +87,9 @@ pub async fn dispatch_action(
         Action::SetUpdateState(u) => state.update_state = *u,
         Action::UpdatePreferences(prefs) => {
             state.preferences = *prefs;
-            let _ = ctx.ws.save_ui_preferences(&state.preferences);
+            if let Err(err) = ctx.ws.save_ui_preferences(&state.preferences) {
+                warn_toast(state, views, format!("Couldn't save settings: {err}"));
+            }
             if let Some(c) = &ctx.coordinator {
                 let effective = if state.preferences.developer_mode {
                     tgtrunk_engine::clamp_parallel_transfers(state.preferences.parallel_transfers)
@@ -100,7 +102,9 @@ pub async fn dispatch_action(
         }
         Action::ResetAppearance => {
             state.reset_appearance_to_recommended();
-            let _ = ctx.ws.save_ui_preferences(&state.preferences);
+            if let Err(err) = ctx.ws.save_ui_preferences(&state.preferences) {
+                warn_toast(state, views, format!("Couldn't save appearance: {err}"));
+            }
             ctx.refresh_theme(state);
         }
         Action::TogglePauseBinding(id) => mutate_binding(id, state, ctx, |b| {
@@ -145,6 +149,9 @@ pub async fn dispatch_action(
                 } else {
                     c.resume_all_transfers();
                 }
+            } else {
+                warn_toast(state, views, "Telegram not connected yet");
+                return;
             }
             let msg = if pause_target {
                 "Paused all sync folders (stopping active transfers)"
@@ -177,8 +184,10 @@ pub async fn dispatch_action(
                         state
                             .record_notice(format!("Re-enabled {n} dismissed file(s)"), now_unix());
                     }
-                    Err(e) => state.record_warning(e.to_string(), now_unix()),
+                    Err(e) => warn_toast(state, views, e.to_string()),
                 }
+            } else {
+                warn_toast(state, views, "Telegram not connected yet");
             }
             ctx.schedule_reload();
         }
@@ -194,7 +203,7 @@ pub async fn dispatch_action(
             };
             match res {
                 Ok(()) => state.record_notice("Removed folder link", now_unix()),
-                Err(e) => state.record_warning(e.to_string(), now_unix()),
+                Err(e) => warn_toast(state, views, e.to_string()),
             }
             ctx.schedule_reload();
         }
@@ -207,11 +216,13 @@ pub async fn dispatch_action(
                 );
                 backend::spawn_sync_all_user(Arc::clone(c), ctx.msg_tx.clone());
             }
-            None => state.record_warning("Telegram not connected yet", now_unix()),
+            None => warn_toast(state, views, "Telegram not connected yet"),
         },
         Action::TriggerSyncBinding(id) => {
             if let Some(c) = &ctx.coordinator {
                 backend::spawn_sync_binding(Arc::clone(c), id, ctx.msg_tx.clone());
+            } else {
+                warn_toast(state, views, "Telegram not connected yet");
             }
         }
         Action::FetchNode {
@@ -220,11 +231,15 @@ pub async fn dispatch_action(
         } => {
             if let Some(c) = &ctx.coordinator {
                 backend::spawn_fetch_node(Arc::clone(c), binding_id, node_id, ctx.msg_tx.clone());
+            } else {
+                warn_toast(state, views, "Telegram not connected yet");
             }
         }
         Action::ConfirmBlockedDeletes(id) => {
             if let Some(c) = &ctx.coordinator {
                 backend::spawn_confirm_deletes(Arc::clone(c), id, ctx.msg_tx.clone());
+            } else {
+                warn_toast(state, views, "Telegram not connected yet");
             }
         }
         Action::EvictBindingLocalFiles(id) => {
@@ -232,7 +247,7 @@ pub async fn dispatch_action(
                 let active = active_transfer_paths_for(id, state);
                 backend::spawn_evict_binding(Arc::clone(c), id, active, ctx.msg_tx.clone());
             } else {
-                state.record_warning("Telegram not connected yet", now_unix());
+                warn_toast(state, views, "Telegram not connected yet");
             }
         }
         Action::EvictSingleFile {
@@ -261,7 +276,7 @@ pub async fn dispatch_action(
                     ctx.msg_tx.clone(),
                 );
             } else {
-                state.record_warning("Telegram not connected yet", now_unix());
+                warn_toast(state, views, "Telegram not connected yet");
             }
         }
         Action::EvictAllCloudOnly => {
@@ -276,6 +291,8 @@ pub async fn dispatch_action(
                     let active = active_transfer_paths_for(id, state);
                     backend::spawn_evict_binding(Arc::clone(c), id, active, ctx.msg_tx.clone());
                 }
+            } else {
+                warn_toast(state, views, "Telegram not connected yet");
             }
         }
         Action::SubmitAddFolder => submit_add_folder(state, views, ctx),
@@ -347,7 +364,19 @@ pub async fn dispatch_action(
                     cur.sync_mode = update.sync_mode;
                     cur.delete_policy = update.delete_policy;
                     cur.remote_prefix = update.remote_prefix;
-                    let _ = ctx.ws.update_binding(&cur);
+                    if let Err(err) = ctx.ws.update_binding(&cur) {
+                        warn_toast(
+                            state,
+                            views,
+                            format!("Couldn't update sync settings: {err}"),
+                        );
+                        ctx.schedule_reload();
+                        views.workspace.sync_settings = None;
+                        views
+                            .workspace
+                            .set_overlay(super::workspace::WorkspaceOverlay::None);
+                        return;
+                    }
                 }
                 views.workspace.toasts.push(
                     format!("Updated sync settings for \"{leaf}\""),
@@ -475,12 +504,15 @@ pub async fn dispatch_action(
             let id = state.transfers.issues.get(idx).map(|x| x.id.clone());
             if let Some(id) = id
                 && let Some(bid) = state.transfers.retry_issue(&id)
-                && let Some(c) = &ctx.coordinator
             {
-                if let Some(rel) = transfer_rel_path(&id) {
-                    c.clear_session_skip(bid, &rel);
+                if let Some(c) = &ctx.coordinator {
+                    if let Some(rel) = transfer_rel_path(&id) {
+                        c.clear_session_skip(bid, &rel);
+                    }
+                    backend::spawn_sync_binding(Arc::clone(c), bid, ctx.msg_tx.clone());
+                } else {
+                    warn_toast(state, views, "Telegram not connected yet");
                 }
-                backend::spawn_sync_binding(Arc::clone(c), bid, ctx.msg_tx.clone());
             }
         }
         Action::TransferClearDone => {
@@ -651,6 +683,16 @@ fn active_transfer_paths_for(
                 .and_then(|(_, rel)| tgtrunk_model::RelPath::parse(rel).ok())
         })
         .collect()
+}
+
+fn warn_toast(state: &mut AppState, views: &mut UiViews, msg: impl Into<String>) {
+    let text = msg.into();
+    views.workspace.toasts.push(
+        text.clone(),
+        super::toast::ToastTone::Warn,
+        std::time::Instant::now(),
+    );
+    state.record_warning(text, now_unix());
 }
 
 fn mutate_binding(

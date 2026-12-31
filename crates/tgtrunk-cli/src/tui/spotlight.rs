@@ -185,6 +185,7 @@ pub fn render(
     selected: usize,
     hit_map: &mut SpotlightHits,
     close_hovered: bool,
+    now_unix: i64,
     t: &ThemeTokens,
 ) {
     hit_map.rows.clear();
@@ -328,7 +329,7 @@ pub fn render(
         }
         if let Some(ts) = sel.modified_unix {
             meta.push(Line::styled(
-                format!("Modified: {}", format_relative_age(ts + 3 * 86_400, ts)),
+                format!("Modified: {}", format_relative_age(now_unix, ts)),
                 Style::default().fg(t.muted).bg(t.sheet_bg),
             ));
         }

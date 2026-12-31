@@ -53,7 +53,14 @@ pub fn apply_runtime_msg(
                 channel_id: channel.id,
                 title: channel.title.clone(),
             });
-            let _ = ensure_channel_row(&ctx.ws, channel.id, &channel.title, now_unix());
+            if let Err(err) = ensure_channel_row(&ctx.ws, channel.id, &channel.title, now_unix()) {
+                let msg = format!("Couldn't save channel metadata: {err}");
+                views
+                    .workspace
+                    .toasts
+                    .push(msg.clone(), ToastTone::Warn, Instant::now());
+                state.record_warning(msg, now_unix());
+            }
             ctx.sync_channel_lists(views);
             // Auto-select newly created channel inside elevated Add Sync Folder sheet.
             views.workspace.add_sync.creating_channel = false;

@@ -10,7 +10,7 @@ use super::actions::Action;
 use super::home_hitmap::HomeHitTarget;
 use super::state::{AppState, FileRow, FileStatusKind, SettingsCategory};
 use super::workspace::{WorkspaceOverlay, WorkspaceScope, WorkspaceState};
-use super::workspace_overlays::CONTEXT_MENU_ITEMS;
+use super::workspace_overlays::context_menu_items;
 
 pub fn handle_key(key: KeyEvent, state: &AppState, ws: &mut WorkspaceState) -> Option<Action> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -61,6 +61,11 @@ pub fn handle_key(key: KeyEvent, state: &AppState, ws: &mut WorkspaceState) -> O
             let rows = ws.filtered_files(state);
             rows.get(ws.selected_row)
                 .map(|r| Action::RevealExternal(full_row_path(r)))
+        }
+        KeyCode::Char('c') if ctrl => {
+            let rows = ws.filtered_files(state);
+            rows.get(ws.selected_row)
+                .map(|r| Action::CopyPath(full_row_path(r)))
         }
         KeyCode::Down | KeyCode::Char('j') if !ctrl => {
             let len = ws.filtered_files(state).len();
@@ -315,7 +320,12 @@ fn handle_context_menu_key(
     state: &AppState,
     ws: &mut WorkspaceState,
 ) -> Option<Action> {
-    let n = CONTEXT_MENU_ITEMS.len();
+    let is_folder = ws.menu_target_binding.is_some() && ws.menu_target_row.is_none();
+    let items = context_menu_items(is_folder);
+    let n = items.len();
+    if n == 0 {
+        return None;
+    }
     match key.code {
         KeyCode::Esc => {
             ws.overlay = WorkspaceOverlay::None;
@@ -330,9 +340,9 @@ fn handle_context_menu_key(
             None
         }
         KeyCode::Enter => {
-            let idx = ws.menu_idx;
+            let action_id = items.get(ws.menu_idx).map_or(items[0].0, |x| x.0);
             ws.overlay = WorkspaceOverlay::None;
-            execute_context_item(idx, state, ws)
+            execute_context_item(action_id, state, ws)
         }
         _ => None,
     }
@@ -347,7 +357,19 @@ fn execute_context_item(idx: usize, state: &AppState, ws: &mut WorkspaceState) -
     let bid = ws.menu_target_binding.or_else(|| row.map(|r| r.binding_id));
     match idx {
         0 => Some(Action::OpenQuickLook),
-        1 => row.map(open_or_fetch_row),
+        1 => {
+            if let Some(r) = row {
+                Some(open_or_fetch_row(r))
+            } else {
+                let target_bid = bid?;
+                let b = state
+                    .bindings
+                    .iter()
+                    .find(|b| b.binding.binding_id == target_bid)?;
+                crate::binding_open_target(b.binding.local_root.as_deref())
+                    .map(Action::OpenExternal)
+            }
+        }
         2 => row.map(|r| Action::RevealExternal(full_row_path(r))),
         3 => bid
             .map(Action::TriggerSyncBinding)

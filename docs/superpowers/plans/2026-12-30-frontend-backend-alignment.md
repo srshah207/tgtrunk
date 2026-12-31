@@ -74,7 +74,7 @@ TARGET (single owner)
   - Make `mapping_conflict.rs:249-258` `remote_prefixes_overlap` case-insensitive to match `namespace.rs:274-284`.
   - Enforce `mount_root` (`~/TgTrunk`) overlap check in TUI and stop passing `"TgTrunk mount"` to `open_external`.
   - Route `OnboardingIntent::Finish` and legacy `AddFolder` through `add_binding_with_promotion` (`dispatch.rs:647,1010`), fix partial-commit reload, preserve `local_dismissed` selectively on `OnDemand -> Mirror` (`coordinator.rs:783-795`), surface `EvictionSummary` and re-sync on `remote_prefix` change (`backend_tasks.rs:171-190`), and wire `.with_snapshot_index(...)` (`tui/backend.rs:111-118`).
-- [ ] **2.5 Fix Spotlight, shortcuts & silent no-ops** (~1 hr)
+- [x] **2.5 Fix Spotlight, shortcuts & silent no-ops** — done (**Phase 2 complete — 5/5**).
   - Use real modified timestamps (`spotlight.rs:314`) and map Spotlight selection through `ws.filtered_files(state)` (`dispatch.rs:289`).
   - Resolve `Ctrl+C` (`Copy Path` vs quit, `mod.rs:379`), use `os_file_manager_name()` instead of hardcoded `"Reveal in Explorer"` (`workspace_overlays.rs:23`), fix `Ctrl+T` / `Space` / help legend drift, and hide folder-card-incompatible context menu items.
   - Surface error toasts instead of silently ignoring `ctx.coordinator == None` (`actions_exec.rs:146-160,197-216,260-272,479-486`) and swallowed `save_ui_preferences` / `update_binding` / `ensure_channel_row` errors.

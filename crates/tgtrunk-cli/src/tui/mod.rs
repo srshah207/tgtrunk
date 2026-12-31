@@ -302,8 +302,10 @@ pub async fn run_tui_live(
     {
         *previous_version = None;
     }
-    if mark_version_seen(&mut prefs, current_version) {
-        let _ = ws.save_ui_preferences(&prefs);
+    if mark_version_seen(&mut prefs, current_version)
+        && let Err(err) = ws.save_ui_preferences(&prefs)
+    {
+        tracing::warn!(error = %err, "failed to persist seen app version");
     }
     let (msg_tx, mut msg_rx) = mpsc::channel::<RuntimeMsg>(RUNTIME_MSG_CAPACITY);
     let mut state = AppState {
@@ -400,7 +402,10 @@ pub async fn run_tui_live(
                         && k.kind == KeyEventKind::Press
                         && k.modifiers.contains(KeyModifiers::CONTROL)
                     {
-                        if k.code == KeyCode::Char('c') {
+                        if k.code == KeyCode::Char('q') {
+                            break;
+                        }
+                        if k.code == KeyCode::Char('c') && state.screen != ActiveScreen::Files {
                             break;
                         }
                         // Universal repaint escape hatch if an external tool disturbed the screen.
