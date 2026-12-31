@@ -46,10 +46,10 @@ TARGET (single owner)
 - [x] **1.3 Fix `flush_metadata_and_superseded` clobber race & `replay_lock` gaps** — done.
   - In `crates/tgtrunk-engine/src/engine.rs:2975-3004` and `crates/tgtrunk-store/src/workspace_store.rs:735-760`, clear `channel_pending_meta` / `meta_unsent` only if `version_vector()` still matches the uploaded delta.
   - Hold `session.runtime.replay_lock` around `session.meta` and `channel_pending_meta` mutations in `add_binding_with_promotion` and prefix rename (`crates/tgtrunk-engine/src/coordinator.rs:638-660,741-764`).
-- [ ] **1.4 Fix pause permit deadlock, resume starvation & partial upload wipe** (~1.5–2 hrs)
-  - Release `ready_permit` / `_upload_permit` / `acquire_priority()` before `wait_if_paused` (`crates/tgtrunk-engine/src/engine.rs:2216-2222,2281-2322,2565-2571`).
-  - Prevent sibling `resume_guards` from starving `acquire_priority()` (`crates/tgtrunk-engine/src/concurrency.rs:146-163`).
-  - Stop `pause_transfer` from deleting partial TDLib upload messages (`crates/tgtrunk-engine/src/engine.rs:2368-2375`, `crates/tgtrunk-transport-tdlib/src/client.rs:1089-1097`).
+- [x] **1.4 Fix pause permit deadlock, resume starvation & partial upload decision** — done.
+  - Released `ready_permit` / `resume_guard` / `_upload_permit` / download `_permit` before `wait_if_paused` (`crates/tgtrunk-engine/src/engine.rs`).
+  - Prevented sibling `resume_guards` from starving `acquire_priority()` (`crates/tgtrunk-engine/src/concurrency.rs`).
+  - Kept `delete_messages` on Pause (user choice Option 1: TDLib `sendMessage`/`uploadFile` lack native mid-send byte-range pause, so deleting stops bandwidth cleanly; UI copy will note restart-on-resume in Phase 2/4).
 - [ ] **1.5 Fix `SignOut` leak, hidden mount-only rows & eviction mode guard** (~1 hr)
   - Disconnect `rt.live_mount` (not `self.mount_provider`) and tie `wb_cancel` to `watch_cancel` in `crates/tgtrunk-daemon/src/backend.rs:878,1933-1949`.
   - Include mount-only bindings (`local_root IS NULL`) in `list_statuses` / `coordinator_or_store_statuses` (`crates/tgtrunk-store/src/workspace_store.rs:494-508`, `crates/tgtrunk-engine/src/coordinator.rs:353-354`, `crates/tgtrunk-daemon/src/backend.rs:1158-1194`).

@@ -3562,3 +3562,370 @@ async fn flush_delta_keeps_pending_meta_when_newer_mutation_arrives_mid_upload()
 async fn flush_initial_snapshot_keeps_pending_meta_when_newer_mutation_arrives_mid_upload() {
     run_mid_upload_pending_meta_race(true).await;
 }
+
+struct PauseFirstTransferTransport {
+    inner: FakeTransport,
+    hold_upload: bool,
+    hold_download: bool,
+    armed: std::sync::atomic::AtomicBool,
+    first_rel: std::sync::Mutex<Option<String>>,
+    first_entered: tokio::sync::Notify,
+    second_entered: tokio::sync::Notify,
+    download_paths: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
+
+impl PauseFirstTransferTransport {
+    fn new(inner: FakeTransport, hold_upload: bool, hold_download: bool) -> Self {
+        Self {
+            inner,
+            hold_upload,
+            hold_download,
+            armed: std::sync::atomic::AtomicBool::new(true),
+            first_rel: std::sync::Mutex::new(None),
+            first_entered: tokio::sync::Notify::new(),
+            second_entered: tokio::sync::Notify::new(),
+            download_paths: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn take_first_rel(&self) -> String {
+        self.first_rel
+            .lock()
+            .expect("first_rel")
+            .clone()
+            .expect("first transfer must have entered")
+    }
+}
+
+#[async_trait::async_trait]
+impl Transport for PauseFirstTransferTransport {
+    async fn auth_login(&self) -> Result<(), TgTrunkError> {
+        self.inner.auth_login().await
+    }
+    async fn create_private_channel(
+        &self,
+        title: &str,
+    ) -> Result<tgtrunk_model::ChannelSummary, TgTrunkError> {
+        self.inner.create_private_channel(title).await
+    }
+    async fn list_channels(&self) -> Result<Vec<tgtrunk_model::ChannelSummary>, TgTrunkError> {
+        self.inner.list_channels().await
+    }
+    async fn get_pinned_message(
+        &self,
+        channel_id: tgtrunk_model::ChannelId,
+    ) -> Result<Option<tgtrunk_model::RemoteMessage>, TgTrunkError> {
+        self.inner.get_pinned_message(channel_id).await
+    }
+    async fn list_messages_after(
+        &self,
+        channel_id: tgtrunk_model::ChannelId,
+        after_msg_id: tgtrunk_model::MessageId,
+    ) -> Result<Vec<tgtrunk_model::RemoteMessage>, TgTrunkError> {
+        self.inner
+            .list_messages_after(channel_id, after_msg_id)
+            .await
+    }
+    async fn upload_document(
+        &self,
+        channel_id: tgtrunk_model::ChannelId,
+        local_path: &Path,
+        file_name: &str,
+        caption: &str,
+        progress: Option<mpsc::Sender<tgtrunk_model::TransferProgress>>,
+    ) -> Result<tgtrunk_model::RemoteMessage, TgTrunkError> {
+        self.inner
+            .upload_document(channel_id, local_path, file_name, caption, progress)
+            .await
+    }
+    async fn upload_document_cancellable(
+        &self,
+        channel_id: tgtrunk_model::ChannelId,
+        local_path: &Path,
+        file_name: &str,
+        caption: &str,
+        progress: Option<mpsc::Sender<tgtrunk_model::TransferProgress>>,
+        mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<tgtrunk_model::RemoteMessage, TgTrunkError> {
+        if self.hold_upload {
+            if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                *self.first_rel.lock().expect("first_rel") = Some(file_name.to_owned());
+                self.first_entered.notify_waiters();
+                if let Some(ref mut rx) = cancel {
+                    while !*rx.borrow_and_update() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    return Err(TgTrunkError::Cancelled);
+                }
+            } else if self.first_rel.lock().expect("first_rel").as_deref() != Some(file_name) {
+                self.second_entered.notify_waiters();
+            }
+        }
+        self.inner
+            .upload_document(channel_id, local_path, file_name, caption, progress)
+            .await
+    }
+    async fn upload_bytes(
+        &self,
+        channel_id: tgtrunk_model::ChannelId,
+        bytes: &[u8],
+        file_name: &str,
+        caption: &str,
+    ) -> Result<tgtrunk_model::RemoteMessage, TgTrunkError> {
+        self.inner
+            .upload_bytes(channel_id, bytes, file_name, caption)
+            .await
+    }
+    async fn edit_message_media_bytes(
+        &self,
+        channel_id: tgtrunk_model::ChannelId,
+        msg_id: tgtrunk_model::MessageId,
+        bytes: &[u8],
+        file_name: &str,
+        caption: &str,
+    ) -> Result<tgtrunk_model::RemoteMessage, TgTrunkError> {
+        self.inner
+            .edit_message_media_bytes(channel_id, msg_id, bytes, file_name, caption)
+            .await
+    }
+    async fn download_to_staging(
+        &self,
+        remote_file_id: &str,
+        file_id: Option<i32>,
+        progress: Option<mpsc::Sender<tgtrunk_model::TransferProgress>>,
+    ) -> Result<PathBuf, TgTrunkError> {
+        self.inner
+            .download_to_staging(remote_file_id, file_id, progress)
+            .await
+    }
+    async fn download_to_staging_cancellable(
+        &self,
+        remote_file_id: &str,
+        file_id: Option<i32>,
+        progress: Option<mpsc::Sender<tgtrunk_model::TransferProgress>>,
+        mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<PathBuf, TgTrunkError> {
+        if self.hold_download {
+            let label = self
+                .download_paths
+                .lock()
+                .expect("download_paths")
+                .get(remote_file_id)
+                .cloned();
+            if let Some(name) = label {
+                if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    *self.first_rel.lock().expect("first_rel") = Some(name);
+                    self.first_entered.notify_waiters();
+                    if let Some(ref mut rx) = cancel {
+                        while !*rx.borrow_and_update() {
+                            if rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                        return Err(TgTrunkError::Cancelled);
+                    }
+                } else if self.first_rel.lock().expect("first_rel").as_deref()
+                    != Some(name.as_str())
+                {
+                    self.second_entered.notify_waiters();
+                }
+            }
+        }
+        self.inner
+            .download_to_staging(remote_file_id, file_id, progress)
+            .await
+    }
+    async fn remove_staged_file(&self, staged_path: &Path) -> Result<(), TgTrunkError> {
+        self.inner.remove_staged_file(staged_path).await
+    }
+    async fn delete_messages(
+        &self,
+        channel_id: tgtrunk_model::ChannelId,
+        msg_ids: &[tgtrunk_model::MessageId],
+    ) -> Result<(), TgTrunkError> {
+        self.inner.delete_messages(channel_id, msg_ids).await
+    }
+    async fn pin_message(
+        &self,
+        channel_id: tgtrunk_model::ChannelId,
+        msg_id: tgtrunk_model::MessageId,
+    ) -> Result<(), TgTrunkError> {
+        self.inner.pin_message(channel_id, msg_id).await
+    }
+    async fn is_premium(&self) -> Result<bool, TgTrunkError> {
+        self.inner.is_premium().await
+    }
+    async fn account_info(&self) -> Result<tgtrunk_model::AccountInfo, TgTrunkError> {
+        self.inner.account_info().await
+    }
+    async fn log_out(&self) -> Result<(), TgTrunkError> {
+        self.inner.log_out().await
+    }
+    fn subscribe_updates(&self) -> tokio::sync::broadcast::Receiver<RemoteUpdate> {
+        self.inner.subscribe_updates()
+    }
+}
+
+#[tokio::test]
+async fn paused_upload_releases_slot_so_sibling_upload_completes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let clock = Arc::new(FakeClock::new(1_766_830_000));
+    let transport = Arc::new(PauseFirstTransferTransport::new(
+        FakeTransport::new((*clock).clone()),
+        true,
+        false,
+    ));
+    let ch = transport
+        .create_private_channel("PauseUploadSlot")
+        .await
+        .expect("ch");
+    let root = TempDir::new().expect("root");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let next_peer = Arc::new(AtomicUsize::new(990));
+    let mut cfg = fast_config();
+    cfg.max_concurrent_uploads = 1;
+    let coord = Arc::new(MultiBindingCoordinator::new(
+        Arc::clone(&transport),
+        store,
+        clock,
+        local_fs_for,
+        move || {
+            let p = next_peer.fetch_add(1, Ordering::SeqCst) as u64;
+            Ok(Arc::new(LoroMetadataStore::new(p)?) as Arc<dyn MetadataStore>)
+        },
+        cfg,
+    ));
+    let binding = coord
+        .add_binding(
+            root.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Docs")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add");
+    write_file(root.path(), "a.txt", b"alpha");
+    write_file(root.path(), "b.txt", b"beta");
+
+    let c_task = Arc::clone(&coord);
+    let task = tokio::spawn(async move { c_task.sync_binding(binding.binding_id).await });
+    tokio::time::timeout(Duration::from_secs(2), transport.first_entered.notified())
+        .await
+        .expect("first upload entered");
+    let paused_file = transport.take_first_rel();
+    coord.pause_transfer(binding.binding_id, &rel(&paused_file));
+
+    tokio::time::timeout(Duration::from_secs(2), transport.second_entered.notified())
+        .await
+        .expect("sibling upload must acquire slot while first upload is paused");
+
+    coord.resume_transfer(binding.binding_id, &rel(&paused_file));
+    let summary = task.await.expect("join").expect("sync ok");
+    assert_eq!(summary.uploaded, 2);
+}
+
+#[tokio::test]
+async fn paused_download_releases_slot_so_sibling_download_completes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let clock = Arc::new(FakeClock::new(1_766_831_000));
+    let transport = Arc::new(PauseFirstTransferTransport::new(
+        FakeTransport::new((*clock).clone()),
+        false,
+        true,
+    ));
+    let ch = transport
+        .create_private_channel("PauseDownloadSlot")
+        .await
+        .expect("ch");
+    let seed_root = TempDir::new().expect("seed_root");
+    let peer_root = TempDir::new().expect("peer_root");
+    let store_seed = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db seed"));
+    let seed_coord = Arc::new(MultiBindingCoordinator::new(
+        Arc::clone(&transport),
+        store_seed,
+        Arc::clone(&clock),
+        local_fs_for,
+        || Ok(Arc::new(LoroMetadataStore::new(1010)?) as Arc<dyn MetadataStore>),
+        fast_config(),
+    ));
+    let b_seed = seed_coord
+        .add_binding(
+            seed_root.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Docs")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add seed");
+    write_file(seed_root.path(), "a.txt", b"alpha");
+    write_file(seed_root.path(), "b.txt", b"beta");
+    seed_coord
+        .sync_binding(b_seed.binding_id)
+        .await
+        .expect("seed sync");
+
+    // Record remote_file_id -> file_name so download gate knows which file entered.
+    for msg in transport
+        .list_messages_after(ch.id, tgtrunk_model::MessageId::new(0))
+        .await
+        .expect("list msgs")
+    {
+        if let (Some(fid), Some(name)) = (msg.remote_file_id, msg.file_name)
+            && (name == "a.txt" || name == "b.txt")
+        {
+            transport
+                .download_paths
+                .lock()
+                .expect("map")
+                .insert(fid, name);
+        }
+    }
+
+    let store_peer = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db peer"));
+    let next_peer = Arc::new(AtomicUsize::new(1020));
+    let mut cfg = fast_config();
+    cfg.max_concurrent_uploads = 1;
+    let peer_coord = Arc::new(MultiBindingCoordinator::new(
+        Arc::clone(&transport),
+        store_peer,
+        clock,
+        local_fs_for,
+        move || {
+            let p = next_peer.fetch_add(1, Ordering::SeqCst) as u64;
+            Ok(Arc::new(LoroMetadataStore::new(p)?) as Arc<dyn MetadataStore>)
+        },
+        cfg,
+    ));
+    let b_peer = peer_coord
+        .add_binding(
+            peer_root.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Docs")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add peer");
+
+    let c_task = Arc::clone(&peer_coord);
+    let task = tokio::spawn(async move { c_task.sync_binding(b_peer.binding_id).await });
+    tokio::time::timeout(Duration::from_secs(2), transport.first_entered.notified())
+        .await
+        .expect("first download entered");
+    let paused_file = transport.take_first_rel();
+    peer_coord.pause_transfer(b_peer.binding_id, &rel(&paused_file));
+
+    tokio::time::timeout(Duration::from_secs(2), transport.second_entered.notified())
+        .await
+        .expect("sibling download must acquire slot while first download is paused");
+
+    peer_coord.resume_transfer(b_peer.binding_id, &rel(&paused_file));
+    let summary = task.await.expect("join").expect("peer sync ok");
+    assert_eq!(summary.downloaded, 2);
+}

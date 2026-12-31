@@ -1089,6 +1089,7 @@ impl TdlibTransport {
             res = rx => res.unwrap_or_else(|_| Err(TgTrunkError::Transport(RECEIVE_LOOP_CLOSED_MSG.to_owned()))),
             () = wait_for_abort_signal(cancel.as_mut()) => {
                 drop(poll_guard);
+                // Delete pending sendMessage because TDLib lacks native mid-send pause/resume; skipping leaks bandwidth.
                 tracing::info!(message_id, "aborting TDLib pending upload on user request");
                 if let Err(err) = self.delete_messages(channel_id, &[MessageId::new(message_id)]).await {
                     tracing::warn!(message_id, error = %err, "failed to delete aborted TDLib pending upload");

@@ -149,8 +149,8 @@ impl TransferConcurrencyLimiter {
             notified.as_mut().enable();
             if let Ok(mut state) = self.state.lock() {
                 let limit = self.limit();
-                let reserved_slots = state.reserved.len().min(limit);
-                if state.active + reserved_slots < limit {
+                // Priority waiters ignore sibling resume reservations so downloads never starve.
+                if state.active < limit {
                     state.priority_waiters = state.priority_waiters.saturating_sub(1);
                     state.active += 1;
                     // Disarm before releasing `state` so `Drop` never re-locks on the same thread.
@@ -324,5 +324,17 @@ mod tests {
         prio.await.expect("prio");
         normal.await.expect("normal");
         assert_eq!(*order.lock().expect("lock"), vec!["download", "upload"]);
+    }
+
+    #[tokio::test]
+    async fn priority_acquire_is_not_starved_by_resume_reservations() {
+        let limiter = Arc::new(TransferConcurrencyLimiter::new(2));
+        let _res_a = limiter.reserve_resumed("resumed-a");
+        let _res_b = limiter.reserve_resumed("resumed-b");
+
+        // Zero active transfers: priority download must not block behind sibling reservations.
+        let _permit = tokio::time::timeout(Duration::from_millis(100), limiter.acquire_priority())
+            .await
+            .expect("priority acquire must not starve behind resume reservations");
     }
 }

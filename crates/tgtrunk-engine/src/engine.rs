@@ -2233,20 +2233,23 @@ where
         device_id: DeviceId,
         item: &mut PendingUpload,
         path_key: String,
-        resume_guard: Option<ResumeReservationGuard>,
+        mut resume_guard: Option<ResumeReservationGuard>,
         cmd_rx: &mut watch::Receiver<TransferCommand>,
     ) -> PipelineOutcome {
-        let ready_permit = if item.is_resumed {
-            None
-        } else {
-            Some(self.pipeline.ready.acquire().await)
-        };
+        if *cmd_rx.borrow() == TransferCommand::Pause {
+            drop(resume_guard.take());
+        }
         if wait_if_paused(cmd_rx).await == TransferCommand::Cancel {
             self.mark_session_skipped(&item.rel_path, item.size, item.mtime);
             return PipelineOutcome::Cancelled {
                 rel_path: item.rel_path.clone(),
             };
         }
+        let mut ready_permit = if item.is_resumed {
+            None
+        } else {
+            Some(self.pipeline.ready.acquire().await)
+        };
 
         // Stage 1: Hash only when not already resuming a TDLib upload or pre-hashed edit.
         if item.sha256.is_none() {
@@ -2305,16 +2308,7 @@ where
             );
         }
 
-        // Stage 2: Acquire upload slot, then release ready_permit so Stage 1 can hash the next file.
-        let _upload_permit = self
-            .pipeline
-            .upload
-            .acquire_for_key(resume_guard.as_ref().map(|_| path_key.as_str()))
-            .await;
-        drop(resume_guard);
-        drop(ready_permit);
-        let _transfer_guard = ActiveTransferGuard::enter(&self.active_transfers);
-
+        // Stage 2: Acquire upload slot inside the loop so paused transfers never hog slots.
         let file_name = file_name_of(&item.rel_path);
         let caption_path = match self.remote_prefix.apply(&item.rel_path) {
             Ok(p) => p,
@@ -2343,12 +2337,24 @@ where
         };
 
         loop {
+            if *cmd_rx.borrow() == TransferCommand::Pause {
+                drop(resume_guard.take());
+                drop(ready_permit.take());
+            }
             if wait_if_paused(cmd_rx).await == TransferCommand::Cancel {
                 self.mark_session_skipped(&item.rel_path, item.size, item.mtime);
                 return PipelineOutcome::Cancelled {
                     rel_path: item.rel_path.clone(),
                 };
             }
+            let _upload_permit = self
+                .pipeline
+                .upload
+                .acquire_for_key(resume_guard.as_ref().map(|_| path_key.as_str()))
+                .await;
+            drop(resume_guard.take());
+            drop(ready_permit.take());
+            let _transfer_guard = ActiveTransferGuard::enter(&self.active_transfers);
             let (abort_tx, abort_rx) = watch::channel(false);
             self.replace_abort_tx(&item.rel_path, abort_tx);
             let caption = reuse_caption.clone().unwrap_or_else(|| {
@@ -2590,14 +2596,13 @@ where
                 direction: TransferDirection::Download,
             },
         );
-        // Downloads take priority on the next free transfer slot without starving active uploads.
-        let _permit = self.pipeline.upload.acquire_priority().await;
-        let _transfer_guard = ActiveTransferGuard::enter(&self.active_transfers);
-
+        // Acquire priority slot inside the loop so paused downloads release the lane immediately.
         loop {
             if wait_if_paused(cmd_rx).await == TransferCommand::Cancel {
                 return Err(TgTrunkError::Cancelled);
             }
+            let _permit = self.pipeline.upload.acquire_priority().await;
+            let _transfer_guard = ActiveTransferGuard::enter(&self.active_transfers);
             let (abort_tx, abort_rx) = watch::channel(false);
             self.replace_abort_tx(rel_path, abort_tx);
             tracing::info!(
