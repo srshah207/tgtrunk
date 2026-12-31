@@ -7,12 +7,7 @@ use tgtrunk_model::{
     DeletePolicy, DeviceId, FileEntry, MessageId, NodeId, RelPath, Sha256Hex, SyncMode,
     TreeSnapshot,
 };
-
-/// Exact Telegram `MTProto` standard single-file upload limit (`4,000 * 512 KiB = 2,000 MiB`).
-pub const MAX_FILE_BYTES_FREE: u64 = 2_000 * 1024 * 1024;
-
-/// Exact Telegram `MTProto` Premium single-file upload limit (`8,000 * 512 KiB = 4,000 MiB`).
-pub const MAX_FILE_BYTES_PREMIUM: u64 = 4_000 * 1024 * 1024;
+pub use tgtrunk_model::{MAX_FILE_BYTES_FREE, MAX_FILE_BYTES_PREMIUM};
 
 /// Local file observation passed into the pure planner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,11 +136,7 @@ pub fn plan_sync(
     synced: &[FileEntry],
     opts: &PlanOptions,
 ) -> SyncPlan {
-    let size_limit = if opts.is_premium {
-        MAX_FILE_BYTES_PREMIUM
-    } else {
-        MAX_FILE_BYTES_FREE
-    };
+    let size_limit = tgtrunk_model::max_file_bytes(opts.is_premium);
     let mut plan = SyncPlan::default();
 
     let suppressed_prefixes = plan_dirs(local, remote, opts.mode, &mut plan);

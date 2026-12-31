@@ -74,7 +74,7 @@ fn sheet_lines<'a>(ui: &'a AddFolderState, t: &ThemeTokens, w: u16) -> (Vec<Line
         "None (root)",
     );
     let on_demand = ui.sync_mode == SyncMode::OnDemand;
-    let sync_v = truncate_text(if on_demand { "Browse only" } else { "Two-way" }, vw);
+    let sync_v = truncate_text(super::policy_labels::storage_mode_pill(ui.sync_mode), vw);
     let del_s = super::policy_labels::delete_policy_pill(ui.delete_policy);
     let rows = [
         ("Computer folder", dir_v, FIELDS[0]),

@@ -8,14 +8,13 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use tgtrunk_fs::{EchoGuard, LocalFs};
-use tgtrunk_model::{BindingId, BindingStatus, FileEntry, FileSystem, NodeId, RelPath, SyncMode};
+use tgtrunk_model::{
+    BindingId, BindingStatus, FileEntry, FileSystem, MAX_FILE_BYTES_FREE, NodeId, RelPath, SyncMode,
+};
 
 use super::os_path::HostOs;
 use super::state::{FileRow, FileStatusKind};
 use super::transfers::{ActiveTransfer, TransferPhase};
-
-/// Free-tier per-file upload cap matching `tgtrunk_sync::MAX_FILE_BYTES_FREE`.
-pub const FREE_UPLOAD_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalFileMeta {
@@ -134,7 +133,7 @@ pub fn merge_binding_files(
                 local_root.clone(),
                 Some("OS filename rule".to_owned()),
             ),
-            (Some((_, lmeta)), None, None) if lmeta.size > FREE_UPLOAD_LIMIT_BYTES => (
+            (Some((_, lmeta)), None, None) if lmeta.size > MAX_FILE_BYTES_FREE => (
                 FileStatusKind::Skipped,
                 local_root.clone(),
                 Some("Exceeds 2 GB limit".to_owned()),
@@ -290,7 +289,7 @@ impl WorkspaceFileIndex {
                     FileStatusKind::Synced => {
                         st.synced_items += 1;
                         if r.msg_id.is_some()
-                            && r.size <= FREE_UPLOAD_LIMIT_BYTES
+                            && r.size <= MAX_FILE_BYTES_FREE
                             && !r.local_root.as_os_str().is_empty()
                         {
                             st.evictable_items += 1;

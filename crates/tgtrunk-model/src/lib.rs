@@ -4,6 +4,7 @@ pub mod caption;
 pub mod daemon_types;
 pub mod error;
 pub mod mount_types;
+pub mod policy_labels;
 pub mod ports;
 pub mod types;
 
@@ -27,9 +28,9 @@ pub use ports::{
 pub use types::{
     AccountInfo, AppState, BindingEvent, BindingId, BindingStatus, BindingUpdate, ChannelId,
     ChannelRecord, ChannelSummary, DeletePolicy, DeviceId, DirEntry, DryRunPreview,
-    EvictionSummary, FileEntry, LocalScanEntry, MessageId, NodeId, NodeKind, PendingUploadInfo,
-    QueueJob, QueueJobId, QueueJobKind, QueuedTransferItem, RelPath, RemoteMessage, RemoteUpdate,
-    ScanResult, Sha256Hex, SyncBinding, SyncEvent, SyncMode, SyncSide, ThemeAccent, ThemeBase,
-    TransferDirection, TransferProgress, TreeSnapshot, UiCorners, UiDensity, UiPreferences,
-    strip_verbatim_prefix,
+    EvictionSummary, FileEntry, LocalScanEntry, MAX_FILE_BYTES_FREE, MAX_FILE_BYTES_PREMIUM,
+    MessageId, NodeId, NodeKind, PendingUploadInfo, QueueJob, QueueJobId, QueueJobKind,
+    QueuedTransferItem, RelPath, RemoteMessage, RemoteUpdate, ScanResult, Sha256Hex, SyncBinding,
+    SyncEvent, SyncMode, SyncSide, ThemeAccent, ThemeBase, TransferDirection, TransferProgress,
+    TreeSnapshot, UiCorners, UiDensity, UiPreferences, max_file_bytes, strip_verbatim_prefix,
 };

@@ -10,6 +10,21 @@ use uuid::Uuid;
 
 use crate::error::TgTrunkError;
 
+/// Exact Telegram `MTProto` standard single-file upload limit (`4,000 * 512 KiB = 2,000 MiB`).
+pub const MAX_FILE_BYTES_FREE: u64 = 2_000 * 1024 * 1024;
+
+/// Exact Telegram `MTProto` Premium single-file upload limit (`8,000 * 512 KiB = 4,000 MiB`).
+pub const MAX_FILE_BYTES_PREMIUM: u64 = 4_000 * 1024 * 1024;
+
+/// Returns the active Telegram per-file upload limit for the account tier.
+pub const fn max_file_bytes(is_premium: bool) -> u64 {
+    if is_premium {
+        MAX_FILE_BYTES_PREMIUM
+    } else {
+        MAX_FILE_BYTES_FREE
+    }
+}
+
 /// Strips Windows verbatim (`\\?\`, `\\?\UNC\`) prefixes for path matching and UI display.
 #[cfg(target_os = "windows")]
 pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {

@@ -912,7 +912,7 @@ fn render_inspector_pane(
             Style::default().fg(t.sub),
         ));
         let local_copy = if r.status == FileStatusKind::Cloud {
-            "Cloud only"
+            super::policy_labels::storage_mode_pill(tgtrunk_model::SyncMode::OnDemand)
         } else {
             "On this device"
         };

@@ -19,9 +19,7 @@ use tgtrunk_model::{
 };
 
 use super::actions::Action;
-use super::file_index::{
-    FREE_UPLOAD_LIMIT_BYTES, LocalFileMeta, merge_binding_files, scan_local_folder_meta,
-};
+use super::file_index::{LocalFileMeta, merge_binding_files, scan_local_folder_meta};
 use super::home_hitmap::HomeHitTarget;
 use super::onboarding_port::RenderClock;
 use super::os_path::HostOs;
@@ -98,7 +96,7 @@ fn merged_file_index_shows_unsynced_local_files_immediately_instead_of_zero() {
     local.push((
         RelPath::parse("huge.zip").unwrap(),
         LocalFileMeta {
-            size: FREE_UPLOAD_LIMIT_BYTES + 100,
+            size: tgtrunk_model::MAX_FILE_BYTES_FREE + 100,
             modified_at: 1_000,
             full_path: root.join("huge.zip"),
         },
@@ -250,7 +248,7 @@ fn clicking_unsynced_folder_in_sidebar_lists_files_and_allows_local_open() {
     local.push((
         RelPath::parse("huge.zip").unwrap(),
         LocalFileMeta {
-            size: FREE_UPLOAD_LIMIT_BYTES + 1,
+            size: tgtrunk_model::MAX_FILE_BYTES_FREE + 1,
             modified_at: 100,
             full_path: root.join("huge.zip"),
         },
@@ -386,7 +384,7 @@ fn merged_file_index_and_folder_cards_show_real_local_counts_never_zero() {
     e_dsa.push((
         RelPath::parse("huge.zip").unwrap(),
         LocalFileMeta {
-            size: FREE_UPLOAD_LIMIT_BYTES + 5,
+            size: tgtrunk_model::MAX_FILE_BYTES_FREE + 5,
             modified_at: 10,
             full_path: r_dsa.join("huge.zip"),
         },
@@ -503,5 +501,36 @@ fn switching_to_mirror_keeps_remote_file_visible_as_queued_then_downloading() {
     assert_eq!(
         rows_dl[0].status,
         super::state::FileStatusKind::Transferring(50)
+    );
+}
+
+#[test]
+fn file_index_uses_exact_telegram_2000_mib_free_limit() {
+    let dir = TempDir::new().expect("dir");
+    let bid = BindingId::new();
+    let cid = ChannelId::new(-1_009);
+    let bs = binding_status(bid, cid, dir.path().to_path_buf(), SyncMode::Mirror);
+    let local = vec![(
+        RelPath::parse("over-2000-mib.bin").unwrap(),
+        LocalFileMeta {
+            size: tgtrunk_model::MAX_FILE_BYTES_FREE + 1,
+            modified_at: 1_000,
+            full_path: dir.path().join("over-2000-mib.bin"),
+        },
+    )];
+    let rows = merge_binding_files(
+        &bs,
+        &local,
+        &[],
+        &HashSet::new(),
+        &HashSet::new(),
+        &[],
+        HostOs::current(),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        resolve_file_status(&rows[0], &[]),
+        FileSyncStatus::SkippedTooLarge,
+        "2,000 MiB + 1 byte must be marked SkippedTooLarge (not 2,048 MiB)"
     );
 }

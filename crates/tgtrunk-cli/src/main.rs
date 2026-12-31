@@ -48,8 +48,6 @@ const AUTH_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const TELEGRAM_APPS_URL: &str = "https://my.telegram.org/apps";
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 const MAX_AUTH_ATTEMPTS: usize = 3;
-// Telegram free-account upload cap; matches `tgtrunk_sync::MAX_FILE_BYTES_FREE`.
-const FREE_UPLOAD_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const UNTITLED_CHANNEL_TITLE: &str = "Untitled channel";
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -1492,7 +1490,7 @@ fn run_init_command(
     let over_2gb_count = scan
         .entries
         .iter()
-        .filter(|entry| !entry.is_dir && entry.size > FREE_UPLOAD_LIMIT_BYTES)
+        .filter(|entry| !entry.is_dir && entry.size > tgtrunk_model::MAX_FILE_BYTES_FREE)
         .count();
 
     let mut preview = format!(
@@ -1817,17 +1815,11 @@ async fn run_status_command(data_dir: &Path) -> Result<()> {
 }
 
 fn sync_mode_label(mode: SyncMode) -> &'static str {
-    match mode {
-        SyncMode::Mirror => "Mirror",
-        SyncMode::OnDemand => "Browse only",
-    }
+    tgtrunk_model::policy_labels::storage_mode_pill(mode)
 }
 
 fn delete_policy_label(policy: DeletePolicy) -> &'static str {
-    match policy {
-        DeletePolicy::Mirror => "Mirror deletes",
-        DeletePolicy::KeepRemote => "Keep remote",
-    }
+    tgtrunk_model::policy_labels::delete_policy_pill(policy)
 }
 
 fn format_status_lines(statuses: &[BindingStatus]) -> String {
@@ -2246,6 +2238,41 @@ mod tests {
         );
         assert!(rendered.contains("pending_jobs: 2"));
         assert!(rendered.contains("synced_files: 15"));
+    }
+
+    #[test]
+    fn status_lines_use_single_source_policy_labels() {
+        let make = |sync_mode, delete_policy| BindingStatus {
+            binding: SyncBinding {
+                binding_id: BindingId::new(),
+                channel_id: ChannelId::new(-100_123),
+                local_root: Some(PathBuf::from(r"D:\Docs")),
+                remote_prefix: None,
+                sync_mode,
+                delete_policy,
+                paused: false,
+                created_at: 100,
+            },
+            channel_title: "Docs".to_owned(),
+            checkpoint_msg_id: None,
+            pending_jobs: 0,
+            blocked_deletes: 0,
+            index_unavailable: false,
+            active_transfers: 0,
+            synced_count: 0,
+            sync_in_flight: false,
+            flood_wait_secs: None,
+        };
+        let mirror_keep = format_status_lines(&[make(SyncMode::Mirror, DeletePolicy::KeepRemote)]);
+        assert!(
+            mirror_keep.contains("Keep on both (Keep Backup)"),
+            "expected SSOT labels, got:\n{mirror_keep}"
+        );
+        let cloud_del = format_status_lines(&[make(SyncMode::OnDemand, DeletePolicy::Mirror)]);
+        assert!(
+            cloud_del.contains("Cloud only (Delete Both)"),
+            "expected SSOT labels, got:\n{cloud_del}"
+        );
     }
 
     #[test]

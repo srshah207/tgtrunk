@@ -117,7 +117,7 @@ fn add_folder_sheet_shows_five_rows_dry_run_cloud_and_explorer_toggle() {
         "Subfolder",
         "Sync style",
         "On local delete",
-        "Two-way",
+        "Keep on both",
         "Keep Backup",
         "Personal",
         "Upload",
@@ -139,7 +139,7 @@ fn add_folder_sheet_shows_five_rows_dry_run_cloud_and_explorer_toggle() {
     let on_demand = render_text(80, 24, |f, hits| {
         add_folder::render(f, f.area(), &state, &ui, &compact, hits);
     });
-    has_all(&on_demand, &["Browse only", "Cloud"], "4B OnDemand");
+    has_all(&on_demand, &["Cloud only", "Cloud"], "4B OnDemand");
 
     ui.focused = add_folder::AddFolderField::ComputerFolder;
     let tmp = tempfile::tempdir().expect("tempdir");

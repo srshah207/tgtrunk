@@ -59,7 +59,7 @@ TARGET (single owner)
 
 ## Phase 2 — Quick Frontend Truth Fixes (~4–6 hrs)
 
-- [ ] **2.1 Share upload caps & policy labels** (~45 min)
+- [x] **2.1 Share upload caps & policy labels** — done (SSOT in `tgtrunk-model`).
   - Replace hardcoded `2 * 1024^3` (`crates/tgtrunk-cli/src/tui/file_index.rs:17-18`, `crates/tgtrunk-cli/src/main.rs:48`) with `tgtrunk_sync::MAX_FILE_BYTES_FREE` (`2_000 MiB`) and `MAX_FILE_BYTES_PREMIUM` (`4_000 MiB`).
   - Unify `SyncMode` / `DeletePolicy` labels across `crates/tgtrunk-cli/src/main.rs:1820-1830`, `crates/tgtrunk-cli/src/tui/policy_labels.rs`, and `crates/tgtrunk-cli/src/tui/add_folder_render.rs:77`.
 - [ ] **2.2 Fix Settings `BindingRemove` confirmation & in-TUI update deadlock** (~1–1.5 hrs)

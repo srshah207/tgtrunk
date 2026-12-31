@@ -204,7 +204,7 @@ fn render_peek(
             format_relative_age(now, r.modified_unix)
         );
         let root = if r.local_root.as_os_str().is_empty() {
-            "Cloud only".to_owned()
+            super::policy_labels::storage_mode_pill(tgtrunk_model::SyncMode::OnDemand).to_owned()
         } else {
             crate::display_path(&r.local_root)
         };

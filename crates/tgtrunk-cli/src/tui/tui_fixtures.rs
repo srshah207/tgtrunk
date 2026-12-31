@@ -269,7 +269,7 @@ fn folders_tree_selection_rules_actions_confirm_and_airy_disclosure() {
             "By channel",
             "Keep Backup",
             "Delete Both",
-            "Browse only",
+            "Cloud only",
             "Paused",
         ] {
             assert!(out.contains(s), "{w}x{h} missing {s}");

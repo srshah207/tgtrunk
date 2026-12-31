@@ -71,7 +71,7 @@ impl FoldersViewState {
 
 fn rule_label(s: &BindingStatus) -> &'static str {
     match (s.binding.sync_mode, s.binding.delete_policy) {
-        (SyncMode::OnDemand, _) => "Browse only",
+        (SyncMode::OnDemand, _) => super::policy_labels::storage_mode_pill(SyncMode::OnDemand),
         (SyncMode::Mirror, policy) => super::policy_labels::delete_policy_pill(policy),
     }
 }
@@ -225,11 +225,7 @@ fn rules_lines<'a>(
 ) -> Vec<Line<'a>> {
     let found = active_id.and_then(|id| state.bindings.iter().find(|b| b.binding.binding_id == id));
     if let Some(b) = found {
-        let mode = if b.binding.sync_mode == SyncMode::Mirror {
-            "Two-way"
-        } else {
-            "Browse only"
-        };
+        let mode = super::policy_labels::storage_mode_pill(b.binding.sync_mode);
         let pol = super::policy_labels::delete_policy_pill(b.binding.delete_policy);
         let n = view
             .dismissed_counts
