@@ -131,10 +131,10 @@ def compose_frame(
         d.rounded_rectangle([(W - pw - 16, 10), (W - 16, 44)], radius=6, fill=pill_rgb)
         d.text((W - pw - 3, 17), pill_text, font=f_sub, fill=(255, 255, 255))
 
-    # Main side-by-side panels
+    # Main side-by-side panels (balanced so both TUI and full Telegram chat pane stay legible).
     if tg_img is not None:
-        lx0, ly0, lx1, ly1 = 16, 64, 1054, 684
-        rx0, ry0, rx1, ry1 = 1072, 64, W - 16, 684
+        lx0, ly0, lx1, ly1 = 16, 64, 918, 684
+        rx0, ry0, rx1, ry1 = 934, 64, W - 16, 684
         d.rounded_rectangle([(rx0 - 2, ry0 - 2), (rx1 + 2, ry1 + 2)], radius=8, outline=(40, 168, 92), width=2)
         rs = min((rx1 - rx0) / tg_img.width, (ry1 - ry0) / tg_img.height)
         rt = tg_img.resize((max(1, int(tg_img.width * rs)), max(1, int(tg_img.height * rs))), Image.Resampling.LANCZOS)
@@ -174,7 +174,7 @@ def compose_frame(
     d.rectangle([(0, 862), (W, H)], fill=(10, 12, 16))
     d.text((18, 872), footer_left, font=f_small, fill=(170, 180, 194))
     if tg_img is not None:
-        d.text((1074, 872), "RIGHT: Real Telegram Desktop (privacy-cropped)", font=f_small, fill=(52, 199, 89))
+        d.text((936, 872), "RIGHT: Real Telegram Desktop (privacy-cropped)", font=f_small, fill=(52, 199, 89))
     return canvas
 
 
@@ -276,7 +276,7 @@ def run_step(
         name = step["name"]
         draw_highlighted_tui(tui, state_box["highlight"]).save(out_dir / f"{name}_tui.png")
         if tg_hwnd is not None:
-            grab_chat_pane_image(tg_hwnd).save(out_dir / f"{name}_tg.png")
+            grab_chat_pane_image(tg_hwnd, float(state_box.get("crop_ratio", 0.526))).save(out_dir / f"{name}_tg.png")
     elif kind == "highlight":
         pass  # Applies step["highlight"] / step["tg_note"] / subtitle cleanly.
     else:
@@ -381,6 +381,7 @@ def main() -> int:
         "pill_text": "",
         "pill_rgb": COLORS["green"],
         "highlight": None,
+        "crop_ratio": crop_ratio,
         "tg_note": "",
         "subtitle": "",
         "footer": manifest.get("footer", "LEFT: Real App UI (headless ConPTY 114x30)"),
