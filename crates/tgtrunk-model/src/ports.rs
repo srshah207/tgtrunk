@@ -173,6 +173,14 @@ pub trait LocalStore: Send + Sync {
     fn save_pending_meta(&self, bytes: &[u8]) -> Result<(), TgTrunkError>;
     fn load_pending_meta(&self) -> Result<Option<Vec<u8>>, TgTrunkError>;
     fn clear_pending_meta(&self) -> Result<(), TgTrunkError>;
+    /// Clears `pending_meta` only if stored bytes still equal `expected`, returning `true` when cleared.
+    fn clear_pending_meta_if_matches(&self, expected: &[u8]) -> Result<bool, TgTrunkError> {
+        if self.load_pending_meta()?.as_deref() == Some(expected) {
+            self.clear_pending_meta()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
 
     /// Tracks nodes skipped on this OS (e.g. Windows reserved names) so sync never treats them as deleted.
     fn mark_os_skipped(

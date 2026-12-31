@@ -314,6 +314,14 @@ impl LocalStore for SqliteLocalStore {
         clear_channel_pending_meta_conn(&conn, channel_id)
     }
 
+    fn clear_pending_meta_if_matches(&self, expected: &[u8]) -> Result<bool, TgTrunkError> {
+        let conn = lock_connection(&self.conn)?;
+        let Some(channel_id) = resolve_primary_channel_id(&conn)? else {
+            return Ok(false);
+        };
+        clear_channel_pending_meta_if_matches_conn(&conn, channel_id, expected)
+    }
+
     fn mark_os_skipped(
         &self,
         node_id: &NodeId,
@@ -764,6 +772,21 @@ pub(crate) fn clear_channel_pending_meta_conn(
     )
     .map_err(storage_err)?;
     Ok(())
+}
+
+pub(crate) fn clear_channel_pending_meta_if_matches_conn(
+    conn: &Connection,
+    channel_id: ChannelId,
+    expected: &[u8],
+) -> Result<bool, TgTrunkError> {
+    // Compare-and-clear in one SQLite statement so concurrent pending_meta writes are never wiped.
+    let updated = conn
+        .execute(
+            "UPDATE channels SET pending_meta = NULL WHERE channel_id = ?1 AND pending_meta = ?2",
+            params![channel_id.get(), expected],
+        )
+        .map_err(storage_err)?;
+    Ok(updated > 0)
 }
 
 pub(crate) fn mark_os_skipped_for_binding(

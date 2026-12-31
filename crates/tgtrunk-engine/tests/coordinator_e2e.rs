@@ -3319,3 +3319,246 @@ async fn edit_upload_keeps_old_version_by_default() {
         "keep_old_versions = false must delete the superseded v2 message"
     );
 }
+
+struct GatedUploadBytesTransport {
+    inner: FakeTransport,
+    call_count: std::sync::atomic::AtomicUsize,
+    hold_from_call: usize,
+    hold_until_call: usize,
+    entered_1: tokio::sync::Notify,
+    entered_2: tokio::sync::Notify,
+    release_1: tokio::sync::Notify,
+    release_2: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl Transport for GatedUploadBytesTransport {
+    async fn auth_login(&self) -> Result<(), TgTrunkError> {
+        self.inner.auth_login().await
+    }
+    async fn create_private_channel(
+        &self,
+        title: &str,
+    ) -> Result<tgtrunk_model::ChannelSummary, TgTrunkError> {
+        self.inner.create_private_channel(title).await
+    }
+    async fn list_channels(&self) -> Result<Vec<tgtrunk_model::ChannelSummary>, TgTrunkError> {
+        self.inner.list_channels().await
+    }
+    async fn get_pinned_message(
+        &self,
+        channel_id: tgtrunk_model::ChannelId,
+    ) -> Result<Option<tgtrunk_model::RemoteMessage>, TgTrunkError> {
+        self.inner.get_pinned_message(channel_id).await
+    }
+    async fn list_messages_after(
+        &self,
+        channel_id: tgtrunk_model::ChannelId,
+        after_msg_id: tgtrunk_model::MessageId,
+    ) -> Result<Vec<tgtrunk_model::RemoteMessage>, TgTrunkError> {
+        self.inner
+            .list_messages_after(channel_id, after_msg_id)
+            .await
+    }
+    async fn upload_document(
+        &self,
+        channel_id: tgtrunk_model::ChannelId,
+        local_path: &Path,
+        file_name: &str,
+        caption: &str,
+        progress: Option<mpsc::Sender<tgtrunk_model::TransferProgress>>,
+    ) -> Result<tgtrunk_model::RemoteMessage, TgTrunkError> {
+        self.inner
+            .upload_document(channel_id, local_path, file_name, caption, progress)
+            .await
+    }
+    async fn upload_bytes(
+        &self,
+        channel_id: tgtrunk_model::ChannelId,
+        bytes: &[u8],
+        file_name: &str,
+        caption: &str,
+    ) -> Result<tgtrunk_model::RemoteMessage, TgTrunkError> {
+        let idx = self
+            .call_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if idx == self.hold_from_call {
+            self.entered_1.notify_one();
+            self.release_1.notified().await;
+        } else if idx == self.hold_until_call {
+            self.entered_2.notify_one();
+            self.release_2.notified().await;
+        }
+        self.inner
+            .upload_bytes(channel_id, bytes, file_name, caption)
+            .await
+    }
+    async fn edit_message_media_bytes(
+        &self,
+        channel_id: tgtrunk_model::ChannelId,
+        msg_id: tgtrunk_model::MessageId,
+        bytes: &[u8],
+        file_name: &str,
+        caption: &str,
+    ) -> Result<tgtrunk_model::RemoteMessage, TgTrunkError> {
+        self.inner
+            .edit_message_media_bytes(channel_id, msg_id, bytes, file_name, caption)
+            .await
+    }
+    async fn download_to_staging(
+        &self,
+        remote_file_id: &str,
+        file_id: Option<i32>,
+        progress: Option<mpsc::Sender<tgtrunk_model::TransferProgress>>,
+    ) -> Result<PathBuf, TgTrunkError> {
+        self.inner
+            .download_to_staging(remote_file_id, file_id, progress)
+            .await
+    }
+    async fn remove_staged_file(&self, staged_path: &Path) -> Result<(), TgTrunkError> {
+        self.inner.remove_staged_file(staged_path).await
+    }
+    async fn delete_messages(
+        &self,
+        channel_id: tgtrunk_model::ChannelId,
+        msg_ids: &[tgtrunk_model::MessageId],
+    ) -> Result<(), TgTrunkError> {
+        self.inner.delete_messages(channel_id, msg_ids).await
+    }
+    async fn pin_message(
+        &self,
+        channel_id: tgtrunk_model::ChannelId,
+        msg_id: tgtrunk_model::MessageId,
+    ) -> Result<(), TgTrunkError> {
+        self.inner.pin_message(channel_id, msg_id).await
+    }
+    async fn is_premium(&self) -> Result<bool, TgTrunkError> {
+        self.inner.is_premium().await
+    }
+    async fn account_info(&self) -> Result<tgtrunk_model::AccountInfo, TgTrunkError> {
+        self.inner.account_info().await
+    }
+    async fn log_out(&self) -> Result<(), TgTrunkError> {
+        self.inner.log_out().await
+    }
+    fn subscribe_updates(&self) -> tokio::sync::broadcast::Receiver<RemoteUpdate> {
+        self.inner.subscribe_updates()
+    }
+}
+
+async fn run_mid_upload_pending_meta_race(initial_snapshot_path: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let clock = Arc::new(FakeClock::new(1_766_820_000));
+    let (hold_from_call, hold_until_call) = if initial_snapshot_path {
+        (1, 2)
+    } else {
+        (2, 3)
+    };
+    let transport = Arc::new(GatedUploadBytesTransport {
+        inner: FakeTransport::new((*clock).clone()),
+        call_count: AtomicUsize::new(0),
+        hold_from_call,
+        hold_until_call,
+        entered_1: tokio::sync::Notify::new(),
+        entered_2: tokio::sync::Notify::new(),
+        release_1: tokio::sync::Notify::new(),
+        release_2: tokio::sync::Notify::new(),
+    });
+    let ch = transport
+        .create_private_channel("PendingMetaRace")
+        .await
+        .expect("ch");
+    let root_a = TempDir::new().expect("root_a");
+    let root_b = TempDir::new().expect("root_b");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let next_peer = Arc::new(AtomicUsize::new(980));
+    let coord = Arc::new(MultiBindingCoordinator::new(
+        Arc::clone(&transport),
+        Arc::clone(&store),
+        clock,
+        local_fs_for,
+        move || {
+            let p = next_peer.fetch_add(1, Ordering::SeqCst) as u64;
+            Ok(Arc::new(LoroMetadataStore::new(p)?) as Arc<dyn MetadataStore>)
+        },
+        fast_config(),
+    ));
+    let binding_a = coord
+        .add_binding(
+            root_a.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Docs")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add a");
+    let binding_b = coord
+        .add_binding(
+            root_b.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Notes")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add b");
+
+    if !initial_snapshot_path {
+        write_file(root_a.path(), "seed.txt", b"seed");
+        coord
+            .sync_binding(binding_a.binding_id)
+            .await
+            .expect("seed snapshot");
+    }
+
+    // Trigger binding A's metadata upload (V1) and pause mid-upload.
+    write_file(root_a.path(), "a.txt", b"from-a");
+    let coord_a = Arc::clone(&coord);
+    let task_a = tokio::spawn(async move { coord_a.sync_binding(binding_a.binding_id).await });
+    tokio::time::timeout(Duration::from_secs(2), transport.entered_1.notified())
+        .await
+        .expect("binding A metadata upload entered");
+
+    // While V1 is in flight, binding B commits V2 and parks on its own metadata upload.
+    write_file(root_b.path(), "b.txt", b"from-b");
+    let coord_b = Arc::clone(&coord);
+    let task_b = tokio::spawn(async move { coord_b.sync_binding(binding_b.binding_id).await });
+    tokio::time::timeout(Duration::from_secs(2), transport.entered_2.notified())
+        .await
+        .expect("binding B metadata upload entered");
+
+    // Finishing V1 must NOT erase V2 from pending_meta.
+    transport.release_1.notify_one();
+    task_a.await.expect("join a").expect("sync a ok");
+    assert!(
+        store
+            .load_channel_pending_meta(ch.id)
+            .expect("load pending")
+            .is_some(),
+        "completing V1 metadata upload must preserve newer V2 pending_meta"
+    );
+
+    // Once V2 finishes, pending_meta clears cleanly.
+    transport.release_2.notify_one();
+    task_b.await.expect("join b").expect("sync b ok");
+    assert!(
+        store
+            .load_channel_pending_meta(ch.id)
+            .expect("load pending after v2")
+            .is_none(),
+        "completing latest V2 metadata upload must clear pending_meta"
+    );
+}
+
+#[tokio::test]
+async fn flush_delta_keeps_pending_meta_when_newer_mutation_arrives_mid_upload() {
+    run_mid_upload_pending_meta_race(false).await;
+}
+
+#[tokio::test]
+async fn flush_initial_snapshot_keeps_pending_meta_when_newer_mutation_arrives_mid_upload() {
+    run_mid_upload_pending_meta_race(true).await;
+}

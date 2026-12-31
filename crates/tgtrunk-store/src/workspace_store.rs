@@ -13,9 +13,9 @@ use tgtrunk_model::{
 };
 
 use crate::sqlite_store::{
-    clear_channel_pending_meta_conn, clear_local_dismissed_for_binding,
-    clear_os_skipped_for_binding, complete_job_for_binding, delete_synced_file_for_binding,
-    enqueue_job_for_binding, get_synced_file_by_node_for_binding,
+    clear_channel_pending_meta_conn, clear_channel_pending_meta_if_matches_conn,
+    clear_local_dismissed_for_binding, clear_os_skipped_for_binding, complete_job_for_binding,
+    delete_synced_file_for_binding, enqueue_job_for_binding, get_synced_file_by_node_for_binding,
     get_synced_file_by_path_for_binding, list_local_dismissed_for_binding,
     list_os_skipped_for_binding, list_pending_jobs_for_binding, list_synced_files_for_binding,
     load_channel_pending_meta_conn, lock_connection, mark_local_dismissed_for_binding,
@@ -760,6 +760,14 @@ impl LocalStore for SqliteBindingStore {
             return Ok(());
         };
         clear_channel_pending_meta_conn(&conn, channel_id)
+    }
+
+    fn clear_pending_meta_if_matches(&self, expected: &[u8]) -> Result<bool, TgTrunkError> {
+        let conn = lock_connection(&self.conn)?;
+        let Some(channel_id) = self.channel_id_for_binding(&conn)? else {
+            return Ok(false);
+        };
+        clear_channel_pending_meta_if_matches_conn(&conn, channel_id, expected)
     }
 
     fn mark_os_skipped(
@@ -1558,5 +1566,33 @@ mod tests {
         assert_eq!(ws.list_bindings().expect("list bindings").len(), 1);
         ws.create_binding(&sample_binding(-1001, r"D:\Videos", Some("Videos")))
             .expect("subsequent non-overlapping insert must succeed");
+    }
+
+    #[test]
+    fn clear_pending_meta_if_matches_preserves_concurrent_overwrite() {
+        let ws = SqliteWorkspaceStore::open_in_memory().expect("open workspace store");
+        ws.upsert_channel(&sample_channel(-1002, "Docs"))
+            .expect("upsert ch");
+        let binding = sample_binding(-1002, r"D:\Docs", Some("Docs"));
+        ws.create_binding(&binding).expect("create binding");
+        let bs = ws.binding_store(binding.binding_id);
+
+        bs.save_pending_meta(b"v1").expect("save v1");
+        bs.save_pending_meta(b"v2").expect("overwrite v2");
+
+        assert!(
+            !bs.clear_pending_meta_if_matches(b"v1")
+                .expect("stale clear returns false"),
+            "stale clear must not erase newer pending_meta"
+        );
+        assert_eq!(
+            bs.load_pending_meta().expect("load").as_deref(),
+            Some(b"v2".as_slice())
+        );
+        assert!(
+            bs.clear_pending_meta_if_matches(b"v2")
+                .expect("matching clear returns true")
+        );
+        assert_eq!(bs.load_pending_meta().expect("load cleared"), None);
     }
 }

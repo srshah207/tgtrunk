@@ -43,7 +43,7 @@ TARGET (single owner)
   - Add `keep_old_versions: bool` (`default = true`, `#[serde(default)]` helper) to the **one** existing `UiPreferences` struct (`crates/tgtrunk-model/src/types.rs:896`).
   - Consumers read live `keep_old_versions` right at decision time (zero copied flag drift, no restart): `tgtrunk-engine` (`engine.rs:2011,2453`) and `mount_worker` (`mount_worker.rs:725`) — leaving `DeletePolicy` deletion (`engine.rs:2909`) untouched.
   - Wire Settings UI directly to `UiPreferences.keep_old_versions` via `save_ui_preferences` (and `DaemonClient` once Step 4.1 lands); test `Migrations::validate()` + `up → down → up` + live toggle ON→OFF→ON without restart.
-- [ ] **1.3 Fix `flush_metadata_and_superseded` clobber race & `replay_lock` gaps** (~1–1.5 hrs)
+- [x] **1.3 Fix `flush_metadata_and_superseded` clobber race & `replay_lock` gaps** — done.
   - In `crates/tgtrunk-engine/src/engine.rs:2975-3004` and `crates/tgtrunk-store/src/workspace_store.rs:735-760`, clear `channel_pending_meta` / `meta_unsent` only if `version_vector()` still matches the uploaded delta.
   - Hold `session.runtime.replay_lock` around `session.meta` and `channel_pending_meta` mutations in `add_binding_with_promotion` and prefix rename (`crates/tgtrunk-engine/src/coordinator.rs:638-660,741-764`).
 - [ ] **1.4 Fix pause permit deadlock, resume starvation & partial upload wipe** (~1.5–2 hrs)

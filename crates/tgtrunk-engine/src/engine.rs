@@ -2989,24 +2989,35 @@ where
         if has_unsent_metadata {
             if pinned_msg_id.is_none() || state.last_loro_vv.is_none() {
                 // Fresh channel or unsent first-sync metadata: publish merged snapshot.loro immediately.
-                self.write_snapshot_checkpoint(
+                let (snapshot_bytes, pre_upload_vv, expected_pending) = {
+                    let _channel_guard = self.channel_runtime.replay_lock.lock().await;
+                    (
+                        self.meta.export_snapshot()?,
+                        self.meta.version_vector(),
+                        self.local_store.load_pending_meta()?,
+                    )
+                };
+                self.upload_snapshot_checkpoint(
                     channel_id,
                     state,
                     pinned_msg_id,
                     last_snapshot_edit_date,
                     replayed_high_water,
+                    &snapshot_bytes,
+                    pre_upload_vv.clone(),
                 )
                 .await?;
                 self.local_store.save_app_state(state)?;
-                self.local_store.clear_pending_meta()?;
-                self.set_meta_unsent(false)?;
+                self.clear_pending_meta_if_unchanged(&pre_upload_vv, expected_pending.as_deref())
+                    .await?;
             } else {
-                let (delta_bytes, pre_upload_vv) = {
+                let (delta_bytes, pre_upload_vv, expected_pending) = {
                     let _channel_guard = self.channel_runtime.replay_lock.lock().await;
                     let base_vv = state.last_loro_vv.as_deref().unwrap_or(pre_mutation_vv);
                     (
                         self.meta.export_delta_since(base_vv)?,
                         self.meta.version_vector(),
+                        self.local_store.load_pending_meta()?,
                     )
                 };
                 if !delta_bytes.is_empty() {
@@ -3027,11 +3038,11 @@ where
                         .await?;
                     self.record_self_msg_id(delta_msg.msg_id)?;
                 }
-                // Commit delta baseline and clear pending_meta before compacting so a checkpoint error never re-uploads delta.
-                state.last_loro_vv = Some(pre_upload_vv);
+                // Commit delta baseline before compacting so a checkpoint error never re-uploads delta.
+                state.last_loro_vv = Some(pre_upload_vv.clone());
                 self.local_store.save_app_state(state)?;
-                self.local_store.clear_pending_meta()?;
-                self.set_meta_unsent(false)?;
+                self.clear_pending_meta_if_unchanged(&pre_upload_vv, expected_pending.as_deref())
+                    .await?;
 
                 let should_compact = {
                     let mut channel = self.channel_runtime.lock_state()?;
@@ -3114,6 +3125,26 @@ where
         Ok(())
     }
 
+    async fn clear_pending_meta_if_unchanged(
+        &self,
+        uploaded_vv: &[u8],
+        expected_pending: Option<&[u8]>,
+    ) -> Result<(), TgTrunkError> {
+        let _channel_guard = self.channel_runtime.replay_lock.lock().await;
+        // Keep pending_meta and meta_unsent if any sibling mutation landed during upload.
+        if self.meta.version_vector() != uploaded_vv {
+            return Ok(());
+        }
+        let cleared = match expected_pending {
+            Some(bytes) => self.local_store.clear_pending_meta_if_matches(bytes)?,
+            None => self.local_store.load_pending_meta()?.is_none(),
+        };
+        if cleared {
+            self.set_meta_unsent(false)?;
+        }
+        Ok(())
+    }
+
     async fn write_snapshot_checkpoint(
         &self,
         channel_id: ChannelId,
@@ -3124,6 +3155,29 @@ where
     ) -> Result<(), TgTrunkError> {
         let snapshot_bytes = self.meta.export_snapshot()?;
         let vv = self.meta.version_vector();
+        self.upload_snapshot_checkpoint(
+            channel_id,
+            state,
+            pinned_msg_id,
+            last_snapshot_edit_date,
+            replayed_high_water,
+            &snapshot_bytes,
+            vv,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_snapshot_checkpoint(
+        &self,
+        channel_id: ChannelId,
+        state: &mut AppState,
+        pinned_msg_id: &mut Option<MessageId>,
+        last_snapshot_edit_date: &mut i64,
+        replayed_high_water: MessageId,
+        snapshot_bytes: &[u8],
+        vv: Vec<u8>,
+    ) -> Result<(), TgTrunkError> {
         let now = self.clock.now_unix();
         // Publish immutable epoch snapshots instead of editing in place so concurrent peers never lose ops.
         let file_name = format_immutable_snapshot_name(now, state.device_id);
@@ -3139,7 +3193,7 @@ where
         .map_err(|err| TgTrunkError::Metadata(format!("snapshot caption encode failed: {err}")))?;
         let snap_msg = self
             .transport
-            .upload_bytes(channel_id, &snapshot_bytes, &file_name, &caption)
+            .upload_bytes(channel_id, snapshot_bytes, &file_name, &caption)
             .await?;
         // Pin strictly as an advisory fast-path read hint; recovery merges latest 3 snapshots.
         self.transport

@@ -105,6 +105,10 @@ impl LocalStore for SharedLocalStore {
         self.0.clear_pending_meta()
     }
 
+    fn clear_pending_meta_if_matches(&self, expected: &[u8]) -> Result<bool, TgTrunkError> {
+        self.0.clear_pending_meta_if_matches(expected)
+    }
+
     fn mark_os_skipped(
         &self,
         node_id: &NodeId,
@@ -622,14 +626,6 @@ where
             );
         };
 
-        // Load full channel metadata before acquiring sync locks (never hold Mutex across await).
-        let meta = self.load_readonly_channel_meta(channel_id).await?;
-        if let Some(pending) = self.workspace_store.load_channel_pending_meta(channel_id)? {
-            meta.import_bytes(&pending)?;
-        }
-        let _moved = reparent_root_nodes_under_dir(&*meta, &promo.existing_leaf)?;
-        let promoted_bytes = meta.export_snapshot()?;
-
         let now = self.clock.now_unix();
         let new_binding = SyncBinding {
             binding_id: BindingId::new(),
@@ -641,10 +637,29 @@ where
             paused: false,
             created_at: now,
         };
-        {
+
+        // Serialize promotion against active replay/upload cycles using `replay_lock` (never held inside std Mutexes).
+        loop {
+            let locked_session = self.lock_channels()?.get(&channel_id).cloned();
+            let _replay_guard = match locked_session.as_ref() {
+                Some(session) => Some(session.runtime.replay_lock.lock().await),
+                None => None,
+            };
+            let meta = self
+                .load_readonly_channel_meta_with_session(channel_id, locked_session.as_ref())
+                .await?;
+            if let Some(pending) = self.workspace_store.load_channel_pending_meta(channel_id)? {
+                meta.import_bytes(&pending)?;
+            }
+            let _moved = reparent_root_nodes_under_dir(&*meta, &promo.existing_leaf)?;
+            let promoted_bytes = meta.export_snapshot()?;
+
             // Lock order strictly matches `remove_binding`: bindings -> channels.
             let mut runtimes = self.lock_bindings()?;
             let channels = self.lock_channels()?;
+            if locked_session.is_none() && channels.contains_key(&channel_id) {
+                continue;
+            }
             if self.workspace_store.load_device_id()?.is_none() {
                 self.workspace_store.save_device_id(DeviceId::new())?;
             }
@@ -659,6 +674,7 @@ where
                 .save_channel_pending_meta(channel_id, &promoted_bytes)?;
             if let Some(session) = channels.get(&channel_id) {
                 session.meta.import_bytes(&promoted_bytes)?;
+                session.runtime.lock_state()?.meta_unsent = true;
             }
             if let Some(mut rt) = runtimes.remove(&promo.existing_binding_id)
                 && let Some(cancel) = rt.watch_cancel.take()
@@ -670,6 +686,7 @@ where
                 &promo.existing_leaf,
                 &new_binding,
             )?;
+            break;
         }
         self.watch_reload.notify_one();
         Ok(new_binding)
@@ -722,47 +739,64 @@ where
         let prefix_changed = current.remote_prefix != update.remote_prefix;
         let switched_to_mirror =
             current.sync_mode == SyncMode::OnDemand && update.sync_mode == SyncMode::Mirror;
-        let promoted_bytes = if prefix_changed {
-            let meta = self.load_readonly_channel_meta(current.channel_id).await?;
-            if let Some(pending) = self
-                .workspace_store
-                .load_channel_pending_meta(current.channel_id)?
-            {
-                meta.import_bytes(&pending)?;
-            }
-            let _ = rename_subtree_in_meta(
-                &*meta,
-                current.remote_prefix.as_ref(),
-                update.remote_prefix.as_ref(),
-            )?;
-            Some(meta.export_snapshot()?)
-        } else {
-            None
-        };
-
-        let mut updated = current;
+        let mut updated = current.clone();
         updated.sync_mode = update.sync_mode;
         updated.delete_policy = update.delete_policy;
         updated.remote_prefix = update.remote_prefix;
-        {
-            // Lock order strictly matches `remove_binding`: bindings -> channels.
-            let mut runtimes = self.lock_bindings()?;
-            let channels = self.lock_channels()?;
-            if let Some(bytes) = &promoted_bytes {
-                self.workspace_store
-                    .save_channel_pending_meta(updated.channel_id, bytes)?;
-                if let Some(session) = channels.get(&updated.channel_id) {
-                    session.meta.import_bytes(bytes)?;
+
+        if prefix_changed {
+            // Serialize subtree rename against active replay/upload cycles using `replay_lock`.
+            loop {
+                let locked_session = self.lock_channels()?.get(&current.channel_id).cloned();
+                let _replay_guard = match locked_session.as_ref() {
+                    Some(session) => Some(session.runtime.replay_lock.lock().await),
+                    None => None,
+                };
+                let meta = self
+                    .load_readonly_channel_meta_with_session(
+                        current.channel_id,
+                        locked_session.as_ref(),
+                    )
+                    .await?;
+                if let Some(pending) = self
+                    .workspace_store
+                    .load_channel_pending_meta(current.channel_id)?
+                {
+                    meta.import_bytes(&pending)?;
                 }
-            }
-            self.workspace_store.update_binding(&updated)?;
-            if prefix_changed {
+                let _ = rename_subtree_in_meta(
+                    &*meta,
+                    current.remote_prefix.as_ref(),
+                    updated.remote_prefix.as_ref(),
+                )?;
+                let promoted_bytes = meta.export_snapshot()?;
+
+                // Lock order strictly matches `remove_binding`: bindings -> channels.
+                let mut runtimes = self.lock_bindings()?;
+                let channels = self.lock_channels()?;
+                if locked_session.is_none() && channels.contains_key(&current.channel_id) {
+                    continue;
+                }
+                self.workspace_store
+                    .save_channel_pending_meta(updated.channel_id, &promoted_bytes)?;
+                if let Some(session) = channels.get(&updated.channel_id) {
+                    session.meta.import_bytes(&promoted_bytes)?;
+                    session.runtime.lock_state()?.meta_unsent = true;
+                }
+                self.workspace_store.update_binding(&updated)?;
                 if let Some(mut rt) = runtimes.remove(&updated.binding_id)
                     && let Some(cancel) = rt.watch_cancel.take()
                 {
                     cancel.cancel();
                 }
-            } else if let Some(runtime) = runtimes.get(&updated.binding_id) {
+                break;
+            }
+        } else {
+            // Lock order strictly matches `remove_binding`: bindings -> channels.
+            let runtimes = self.lock_bindings()?;
+            let _channels = self.lock_channels()?;
+            self.workspace_store.update_binding(&updated)?;
+            if let Some(runtime) = runtimes.get(&updated.binding_id) {
                 runtime
                     .engine
                     .set_policy(updated.sync_mode, updated.delete_policy)?;
@@ -1360,12 +1394,25 @@ where
         &self,
         channel_id: ChannelId,
     ) -> Result<Arc<dyn MetadataStore>, TgTrunkError> {
+        let existing_session = self.lock_channels()?.get(&channel_id).cloned();
+        let _replay_guard = match existing_session.as_ref() {
+            Some(session) => Some(session.runtime.replay_lock.lock().await),
+            None => None,
+        };
+        self.load_readonly_channel_meta_with_session(channel_id, existing_session.as_ref())
+            .await
+    }
+
+    /// Requires caller to hold `locked_session.runtime.replay_lock` when `Some`.
+    async fn load_readonly_channel_meta_with_session(
+        &self,
+        channel_id: ChannelId,
+        locked_session: Option<&Arc<ChannelSession>>,
+    ) -> Result<Arc<dyn MetadataStore>, TgTrunkError> {
         let ephemeral = (self.meta_factory)()?;
         let pinned = self.transport.get_pinned_message(channel_id).await?;
 
-        let existing_session = self.lock_channels()?.get(&channel_id).cloned();
-        if let Some(session) = existing_session {
-            let _replay_guard = session.runtime.replay_lock.lock().await;
+        if let Some(session) = locked_session {
             let has_pending_meta = self
                 .workspace_store
                 .load_channel_pending_meta(channel_id)?
@@ -2135,6 +2182,8 @@ mod tests {
         inner: SqliteWorkspaceStore,
         after_delete_binding: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
         after_update_binding: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+        on_load_pending_meta: StdMutex<Option<Box<dyn FnMut() + Send>>>,
+        on_save_pending_meta: StdMutex<Option<Box<dyn FnMut() + Send>>>,
         skip_get_binding: StdMutex<Option<BindingId>>,
     }
 
@@ -2144,6 +2193,8 @@ mod tests {
                 inner,
                 after_delete_binding: StdMutex::new(None),
                 after_update_binding: StdMutex::new(None),
+                on_load_pending_meta: StdMutex::new(None),
+                on_save_pending_meta: StdMutex::new(None),
                 skip_get_binding: StdMutex::new(None),
             }
         }
@@ -2187,12 +2238,28 @@ mod tests {
             channel_id: ChannelId,
             bytes: &[u8],
         ) -> Result<(), TgTrunkError> {
+            if let Some(hook) = self
+                .on_save_pending_meta
+                .lock()
+                .expect("save pending hook")
+                .as_mut()
+            {
+                hook();
+            }
             self.inner.save_channel_pending_meta(channel_id, bytes)
         }
         fn load_channel_pending_meta(
             &self,
             channel_id: ChannelId,
         ) -> Result<Option<Vec<u8>>, TgTrunkError> {
+            if let Some(hook) = self
+                .on_load_pending_meta
+                .lock()
+                .expect("load pending hook")
+                .as_mut()
+            {
+                hook();
+            }
             self.inner.load_channel_pending_meta(channel_id)
         }
         fn clear_channel_pending_meta(&self, channel_id: ChannelId) -> Result<(), TgTrunkError> {
@@ -2436,5 +2503,159 @@ mod tests {
             .expect("remove ok");
         add_handle.join().expect("join add").expect("add ok");
         assert!(store.get_channel(ch_id).expect("get ch").is_some());
+    }
+
+    #[tokio::test]
+    async fn add_binding_with_promotion_holds_replay_lock_during_meta_mutation() {
+        let store = Arc::new(HookWorkspaceStore::new(
+            SqliteWorkspaceStore::open_in_memory().expect("open store"),
+        ));
+        let coord = Arc::new(MultiBindingCoordinator::new(
+            Arc::new(StubTransport::new()),
+            Arc::clone(&store),
+            Arc::new(StubClock),
+            local_fs_for,
+            || Ok(Arc::new(LoroMetadataStore::new(11)?) as Arc<dyn MetadataStore>),
+            EngineConfig::default(),
+        ));
+        let dir_1 = TempDir::new().expect("dir_1");
+        let dir_2 = TempDir::new().expect("dir_2");
+        let ch_id = ChannelId::new(-100_777);
+        let b1 = coord
+            .add_binding(
+                dir_1.path(),
+                ch_id,
+                "Shared",
+                None,
+                SyncMode::Mirror,
+                DeletePolicy::KeepRemote,
+            )
+            .expect("add root binding");
+        coord
+            .sync_binding(b1.binding_id)
+            .await
+            .expect("prime session");
+        let session = coord
+            .lock_channels()
+            .expect("channels")
+            .get(&ch_id)
+            .cloned()
+            .expect("session created");
+
+        let save_locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let load_locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let save_flag = Arc::clone(&save_locked);
+        let load_flag = Arc::clone(&load_locked);
+        let s1 = Arc::clone(&session);
+        let s2 = Arc::clone(&session);
+        *store.on_save_pending_meta.lock().expect("hook") = Some(Box::new(move || {
+            save_flag.store(
+                s1.runtime.replay_lock.try_lock().is_err(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }));
+        *store.on_load_pending_meta.lock().expect("hook") = Some(Box::new(move || {
+            load_flag.store(
+                s2.runtime.replay_lock.try_lock().is_err(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }));
+
+        coord
+            .add_binding_with_promotion(
+                dir_2.path(),
+                ch_id,
+                "Shared",
+                Some(RelPath::parse("Work").expect("rel")),
+                SyncMode::Mirror,
+                DeletePolicy::KeepRemote,
+            )
+            .await
+            .expect("promote");
+
+        assert!(
+            load_locked.load(std::sync::atomic::Ordering::SeqCst),
+            "load_channel_pending_meta during promotion must hold replay_lock"
+        );
+        assert!(
+            save_locked.load(std::sync::atomic::Ordering::SeqCst),
+            "save_channel_pending_meta during promotion must hold replay_lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_binding_prefix_rename_holds_replay_lock_during_meta_mutation() {
+        let store = Arc::new(HookWorkspaceStore::new(
+            SqliteWorkspaceStore::open_in_memory().expect("open store"),
+        ));
+        let coord = Arc::new(MultiBindingCoordinator::new(
+            Arc::new(StubTransport::new()),
+            Arc::clone(&store),
+            Arc::new(StubClock),
+            local_fs_for,
+            || Ok(Arc::new(LoroMetadataStore::new(12)?) as Arc<dyn MetadataStore>),
+            EngineConfig::default(),
+        ));
+        let dir_1 = TempDir::new().expect("dir_1");
+        let ch_id = ChannelId::new(-100_778);
+        let b1 = coord
+            .add_binding(
+                dir_1.path(),
+                ch_id,
+                "Renamed",
+                Some(RelPath::parse("Docs").expect("rel")),
+                SyncMode::Mirror,
+                DeletePolicy::KeepRemote,
+            )
+            .expect("add binding");
+        coord
+            .sync_binding(b1.binding_id)
+            .await
+            .expect("prime session");
+        let session = coord
+            .lock_channels()
+            .expect("channels")
+            .get(&ch_id)
+            .cloned()
+            .expect("session created");
+
+        let save_locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let load_locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let save_flag = Arc::clone(&save_locked);
+        let load_flag = Arc::clone(&load_locked);
+        let s1 = Arc::clone(&session);
+        let s2 = Arc::clone(&session);
+        *store.on_save_pending_meta.lock().expect("hook") = Some(Box::new(move || {
+            save_flag.store(
+                s1.runtime.replay_lock.try_lock().is_err(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }));
+        *store.on_load_pending_meta.lock().expect("hook") = Some(Box::new(move || {
+            load_flag.store(
+                s2.runtime.replay_lock.try_lock().is_err(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }));
+
+        coord
+            .update_binding(BindingUpdate {
+                binding_id: b1.binding_id,
+                sync_mode: SyncMode::Mirror,
+                delete_policy: DeletePolicy::KeepRemote,
+                remote_prefix: Some(RelPath::parse("Archive").expect("rel")),
+                evict_synced_local_now: false,
+            })
+            .await
+            .expect("rename prefix");
+
+        assert!(
+            load_locked.load(std::sync::atomic::Ordering::SeqCst),
+            "load_channel_pending_meta during prefix rename must hold replay_lock"
+        );
+        assert!(
+            save_locked.load(std::sync::atomic::Ordering::SeqCst),
+            "save_channel_pending_meta during prefix rename must hold replay_lock"
+        );
     }
 }
