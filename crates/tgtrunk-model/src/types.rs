@@ -891,6 +891,10 @@ impl FromStr for UiCorners {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Persisted TUI appearance, default binding policy, and release-update state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPreferences {
@@ -903,6 +907,8 @@ pub struct UiPreferences {
     pub pending_release_notes: Option<String>,
     pub previous_version: Option<String>,
     pub start_at_login: bool,
+    #[serde(default = "default_true")]
+    pub keep_old_versions: bool,
 }
 
 impl Default for UiPreferences {
@@ -918,6 +924,7 @@ impl Default for UiPreferences {
             pending_release_notes: None,
             previous_version: None,
             start_at_login: true,
+            keep_old_versions: true,
         }
     }
 }

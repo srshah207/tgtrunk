@@ -658,3 +658,74 @@ async fn edit_during_upload_cas_keeps_dirty_local_and_requeues_v2() {
         "v2 base_msg_id must advance to committed v1 msg_id"
     );
 }
+
+#[tokio::test]
+async fn mount_worker_keeps_superseded_message_by_default() {
+    let temp = tempfile::tempdir().unwrap();
+    let mount_root = temp.path().join("TgTrunk");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(mount_root.join("Notes")).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let ws = Arc::new(SqliteWorkspaceStore::open_in_memory().unwrap());
+    let ch = ChannelId::new(-10_050);
+    let bid = seed_binding(&ws, ch, "Notes", None);
+    let maps = make_maps(&[(bid, "Notes", None)], true);
+    let rel = RelPath::parse("doc.txt").unwrap();
+    let old_msg_id = MessageId::new(77);
+    ws.binding_store(bid)
+        .enqueue_job(
+            QueueJobKind::DeleteSupersededMsg,
+            None,
+            &rel,
+            Some(old_msg_id),
+        )
+        .unwrap();
+
+    let transport = Arc::new(FakeTransport::new());
+    let meta = Arc::new(LoroMetadataStore::new(5).unwrap());
+    let (events, _) = broadcast::channel(16);
+    let wb = MountWritebackState::default();
+    let flood = Arc::new(Mutex::new(FloodWaitScheduler::default()));
+    let ctx = DrainMountContext {
+        mount_root: &mount_root,
+        data_dir: &data_dir,
+        device_id: DeviceId::new(),
+        is_premium: false,
+        now_unix: 1_700_000_000,
+        folder_maps: &maps,
+        channel_spacing: Duration::ZERO,
+        sync_marker: None,
+    };
+
+    let processed =
+        drain_mount_upload_queue_once(&ws, &transport, &meta, &wb, &flood, &events, &ctx)
+            .await
+            .unwrap();
+    assert_eq!(processed, 1);
+    assert_eq!(
+        transport.deleted_calls(),
+        vec![],
+        "keep_old_versions defaults to true, so DeleteSupersededMsg must NOT delete old_msg_id"
+    );
+
+    // Flipping the single source of truth live takes effect on the next drain without restart.
+    let mut prefs = ws.load_ui_preferences().unwrap();
+    prefs.keep_old_versions = false;
+    ws.save_ui_preferences(&prefs).unwrap();
+    let msg_to_delete = MessageId::new(78);
+    ws.binding_store(bid)
+        .enqueue_job(
+            QueueJobKind::DeleteSupersededMsg,
+            None,
+            &rel,
+            Some(msg_to_delete),
+        )
+        .unwrap();
+    let processed2 =
+        drain_mount_upload_queue_once(&ws, &transport, &meta, &wb, &flood, &events, &ctx)
+            .await
+            .unwrap();
+    assert_eq!(processed2, 1);
+    assert_eq!(transport.deleted_calls(), vec![(ch, vec![msg_to_delete])]);
+}

@@ -71,6 +71,7 @@ pub enum SettingsHitTarget {
     CheckUpdates,
     CycleDefaultMode,
     CycleDefaultDelete,
+    ToggleKeepOldVersions,
     BindingOpen(BindingId),
     BindingSync(BindingId),
     BindingFreeSpace(BindingId),
@@ -179,6 +180,11 @@ fn dispatch_target(
                 DeletePolicy::KeepRemote => DeletePolicy::Mirror,
                 DeletePolicy::Mirror => DeletePolicy::KeepRemote,
             };
+            Some(Action::UpdatePreferences(Box::new(next)))
+        }
+        SettingsHitTarget::ToggleKeepOldVersions => {
+            let mut next = state.preferences.clone();
+            next.keep_old_versions = !next.keep_old_versions;
             Some(Action::UpdatePreferences(Box::new(next)))
         }
         SettingsHitTarget::BindingOpen(bid) => state

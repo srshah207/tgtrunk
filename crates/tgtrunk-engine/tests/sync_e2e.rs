@@ -31,6 +31,17 @@ struct DeviceFixture {
     channel_id: ChannelId,
 }
 
+fn delete_old_versions_prefs() -> Arc<dyn tgtrunk_model::WorkspaceStore> {
+    use tgtrunk_model::WorkspaceStore;
+    let ws = tgtrunk_store::SqliteWorkspaceStore::open_in_memory().expect("open prefs store");
+    let prefs = tgtrunk_model::UiPreferences {
+        keep_old_versions: false,
+        ..tgtrunk_model::UiPreferences::default()
+    };
+    ws.save_ui_preferences(&prefs).expect("save prefs");
+    Arc::new(ws)
+}
+
 impl DeviceFixture {
     fn new(
         peer_id: u64,
@@ -194,13 +205,16 @@ async fn content_edit_uploads_new_msg_then_deletes_old() {
         .await
         .expect("create channel");
 
-    let dev_a = DeviceFixture::new(
+    let mut dev_a = DeviceFixture::new(
         1,
         transport.clone(),
         clock.clone(),
         channel.id,
         EngineConfig::default(),
     );
+    dev_a.engine = dev_a
+        .engine
+        .with_preferences_store(delete_old_versions_prefs());
     let dev_b = DeviceFixture::new(
         2,
         transport.clone(),
@@ -576,13 +590,16 @@ async fn truncate_to_zero_deletes_superseded_msg_id() {
         .await
         .expect("create channel");
 
-    let dev_a = DeviceFixture::new(
+    let mut dev_a = DeviceFixture::new(
         1,
         transport.clone(),
         clock.clone(),
         channel.id,
         EngineConfig::default(),
     );
+    dev_a.engine = dev_a
+        .engine
+        .with_preferences_store(delete_old_versions_prefs());
     let dev_b = DeviceFixture::new(
         2,
         transport.clone(),
@@ -761,13 +778,16 @@ async fn failed_delta_upload_retains_superseded_delete_and_retries_both() {
         .await
         .expect("create channel");
 
-    let dev_a = DeviceFixture::new(
+    let mut dev_a = DeviceFixture::new(
         1,
         transport.clone(),
         clock.clone(),
         channel.id,
         EngineConfig::default(),
     );
+    dev_a.engine = dev_a
+        .engine
+        .with_preferences_store(delete_old_versions_prefs());
     let dev_b = DeviceFixture::new(
         2,
         transport.clone(),
@@ -1042,7 +1062,8 @@ async fn cold_restart_after_failed_delta_upload_preserves_edit_and_retries_super
             fs_adapter,
             clock.clone(),
             EngineConfig::default(),
-        );
+        )
+        .with_preferences_store(delete_old_versions_prefs());
 
         fs::write(dev_a_dir.path().join("doc.txt"), b"v1").expect("write v1");
         engine_a1.sync_once().await.expect("A1 initial sync");

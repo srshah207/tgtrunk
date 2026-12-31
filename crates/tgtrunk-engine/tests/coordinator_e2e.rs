@@ -3261,3 +3261,61 @@ async fn cancelled_edit_upload_does_not_delete_remote_under_mirror_delete_policy
         .expect("sync after clear_session_skip");
     assert_eq!(resumed.uploaded, 1);
 }
+
+#[tokio::test]
+async fn edit_upload_keeps_old_version_by_default() {
+    let clock = Arc::new(FakeClock::new(1_766_810_000));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("KeepOldDefault")
+        .await
+        .expect("ch");
+    let root = TempDir::new().expect("root");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let coord = build_coordinator(Arc::clone(&transport), Arc::clone(&store), clock, 955);
+    let binding = coord
+        .add_binding(
+            root.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Docs")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add");
+
+    write_file(root.path(), "draft.txt", b"version-1");
+    let first = coord
+        .sync_binding(binding.binding_id)
+        .await
+        .expect("sync v1");
+    assert_eq!(first.uploaded, 1);
+
+    write_file(root.path(), "draft.txt", b"version-2-longer-body");
+    let second = coord
+        .sync_binding(binding.binding_id)
+        .await
+        .expect("sync v2");
+    assert_eq!(second.uploaded, 1);
+    assert_eq!(
+        transport.deleted_msg_ids(),
+        vec![],
+        "keep_old_versions defaults to true, so replacing v1 with v2 must NOT delete v1"
+    );
+
+    // Flipping the single source of truth live takes effect on the very next upload (no restart).
+    let mut prefs = store.load_ui_preferences().expect("load prefs");
+    prefs.keep_old_versions = false;
+    store.save_ui_preferences(&prefs).expect("save prefs");
+    write_file(root.path(), "draft.txt", b"version-3-replaces-v2-now");
+    let third = coord
+        .sync_binding(binding.binding_id)
+        .await
+        .expect("sync v3");
+    assert_eq!(third.uploaded, 1);
+    assert_eq!(
+        transport.deleted_msg_ids().len(),
+        1,
+        "keep_old_versions = false must delete the superseded v2 message"
+    );
+}

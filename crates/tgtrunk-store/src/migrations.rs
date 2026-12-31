@@ -23,6 +23,9 @@ pub fn migrations() -> Migrations<'static> {
         )),
         M::up(include_str!("../migrations/0007_snapshot_index.up.sql"))
             .down(include_str!("../migrations/0007_snapshot_index.down.sql")),
+        M::up(include_str!("../migrations/0008_keep_old_versions.up.sql")).down(include_str!(
+            "../migrations/0008_keep_old_versions.down.sql"
+        )),
     ])
 }
 
@@ -63,7 +66,7 @@ mod tests {
             .expect("enable foreign keys");
         m.to_latest(&mut conn).expect("migrate to latest");
 
-        assert_eq!(user_version(&conn), 7);
+        assert_eq!(user_version(&conn), 8);
         assert_eq!(
             table_names(&conn),
             vec![
@@ -86,7 +89,7 @@ mod tests {
 
         m.to_latest(&mut conn)
             .expect("re-migrate to latest idempotently");
-        assert_eq!(user_version(&conn), 7);
+        assert_eq!(user_version(&conn), 8);
     }
 
     #[test]
@@ -698,7 +701,7 @@ mod tests {
 
         crate::sqlite_store::run_migrations_with_fk_guard(&mut conn)
             .expect("upgrade v6 -> v7 with FK guard");
-        assert_eq!(user_version(&conn), 7);
+        assert_eq!(user_version(&conn), 8);
         assert!(table_names(&conn).contains(&"snapshot_index".to_owned()));
 
         conn.execute(
@@ -726,6 +729,59 @@ mod tests {
         assert!(!table_names(&conn).contains(&"snapshot_index".to_owned()));
 
         crate::sqlite_store::run_migrations_with_fk_guard(&mut conn).expect("re-upgrade v6 -> v7");
+        assert_eq!(user_version(&conn), 8);
+    }
+
+    #[test]
+    fn migrations_upgrade_populated_v7_to_v8_defaults_keep_old_versions_true_and_round_trips() {
+        let m = migrations();
+        m.validate().expect("migrations must be valid");
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("enable foreign keys");
+        m.to_version(&mut conn, 7).expect("migrate to v7");
+        conn.execute(
+            "UPDATE ui_preferences
+             SET theme = 'paper', accent = 'sage', density = 'airy', corners = 'round',
+                 default_delete_policy = 'mirror', start_at_login = 0
+             WHERE singleton_id = 1",
+            [],
+        )
+        .expect("seed v7 ui_preferences");
+
+        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn)
+            .expect("upgrade v7 -> v8 with FK guard");
+        assert_eq!(user_version(&conn), 8);
+        let (keep, autostart, theme): (i64, i64, String) = conn
+            .query_row(
+                "SELECT keep_old_versions, start_at_login, theme FROM ui_preferences WHERE singleton_id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("query migrated row");
+        assert_eq!(
+            keep, 1,
+            "upgraded installs must default to keeping old versions"
+        );
+        assert_eq!(autostart, 0);
+        assert_eq!(theme, "paper");
+
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("fk off");
+        m.to_version(&mut conn, 7).expect("downgrade v8 -> v7");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("fk on");
         assert_eq!(user_version(&conn), 7);
+
+        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn).expect("re-upgrade v7 -> v8");
+        assert_eq!(user_version(&conn), 8);
+        let autostart_after: i64 = conn
+            .query_row(
+                "SELECT start_at_login FROM ui_preferences WHERE singleton_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query start_at_login after round-trip");
+        assert_eq!(autostart_after, 0);
     }
 }

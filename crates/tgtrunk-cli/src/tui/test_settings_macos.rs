@@ -136,6 +136,92 @@ fn mac_settings_tabs_isolate_numeric_ids_to_technical_info_and_persist_login() {
 }
 
 #[test]
+fn sync_rules_keep_old_versions_toggle_updates_ui_preferences_ssot() {
+    let s = sample_state();
+    let tech = TechnicalPaths {
+        data_dir: PathBuf::from(r"C:\data"),
+        db_path: PathBuf::from(r"C:\data\local.db"),
+        log_path: PathBuf::from(r"C:\data\tgtrunk.log"),
+        device_id: None,
+        tdlib_cache_bytes: 0,
+    };
+    let t = theme();
+    let mut hits = settings_macos::MacSettingsHits::default();
+    let mut term = Terminal::new(TestBackend::new(100, 26)).expect("term");
+    term.draw(|f| {
+        settings_macos::render(
+            f,
+            f.area(),
+            &s,
+            MacSettingsTab::SyncRules,
+            &tech,
+            &mut hits,
+            &t,
+        );
+    })
+    .expect("draw");
+    let txt: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    assert!(txt.contains("Keep old versions in Telegram (global)"));
+
+    let mut tab = MacSettingsTab::SyncRules;
+    let act = settings_macos::handle_mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: hits_col(
+                &hits,
+                settings_macos::SettingsHitTarget::ToggleKeepOldVersions,
+            ),
+            row: hits_row(
+                &hits,
+                settings_macos::SettingsHitTarget::ToggleKeepOldVersions,
+            ),
+            modifiers: KeyModifiers::NONE,
+        },
+        &s,
+        &mut tab,
+        &hits,
+    );
+    assert!(
+        matches!(act, Some(Action::UpdatePreferences(p)) if !p.keep_old_versions),
+        "clicking ToggleKeepOldVersions must flip UiPreferences.keep_old_versions from true -> false"
+    );
+}
+
+fn hits_col(
+    hits: &settings_macos::MacSettingsHits,
+    target: settings_macos::SettingsHitTarget,
+) -> u16 {
+    for row in 0..26 {
+        for col in 0..100 {
+            if hits.hit_test(col, row) == Some(target) {
+                return col;
+            }
+        }
+    }
+    panic!("hit target {target:?} not registered");
+}
+
+fn hits_row(
+    hits: &settings_macos::MacSettingsHits,
+    target: settings_macos::SettingsHitTarget,
+) -> u16 {
+    for row in 0..26 {
+        for col in 0..100 {
+            if hits.hit_test(col, row) == Some(target) {
+                return row;
+            }
+        }
+    }
+    panic!("hit target {target:?} not registered");
+}
+
+#[test]
 fn quick_look_cloud_and_spotlight_search_return_clean_results() {
     let s = sample_state();
     let t = theme();

@@ -1297,6 +1297,8 @@ where
             let meta_factory = Arc::clone(&self.meta_factory);
             engine = engine.with_snapshot_index(Arc::clone(index), Some(meta_factory));
         }
+        engine = engine
+            .with_preferences_store(Arc::clone(&self.workspace_store) as Arc<dyn WorkspaceStore>);
 
         let mut runtimes = self.lock_bindings()?;
         runtimes

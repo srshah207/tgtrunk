@@ -13,7 +13,7 @@ use tgtrunk_model::{
     NodeId, PendingUploadInfo, QueueJobId, QueueJobKind, QueuedTransferItem, RelPath,
     RemoteMessage, RemoteUpdate, Sha256Hex, SnapshotIndexEntry, SnapshotIndexStore, SyncEvent,
     SyncMode, SyncSide, TgTrunkError, TransferDirection, TransferProgress, Transport, TreeSnapshot,
-    format_immutable_snapshot_name,
+    WorkspaceStore, format_immutable_snapshot_name,
 };
 use tgtrunk_sync::{
     LocalFileInput, LocalState, MAX_FILE_BYTES_FREE, MAX_FILE_BYTES_PREMIUM, PlanOptions,
@@ -576,6 +576,7 @@ pub struct TgTrunkEngine<T, M, L, F, C> {
     pipeline: PipelineLimiters,
     snapshot_index: Option<Arc<dyn SnapshotIndexStore>>,
     fresh_meta_factory: Option<FreshMetaFactory>,
+    preferences_store: Option<Arc<dyn WorkspaceStore>>,
 }
 
 impl<T, M, L, F, C> Clone for TgTrunkEngine<T, M, L, F, C> {
@@ -599,6 +600,7 @@ impl<T, M, L, F, C> Clone for TgTrunkEngine<T, M, L, F, C> {
             pipeline: self.pipeline.clone(),
             snapshot_index: self.snapshot_index.clone(),
             fresh_meta_factory: self.fresh_meta_factory.clone(),
+            preferences_store: self.preferences_store.clone(),
         }
     }
 }
@@ -668,6 +670,7 @@ where
             pipeline,
             snapshot_index: None,
             fresh_meta_factory: None,
+            preferences_store: None,
         }
     }
 
@@ -790,6 +793,19 @@ where
         self.snapshot_index = Some(store);
         self.fresh_meta_factory = fresh_meta_factory;
         self
+    }
+
+    /// Reads live `UiPreferences` at decision time so setting flips apply without restart.
+    pub fn with_preferences_store(mut self, store: Arc<dyn WorkspaceStore>) -> Self {
+        self.preferences_store = Some(store);
+        self
+    }
+
+    fn should_keep_old_versions(&self) -> Result<bool, TgTrunkError> {
+        match &self.preferences_store {
+            Some(store) => Ok(store.load_ui_preferences()?.keep_old_versions),
+            None => Ok(true),
+        }
     }
 
     pub(crate) fn set_policy(
@@ -2015,7 +2031,9 @@ where
                 self.local_store.clear_local_dismissed(&node_id)?;
             }
             summary.uploaded += 1;
-            if let Some(old_id) = *old_msg_id {
+            if let Some(old_id) = *old_msg_id
+                && !self.should_keep_old_versions()?
+            {
                 commits.pending_jobs.enqueue_if_absent(
                     self.local_store.as_ref(),
                     QueueJobKind::DeleteSupersededMsg,
@@ -2457,6 +2475,7 @@ where
                 });
                 if let Some(old_id) = item.old_msg_id
                     && old_id != remote_msg.msg_id
+                    && !self.should_keep_old_versions()?
                 {
                     commits.pending_jobs.enqueue_if_absent(
                         self.local_store.as_ref(),

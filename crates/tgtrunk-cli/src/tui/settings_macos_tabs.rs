@@ -116,7 +116,7 @@ pub fn render_sync_rules(
     hits: &mut MacSettingsHits,
     t: &ThemeTokens,
 ) {
-    let rows = Layout::vertical([C::Length(6), C::Length(1), C::Min(5)]).split(area);
+    let rows = Layout::vertical([C::Length(8), C::Length(1), C::Min(5)]).split(area);
     let def_body = MacCard::render(f, rows[0], Some("DEFAULTS FOR NEW FOLDERS"), t);
     let mode_lbl = format!(
         "{}  ▾",
@@ -148,6 +148,20 @@ pub fn render_sync_rules(
         &del_lbl,
         ButtonVariant::Secondary,
         SettingsHitTarget::CycleDefaultDelete,
+        hits,
+        t,
+    );
+    MacCard::row_divider(
+        f,
+        Rect::new(def_body.x, def_body.y + 3, def_body.width, 1),
+        t,
+    );
+    toggle_row(
+        f,
+        Rect::new(def_body.x, def_body.y + 4, def_body.width, 1),
+        "Keep old versions in Telegram (global)",
+        s.preferences.keep_old_versions,
+        SettingsHitTarget::ToggleKeepOldVersions,
         hits,
         t,
     );

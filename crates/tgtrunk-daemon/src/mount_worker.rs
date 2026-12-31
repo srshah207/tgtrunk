@@ -723,7 +723,9 @@ where
                     }
                 }
                 QueueJobKind::DeleteSupersededMsg => {
-                    if let Some(msg_id) = job.target_msg_id {
+                    if !ws.load_ui_preferences()?.keep_old_versions
+                        && let Some(msg_id) = job.target_msg_id
+                    {
                         channel_delete_ids.push(msg_id);
                     }
                     store.complete_job(job.id)?;
