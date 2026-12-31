@@ -27,6 +27,9 @@ pub enum MappingConflict {
         channel_title: String,
         existing_folder_display: String,
     },
+    OverlapsMountRoot {
+        mount_root_display: String,
+    },
     FolderNotAccessible {
         path_display: String,
     },
@@ -62,6 +65,9 @@ impl MappingConflict {
                 existing_folder_display,
             } => format!(
                 "! This folder overlaps \"{existing_folder_display}\" already synced to # {channel_title}. Pick a separate folder or a different channel."
+            ),
+            Self::OverlapsMountRoot { mount_root_display } => format!(
+                "! This folder overlaps TgTrunk's virtual cloud drive ({mount_root_display}). Pick a separate folder."
             ),
             Self::FolderNotAccessible { path_display } => {
                 format!("! Folder \"{path_display}\" is missing or can't be opened.")
@@ -154,7 +160,8 @@ pub fn resolve_default_subfolder(
     Some(disambiguate_leaf_prefix(&leaf, &used))
 }
 
-/// Checks a candidate binding against existing `bindings` for real N:M conflicts only.
+/// Checks a candidate binding against existing `bindings` plus an optional virtual `mount_root`.
+#[allow(clippy::too_many_arguments)]
 pub fn check_binding_conflict(
     local_root: &Path,
     channel_id: ChannelId,
@@ -162,9 +169,18 @@ pub fn check_binding_conflict(
     remote_prefix: Option<&RelPath>,
     bindings: &[BindingStatus],
     _all_channels: &[ChannelOption],
+    mount_root: Option<&Path>,
     os: HostOs,
 ) -> Option<MappingConflict> {
     let cand_local = local_root.to_string_lossy();
+    if let Some(mount) = mount_root {
+        let mount_str = mount.to_string_lossy();
+        if os_path::paths_overlap_for_os(&cand_local, &mount_str, os) {
+            return Some(MappingConflict::OverlapsMountRoot {
+                mount_root_display: os_path::normalize_display_for_os(&mount_str, os),
+            });
+        }
+    }
     for b in bindings {
         if b.binding.channel_id != channel_id {
             continue;
@@ -266,14 +282,7 @@ fn binding_folder_leaf(b: &BindingStatus, os: HostOs) -> String {
 }
 
 fn remote_prefixes_overlap(a: &str, b: &str) -> bool {
-    let a = a.trim_matches('/');
-    let b = b.trim_matches('/');
-    if a.is_empty() || b.is_empty() {
-        return true;
-    }
-    a == b
-        || a.strip_prefix(b).is_some_and(|r| r.starts_with('/'))
-        || b.strip_prefix(a).is_some_and(|r| r.starts_with('/'))
+    tgtrunk_model::remote_prefixes_overlap(a, b)
 }
 
 #[cfg(test)]
@@ -376,15 +385,16 @@ mod tests {
         let disambig =
             resolve_default_subfolder("/home/dev/other/Work", shared, &bindings, HostOs::Linux);
         assert_eq!(disambig.as_ref().map(RelPath::as_str), Some("Work-2"));
-        // Linux: `/home/dev/work` != `/home/dev/Work` so distinct subfolder is allowed.
+        // Linux: `/home/dev/work` != `/home/dev/Work` locally; distinct remote subfolder is allowed.
         assert!(
             check_binding_conflict(
                 Path::new("/home/dev/work"),
                 shared,
                 "Shared",
-                Some(&RelPath::parse("work").unwrap()),
+                Some(&RelPath::parse("work-linux").unwrap()),
                 &bindings,
                 &[],
+                None,
                 HostOs::Linux,
             )
             .is_none()
@@ -398,9 +408,74 @@ mod tests {
                 Some(&RelPath::parse("other").unwrap()),
                 &bindings,
                 &[],
+                None,
                 HostOs::MacOs,
             ),
             Some(MappingConflict::LocalFolderOverlapsSameChannel { .. })
+        ));
+    }
+
+    #[test]
+    fn remote_prefixes_overlap_is_case_insensitive_in_conflict_check() {
+        let shared = ChannelId::new(-1_010);
+        let bindings = vec![mk_binding(shared, "/home/dev/Work", Some("Work"))];
+        assert!(matches!(
+            check_binding_conflict(
+                Path::new("/home/dev/Other"),
+                shared,
+                "Shared",
+                Some(&RelPath::parse("work").unwrap()),
+                &bindings,
+                &[],
+                None,
+                HostOs::Linux,
+            ),
+            Some(MappingConflict::ChannelSubfolderOverlap { .. })
+        ));
+        assert!(matches!(
+            check_binding_conflict(
+                Path::new("/home/dev/Other"),
+                shared,
+                "Shared",
+                Some(&RelPath::parse("WORK/Sub").unwrap()),
+                &bindings,
+                &[],
+                None,
+                HostOs::Linux,
+            ),
+            Some(MappingConflict::ChannelSubfolderOverlap { .. })
+        ));
+    }
+
+    #[test]
+    fn mount_root_overlap_is_blocked_in_conflict_check() {
+        let ch = ChannelId::new(-1_011);
+        let mount_root = Path::new(r"C:\Users\dev\TgTrunk");
+        assert!(matches!(
+            check_binding_conflict(
+                Path::new(r"C:\Users\dev\TgTrunk\Sub"),
+                ch,
+                "Main",
+                Some(&RelPath::parse("Sub").unwrap()),
+                &[],
+                &[],
+                Some(mount_root),
+                HostOs::Windows,
+            ),
+            Some(MappingConflict::OverlapsMountRoot { .. })
+        ));
+        assert!(matches!(
+            check_binding_conflict(
+                Path::new(r"c:\users\dev\tgtrunk"),
+                ch,
+                "Main",
+                Some(&RelPath::parse("Main").unwrap()),
+                &[],
+                &[],
+                Some(mount_root),
+                HostOs::Windows,
+            ),
+            Some(MappingConflict::OverlapsMountRoot { .. })
         ));
     }
 }

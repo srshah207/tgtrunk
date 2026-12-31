@@ -11,6 +11,9 @@ use crate::types::{BindingId, NodeId, RelPath, Sha256Hex};
 /// Ownership marker written at the root of an owned `TgTrunk` virtual mount directory.
 pub const MOUNT_MARKER_FILE: &str = ".tgtrunk-mount";
 
+/// Default virtual mount folder name under the user's home directory across all frontends.
+pub const DEFAULT_MOUNT_DIR_NAME: &str = "TgTrunk";
+
 /// Hydration lifecycle state persisted per node for mount-only bindings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HydrationState {

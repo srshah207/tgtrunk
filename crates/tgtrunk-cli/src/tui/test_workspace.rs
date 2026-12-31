@@ -162,7 +162,7 @@ fn toast_stack_caps_three_pauses_on_hover_and_dismisses_on_click() {
     term.draw(|f| stack.render(f, f.area(), &t)).expect("draw");
     let hit = stack.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: 70,
+        column: 85,
         row: 24,
         modifiers: KeyModifiers::NONE,
     });

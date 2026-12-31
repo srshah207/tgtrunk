@@ -476,3 +476,49 @@ fn general_notifications_renders_three_state_selector_updating_ssot() {
         matches!(act, Some(Action::UpdatePreferences(p)) if p.desktop_notify_mode == DesktopNotifyMode::Sound)
     );
 }
+
+#[test]
+fn settings_screen_renders_active_toasts() {
+    let mut s = sample_state();
+    s.screen = super::state::ActiveScreen::Settings;
+    let t = theme();
+    let tech = TechnicalPaths {
+        data_dir: PathBuf::from(r"C:\data"),
+        db_path: PathBuf::from(r"C:\data\local.db"),
+        log_path: PathBuf::from(r"C:\data\tgtrunk.log"),
+        device_id: None,
+        tdlib_cache_bytes: 0,
+    };
+    let mut views = super::runtime::UiViews::new(&s, tech);
+    views.mac_settings_tab = MacSettingsTab::SyncRules;
+    views.workspace.toasts.push(
+        "Updated sync settings for \"Photos\" · Freed 1 file (77 B)",
+        super::toast::ToastTone::Ok,
+        std::time::Instant::now(),
+    );
+    let mut hits = super::actions::HitRegistry::default();
+    let mut term = Terminal::new(TestBackend::new(114, 38)).expect("term");
+    term.draw(|f| {
+        super::runtime::render_screen(
+            f,
+            &s,
+            &mut views,
+            &t,
+            &mut hits,
+            100,
+            super::onboarding_port::RenderClock::default(),
+        );
+    })
+    .expect("draw");
+    let txt: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    assert!(
+        txt.contains("Freed 1 file (77 B)"),
+        "Settings screen must render active toast messages:\n{txt}"
+    );
+}

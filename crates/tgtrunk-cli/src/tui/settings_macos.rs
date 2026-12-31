@@ -200,8 +200,9 @@ fn dispatch_target(
             .bindings
             .iter()
             .find(|b| b.binding.binding_id == bid)
-            .map(|b| {
-                Action::OpenExternal(crate::display_binding_root(b.binding.local_root.as_deref()))
+            .and_then(|b| {
+                crate::binding_open_target(b.binding.local_root.as_deref())
+                    .map(Action::OpenExternal)
             }),
         SettingsHitTarget::BindingSync(bid) => Some(Action::TriggerSyncBinding(bid)),
         SettingsHitTarget::BindingFreeSpace(bid) => Some(Action::EvictBindingLocalFiles(bid)),

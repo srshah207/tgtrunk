@@ -1036,6 +1036,29 @@ pub struct EvictionSummary {
     pub kept_unsynced_files: usize,
 }
 
+/// Result of updating a binding, surfacing transition flags and any immediate eviction stats.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingUpdateOutcome {
+    pub binding: SyncBinding,
+    pub prefix_changed: bool,
+    pub switched_to_mirror: bool,
+    pub eviction: Option<EvictionSummary>,
+}
+
+/// Case-insensitive subtree overlap check shared across backend and all frontends.
+/// Virtual Telegram subfolders ignore ASCII case so Linux cannot create Windows/macOS collisions.
+pub fn remote_prefixes_overlap(a: &str, b: &str) -> bool {
+    let a = a.trim_matches('/');
+    let b = b.trim_matches('/');
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    let (la, lb) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    la == lb
+        || la.strip_prefix(&lb).is_some_and(|r| r.starts_with('/'))
+        || lb.strip_prefix(&la).is_some_and(|r| r.starts_with('/'))
+}
+
 /// Read-only plan summary shown before starting a new binding's first sync.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DryRunPreview {

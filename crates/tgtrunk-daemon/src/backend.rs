@@ -162,9 +162,10 @@ impl CoordinatorDaemonBackend {
     }
 
     fn effective_mount_root(&self) -> Option<PathBuf> {
-        self.mount_root_override
-            .clone()
-            .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().join("TgTrunk")))
+        self.mount_root_override.clone().or_else(|| {
+            directories::BaseDirs::new()
+                .map(|d| d.home_dir().join(tgtrunk_model::DEFAULT_MOUNT_DIR_NAME))
+        })
     }
 
     fn ensure_not_overlapping_mount_root(&self, local_root: &Path) -> Result<(), TgTrunkError> {

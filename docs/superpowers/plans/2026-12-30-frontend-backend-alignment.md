@@ -70,7 +70,7 @@ TARGET (single owner)
 - [x] **2.3 Fold `ExtraUiPrefs` into `UiPreferences` & apply `start_at_login` on boot** — done (migration `0009`, SSOT + consumers).
   - Eliminate the shadow `ExtraUiPrefs` struct (`crates/tgtrunk-cli/src/tui/state.rs:137-162`): move real settings into `ui_preferences`/`UiPreferences` via migration, remove dead toggles, render `DesktopNotifyMode` as a 3-state selector (`Off | Silent | Sound`), and wire `default_sync_mode` into `AddSyncSheet`.
   - Apply saved `ui_preferences.start_at_login` inside `tgtrunkd` startup (`crates/tgtrunk-daemon/src/backend.rs:181-195,1530-1536`).
-- [ ] **2.4 Align TUI path, promotion, rule-update & GC parity** (~1.5 hrs)
+- [x] **2.4 Align TUI path, promotion, rule-update & GC parity** — done.
   - Make `mapping_conflict.rs:249-258` `remote_prefixes_overlap` case-insensitive to match `namespace.rs:274-284`.
   - Enforce `mount_root` (`~/TgTrunk`) overlap check in TUI and stop passing `"TgTrunk mount"` to `open_external`.
   - Route `OnboardingIntent::Finish` and legacy `AddFolder` through `add_binding_with_promotion` (`dispatch.rs:647,1010`), fix partial-commit reload, preserve `local_dismissed` selectively on `OnDemand -> Mirror` (`coordinator.rs:783-795`), surface `EvictionSummary` and re-sync on `remote_prefix` change (`backend_tasks.rs:171-190`), and wire `.with_snapshot_index(...)` (`tui/backend.rs:111-118`).

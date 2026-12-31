@@ -579,6 +579,18 @@ pub(crate) fn display_binding_root(root: Option<&Path>) -> String {
     root.map_or_else(|| "TgTrunk mount".to_owned(), display_path)
 }
 
+pub(crate) fn default_mount_root() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|d| d.home_dir().join(tgtrunk_model::DEFAULT_MOUNT_DIR_NAME))
+}
+
+/// Resolves an openable filesystem path for a binding (never returns the `"TgTrunk mount"` label).
+pub(crate) fn binding_open_target(root: Option<&Path>) -> Option<String> {
+    match root {
+        Some(path) => Some(display_path(path)),
+        None => default_mount_root().map(|p| display_path(&p)),
+    }
+}
+
 fn display_path(path: &Path) -> String {
     strip_verbatim_prefix(path.to_path_buf())
         .display()

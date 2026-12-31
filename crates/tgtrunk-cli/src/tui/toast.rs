@@ -113,8 +113,7 @@ impl ToastStack {
         if self.items.is_empty() || bounds.width < 28 || bounds.height < 6 {
             return;
         }
-        let pill_w = bounds.width.saturating_sub(4).clamp(24, 44);
-        let x = bounds.right().saturating_sub(pill_w + 1);
+        let max_w = bounds.width.saturating_sub(4).clamp(24, 96);
         let show_shadow = bounds.width >= 90
             && !matches!(t.color_profile, TermProfile::NoColor | TermProfile::NoTty);
         for (i, item) in self.items.iter_mut().take(MAX_VISIBLE_TOASTS).enumerate() {
@@ -123,6 +122,10 @@ impl ToastStack {
             if bounds.height < bottom_offset + 1 {
                 break;
             }
+            let needed =
+                u16::try_from(super::text_fit::display_width(&item.message) + 6).unwrap_or(max_w);
+            let pill_w = needed.clamp(24, max_w);
+            let x = bounds.right().saturating_sub(pill_w + 1);
             let y = bounds.bottom().saturating_sub(bottom_offset);
             let rect = Rect::new(x, y, pill_w, 3);
             item.area = rect;

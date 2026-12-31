@@ -4011,3 +4011,122 @@ async fn coordinator_list_statuses_includes_mount_only_bindings() {
         "list_statuses must include mount-only bindings, got {statuses:?}"
     );
 }
+
+#[tokio::test]
+async fn ondemand_to_mirror_preserves_non_missing_synced_local_dismissed() {
+    let clock = Arc::new(FakeClock::new(1_766_842_000));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("SelectiveDismiss")
+        .await
+        .expect("ch");
+    let root = TempDir::new().expect("root");
+    write_file(root.path(), "evicted.bin", b"evicted-bytes");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let coord = build_coordinator(Arc::clone(&transport), Arc::clone(&store), clock, 1041);
+    let b = coord
+        .add_binding(
+            root.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Docs")),
+            SyncMode::OnDemand,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add binding");
+    let _ = coord.sync_binding(b.binding_id).await.expect("initial");
+
+    // Evicted file remains in `synced_files` and missing on disk -> must download back on Mirror.
+    let ev = coord
+        .evict_binding_local_files(b.binding_id, &std::collections::HashSet::new())
+        .expect("evict");
+    assert_eq!(ev.evicted_files, 1);
+
+    // Explicitly dismissed node absent from `synced_files` -> must stay dismissed on Mirror.
+    let keep_dismissed = tgtrunk_model::NodeId::new();
+    store
+        .binding_store(b.binding_id)
+        .mark_local_dismissed(&keep_dismissed, &rel("old_deleted.pdf"))
+        .expect("mark dismissed");
+
+    let _ = coord
+        .update_binding(tgtrunk_model::BindingUpdate {
+            binding_id: b.binding_id,
+            sync_mode: SyncMode::Mirror,
+            delete_policy: DeletePolicy::KeepRemote,
+            remote_prefix: Some(rel("Docs")),
+            evict_synced_local_now: false,
+        })
+        .await
+        .expect("switch to mirror");
+
+    let dismissed_after = store
+        .binding_store(b.binding_id)
+        .list_local_dismissed()
+        .expect("list dismissed");
+    assert!(
+        dismissed_after.contains(&keep_dismissed),
+        "must preserve local_dismissed entries not tied to missing synced_files rows"
+    );
+    let summary = coord.sync_binding(b.binding_id).await.expect("sync");
+    assert_eq!(summary.downloaded, 1);
+    assert_eq!(
+        std::fs::read(root.path().join("evicted.bin")).expect("read"),
+        b"evicted-bytes"
+    );
+}
+
+#[tokio::test]
+async fn update_binding_with_summary_reports_eviction_and_prefix_changed() {
+    let clock = Arc::new(FakeClock::new(1_766_842_100));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("UpdateOutcome")
+        .await
+        .expect("ch");
+    let root = TempDir::new().expect("root");
+    write_file(root.path(), "movie.bin", b"0123456789abcdef");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let coord = build_coordinator(Arc::clone(&transport), Arc::clone(&store), clock, 1042);
+    let b = coord
+        .add_binding(
+            root.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Trips")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add binding");
+    let _ = coord.sync_binding(b.binding_id).await.expect("initial");
+
+    let ev_outcome = coord
+        .update_binding_with_summary(tgtrunk_model::BindingUpdate {
+            binding_id: b.binding_id,
+            sync_mode: SyncMode::OnDemand,
+            delete_policy: DeletePolicy::KeepRemote,
+            remote_prefix: Some(rel("Trips")),
+            evict_synced_local_now: true,
+        })
+        .await
+        .expect("mirror to on-demand with evict");
+    assert!(!ev_outcome.prefix_changed);
+    assert!(!ev_outcome.switched_to_mirror);
+    let ev = ev_outcome.eviction.expect("must return EvictionSummary");
+    assert_eq!(ev.evicted_files, 1);
+    assert_eq!(ev.freed_bytes, 16);
+
+    let rename_outcome = coord
+        .update_binding_with_summary(tgtrunk_model::BindingUpdate {
+            binding_id: b.binding_id,
+            sync_mode: SyncMode::OnDemand,
+            delete_policy: DeletePolicy::KeepRemote,
+            remote_prefix: Some(rel("Europe2026")),
+            evict_synced_local_now: false,
+        })
+        .await
+        .expect("rename prefix in on-demand");
+    assert!(rename_outcome.prefix_changed);
+    assert!(!rename_outcome.switched_to_mirror);
+    assert!(rename_outcome.eviction.is_none());
+}

@@ -318,9 +318,9 @@ pub fn handle_key(
                 .bindings
                 .iter()
                 .find(|b| Some(b.binding.binding_id) == active_id)?;
-            Some(Action::OpenExternal(crate::display_binding_root(
+            Some(Action::OpenExternal(crate::binding_open_target(
                 b.binding.local_root.as_deref(),
-            )))
+            )?))
         }
         KeyCode::Char('a') => Some(Action::Navigate(ActiveScreen::AddFolder)),
         KeyCode::Up | KeyCode::Char('k') => {

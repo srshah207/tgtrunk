@@ -509,6 +509,7 @@ pub fn render_screen(
                     .modals
                     .set_chrome(super::modal_host::ModalKind::ConfirmDialog(bid), ch);
             }
+            views.workspace.toasts.render(frame, area, theme);
         }
     }
     if let Some((idx, ref content)) = views.quick_look

@@ -732,63 +732,24 @@ fn apply_onboarding_intent(
                 return Some(Action::Navigate(ActiveScreen::Files));
             }
             if let Some(coord) = ctx.coordinator.clone() {
-                let mut errors = Vec::new();
-                for draft in mappings {
-                    if !draft.local_root.is_dir() {
-                        errors.push(format!(
-                            "Folder does not exist: {}",
-                            draft.local_root.display()
-                        ));
-                        continue;
-                    }
-                    let root = strip_verbatim_prefix(
-                        fs::canonicalize(&draft.local_root).unwrap_or(draft.local_root),
+                let mount_root = crate::default_mount_root();
+                let (valid_reqs, errors) =
+                    partition_onboarding_mappings(mappings, mount_root.as_deref());
+                let added_any = !valid_reqs.is_empty();
+                if added_any {
+                    backend::spawn_add_bindings_with_promotion(
+                        coord,
+                        valid_reqs,
+                        ctx.msg_tx.clone(),
                     );
-                    match coord.add_binding(
-                        &root,
-                        draft.channel_id,
-                        &draft.channel_title,
-                        draft.remote_prefix,
-                        draft.sync_mode,
-                        draft.delete_policy,
-                    ) {
-                        Ok(b) => {
-                            backend::spawn_sync_binding(
-                                Arc::clone(&coord),
-                                b.binding_id,
-                                ctx.msg_tx.clone(),
-                            );
-                        }
-                        Err(err) => {
-                            let raw = err.to_string();
-                            let channels: Vec<_> = views
-                                .onboarding
-                                .channels
-                                .iter()
-                                .map(|c| super::add_folder::ChannelOption {
-                                    channel_id: c.channel_id,
-                                    title: c.title.clone(),
-                                })
-                                .collect();
-                            let msg = super::mapping_conflict::map_backend_binding_error(
-                                &raw,
-                                draft.channel_id,
-                                &draft.channel_title,
-                                &state.bindings,
-                                &channels,
-                                super::os_path::HostOs::current(),
-                            )
-                            .map_or(raw, |c| c.to_user_message());
-                            errors.push(msg);
-                        }
-                    }
+                    // Reload even on partial failures so already-accepted bindings never stay hidden.
+                    ctx.schedule_reload();
                 }
                 if let Some(first_err) = errors.into_iter().next() {
                     views.onboarding.auth_error = Some(first_err);
                     return None;
                 }
                 views.onboarding.auth_error = None;
-                ctx.schedule_reload();
                 state.screen = ActiveScreen::Files;
                 None
             } else {
@@ -1001,30 +962,41 @@ pub(super) fn submit_add_folder(state: &mut AppState, views: &mut UiViews, ctx: 
         return;
     };
     let (mode, policy) = (views.add_folder.sync_mode, views.add_folder.delete_policy);
+    let mount_root = crate::default_mount_root();
+    let os = super::os_path::HostOs::current();
+    if let Some(conflict) = super::mapping_conflict::check_binding_conflict(
+        &root,
+        ch.channel_id,
+        &ch.title,
+        prefix.as_ref(),
+        &state.bindings,
+        &views.add_folder.channels,
+        mount_root.as_deref(),
+        os,
+    ) {
+        views.add_folder.error = Some(conflict.to_user_message());
+        return;
+    }
     if let Some(coord) = ctx.coordinator.clone() {
-        match coord.add_binding(&root, ch.channel_id, &ch.title, prefix, mode, policy) {
-            Ok(b) => {
-                views.add_folder.error = None;
-                views.add_folder.preview = DryRunCounts::default();
-                ctx.cancel_add_folder_pending();
-                ctx.schedule_reload();
-                state.screen = ActiveScreen::Files;
-                backend::spawn_sync_binding(coord, b.binding_id, ctx.msg_tx.clone());
-            }
-            Err(err) => {
-                let raw = err.to_string();
-                let msg = super::mapping_conflict::map_backend_binding_error(
-                    &raw,
-                    ch.channel_id,
-                    &ch.title,
-                    &state.bindings,
-                    &views.add_folder.channels,
-                    super::os_path::HostOs::current(),
-                )
-                .map_or(raw, |c| c.to_user_message());
-                views.add_folder.error = Some(msg);
-            }
-        }
+        let leaf = super::workspace::leaf_folder_name(Some(&root));
+        views.add_folder.error = None;
+        views.add_folder.preview = DryRunCounts::default();
+        ctx.cancel_add_folder_pending();
+        ctx.schedule_reload();
+        state.screen = ActiveScreen::Files;
+        backend::spawn_add_binding_with_promotion(
+            coord,
+            backend::AddBindingRequest {
+                local_root: root,
+                channel_id: ch.channel_id,
+                channel_title: ch.title,
+                remote_prefix: prefix,
+                sync_mode: mode,
+                delete_policy: policy,
+                leaf_label: leaf,
+            },
+            ctx.msg_tx.clone(),
+        );
     } else if let Some(tr) = ctx.transport.clone() {
         let binding = tgtrunk_model::SyncBinding {
             binding_id: BindingId::new(),
@@ -1158,6 +1130,7 @@ pub(super) fn trigger_add_sync_preview(
         suggested.as_str().clone_into(&mut sheet.subfolder);
     }
     let prefix = sheet.parsed_prefix();
+    let mount_root = crate::default_mount_root();
     if let Some(conflict) = super::mapping_conflict::check_binding_conflict(
         &root,
         ch.channel_id,
@@ -1165,6 +1138,7 @@ pub(super) fn trigger_add_sync_preview(
         prefix.as_ref(),
         &state.bindings,
         &sheet.channels,
+        mount_root.as_deref(),
         os,
     ) {
         if let Some(c) = ctx.preview_cancel.take() {
@@ -1228,6 +1202,7 @@ pub(super) fn commit_add_sync_sheet(
     };
     let root = super::os_path::normalize_existing_for_os(&raw_root, os);
     let prefix = sheet.parsed_prefix();
+    let mount_root = crate::default_mount_root();
     if let Some(conflict) = super::mapping_conflict::check_binding_conflict(
         &root,
         ch.channel_id,
@@ -1235,6 +1210,7 @@ pub(super) fn commit_add_sync_sheet(
         prefix.as_ref(),
         &state.bindings,
         &sheet.channels,
+        mount_root.as_deref(),
         os,
     ) {
         sheet.preview = super::add_sync_sheet::AddSyncPreview::Blocked(conflict);
@@ -1269,4 +1245,49 @@ pub(super) fn commit_add_sync_sheet(
         },
         ctx.msg_tx.clone(),
     );
+}
+
+/// Splits onboarding folder drafts into validated binding requests and plain-English errors.
+pub(super) fn partition_onboarding_mappings(
+    mappings: Vec<super::onboarding_port::FirstSyncDraft>,
+    mount_root: Option<&std::path::Path>,
+) -> (Vec<backend::AddBindingRequest>, Vec<String>) {
+    let os = super::os_path::HostOs::current();
+    let mut valid = Vec::new();
+    let mut errors = Vec::new();
+    for draft in mappings {
+        if !draft.local_root.is_dir() {
+            errors.push(format!(
+                "Folder does not exist: {}",
+                draft.local_root.display()
+            ));
+            continue;
+        }
+        let root =
+            strip_verbatim_prefix(fs::canonicalize(&draft.local_root).unwrap_or(draft.local_root));
+        if let Some(conflict) = super::mapping_conflict::check_binding_conflict(
+            &root,
+            draft.channel_id,
+            &draft.channel_title,
+            draft.remote_prefix.as_ref(),
+            &[],
+            &[],
+            mount_root,
+            os,
+        ) {
+            errors.push(conflict.to_user_message());
+            continue;
+        }
+        let leaf_label = super::workspace::leaf_folder_name(Some(&root));
+        valid.push(backend::AddBindingRequest {
+            local_root: root,
+            channel_id: draft.channel_id,
+            channel_title: draft.channel_title,
+            remote_prefix: draft.remote_prefix,
+            sync_mode: draft.sync_mode,
+            delete_policy: draft.delete_policy,
+            leaf_label,
+        });
+    }
+    (valid, errors)
 }

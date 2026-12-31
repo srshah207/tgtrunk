@@ -695,6 +695,16 @@ where
 
     /// Updates an existing binding's mode, delete policy, and virtual subfolder without restart.
     pub async fn update_binding(&self, update: BindingUpdate) -> Result<SyncBinding, TgTrunkError> {
+        self.update_binding_with_summary(update)
+            .await
+            .map(|out| out.binding)
+    }
+
+    /// Updates binding sync rules and returns transition flags plus any eviction summary.
+    pub async fn update_binding_with_summary(
+        &self,
+        update: BindingUpdate,
+    ) -> Result<tgtrunk_model::BindingUpdateOutcome, TgTrunkError> {
         let current = self
             .workspace_store
             .get_binding(update.binding_id)?
@@ -713,23 +723,10 @@ where
             ));
         }
         if let Some(req) = update.remote_prefix.as_ref() {
-            let req_norm = req.as_str().trim_matches('/').to_ascii_lowercase();
             for sib in &siblings {
-                let sib_norm = sib
-                    .remote_prefix
-                    .as_ref()
-                    .map_or("", RelPath::as_str)
-                    .trim_matches('/')
-                    .to_ascii_lowercase();
-                let overlaps = sib_norm.is_empty()
-                    || req_norm == sib_norm
-                    || req_norm
-                        .strip_prefix(&sib_norm)
-                        .is_some_and(|r| r.starts_with('/'))
-                    || sib_norm
-                        .strip_prefix(&req_norm)
-                        .is_some_and(|r| r.starts_with('/'));
-                if overlaps {
+                let sib_raw = sib.remote_prefix.as_ref().map_or("", RelPath::as_str);
+                if tgtrunk_model::remote_prefixes_overlap(req.as_str(), sib_raw) {
+                    let sib_norm = sib_raw.trim_matches('/').to_ascii_lowercase();
                     return Err(TgTrunkError::InvalidState(format!(
                         "channel subtree '/{req}' overlaps existing binding subtree '/{sib_norm}'"
                     )));
@@ -810,10 +807,17 @@ where
             )?;
             self.watch_reload.notify_one();
         }
-        if update.evict_synced_local_now && updated.sync_mode == SyncMode::OnDemand {
-            let _ = self.evict_binding_local_files(updated.binding_id, &HashSet::new())?;
-        }
-        Ok(updated)
+        let eviction = if update.evict_synced_local_now && updated.sync_mode == SyncMode::OnDemand {
+            Some(self.evict_binding_local_files(updated.binding_id, &HashSet::new())?)
+        } else {
+            None
+        };
+        Ok(tgtrunk_model::BindingUpdateOutcome {
+            binding: updated,
+            prefix_changed,
+            switched_to_mirror,
+            eviction,
+        })
     }
 
     /// Clears stale synced rows and dismissals for missing files on `OnDemand -> Mirror` so planner downloads safely.
@@ -827,14 +831,12 @@ where
         };
         let fs_arc = (self.fs_factory)(root);
         let store = self.workspace_store.binding_store(binding_id);
+        // Only clear dismissals tied to missing `synced_files` rows; preserve unrelated dismissals.
         for entry in store.list_synced_files()? {
             if !fs_arc.absolute_path(&entry.rel_path).exists() {
                 store.delete_synced_file(&entry.node_id)?;
                 store.clear_local_dismissed(&entry.node_id)?;
             }
-        }
-        for node_id in store.list_local_dismissed()? {
-            store.clear_local_dismissed(&node_id)?;
         }
         Ok(())
     }

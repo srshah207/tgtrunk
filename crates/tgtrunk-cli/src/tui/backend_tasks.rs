@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tgtrunk_model::{BindingId, ChannelId, DeletePolicy, NodeId, RelPath, SyncMode};
+use tgtrunk_model::{
+    BindingId, ChannelId, DeletePolicy, EvictionSummary, NodeId, RelPath, SyncMode,
+};
 use tgtrunk_secrets::KeyringSecretStore;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -124,46 +126,75 @@ pub fn spawn_add_binding_with_promotion(
     req: AddBindingRequest,
     tx: mpsc::Sender<RuntimeMsg>,
 ) {
+    spawn_add_bindings_with_promotion(coordinator, vec![req], tx);
+}
+
+/// Promotes and inserts multiple bindings sequentially so sibling roots never race.
+pub fn spawn_add_bindings_with_promotion(
+    coordinator: Arc<CliCoordinator>,
+    reqs: Vec<AddBindingRequest>,
+    tx: mpsc::Sender<RuntimeMsg>,
+) {
     tokio::spawn(async move {
-        match coordinator
-            .add_binding_with_promotion(
-                &req.local_root,
-                req.channel_id,
-                &req.channel_title,
-                req.remote_prefix,
-                req.sync_mode,
-                req.delete_policy,
-            )
-            .await
-        {
-            Ok(binding) => {
-                let scan_root = req.local_root.clone();
-                let entries = tokio::task::spawn_blocking(move || {
-                    super::file_index::scan_local_folder_meta(&scan_root)
-                })
+        for req in reqs {
+            match coordinator
+                .add_binding_with_promotion(
+                    &req.local_root,
+                    req.channel_id,
+                    &req.channel_title,
+                    req.remote_prefix,
+                    req.sync_mode,
+                    req.delete_policy,
+                )
                 .await
-                .unwrap_or_default();
-                let _ = tx
-                    .send(RuntimeMsg::LocalFolderScanned {
-                        binding_id: binding.binding_id,
-                        entries,
+            {
+                Ok(binding) => {
+                    let scan_root = req.local_root.clone();
+                    let entries = tokio::task::spawn_blocking(move || {
+                        super::file_index::scan_local_folder_meta(&scan_root)
                     })
-                    .await;
-                let _ = tx
-                    .send(RuntimeMsg::Notice(format!(
-                        "Now syncing \"{}\" → # {}",
-                        req.leaf_label, req.channel_title
-                    )))
-                    .await;
-                spawn_sync_binding(coordinator, binding.binding_id, tx);
-            }
-            Err(err) => {
-                let _ = tx
-                    .send(RuntimeMsg::TaskErr(format!("Couldn't add folder: {err}")))
-                    .await;
+                    .await
+                    .unwrap_or_default();
+                    let _ = tx
+                        .send(RuntimeMsg::LocalFolderScanned {
+                            binding_id: binding.binding_id,
+                            entries,
+                        })
+                        .await;
+                    let _ = tx
+                        .send(RuntimeMsg::Notice(format!(
+                            "Now syncing \"{}\" → # {}",
+                            req.leaf_label, req.channel_title
+                        )))
+                        .await;
+                    spawn_sync_binding(Arc::clone(&coordinator), binding.binding_id, tx.clone());
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(RuntimeMsg::TaskErr(format!("Couldn't add folder: {err}")))
+                        .await;
+                }
             }
         }
     });
+}
+
+/// Formats the user notice after updating binding rules, including reclaimed disk space if any.
+pub fn format_update_binding_notice(
+    folder_leaf: &str,
+    eviction: Option<&EvictionSummary>,
+) -> String {
+    match eviction {
+        Some(ev) => {
+            let stats = super::actions::format_eviction_toast(
+                ev.evicted_files,
+                ev.freed_bytes,
+                ev.kept_unsynced_files,
+            );
+            format!("Updated \"{folder_leaf}\" · {stats}")
+        }
+        None => format!("Updated sync settings for \"{folder_leaf}\""),
+    }
 }
 
 /// Atomically updates an existing binding's mode, delete policy, and subfolder without restart.
@@ -174,16 +205,12 @@ pub fn spawn_update_binding(
     tx: mpsc::Sender<RuntimeMsg>,
 ) {
     tokio::spawn(async move {
-        let switched_to_mirror = update.sync_mode == SyncMode::Mirror;
         let bid = update.binding_id;
-        match coordinator.update_binding(update).await {
-            Ok(_) => {
-                let _ = tx
-                    .send(RuntimeMsg::Notice(format!(
-                        "Updated sync settings for \"{folder_leaf}\""
-                    )))
-                    .await;
-                if switched_to_mirror {
+        match coordinator.update_binding_with_summary(update).await {
+            Ok(outcome) => {
+                let notice = format_update_binding_notice(&folder_leaf, outcome.eviction.as_ref());
+                let _ = tx.send(RuntimeMsg::Notice(notice)).await;
+                if outcome.switched_to_mirror || outcome.prefix_changed {
                     spawn_sync_binding(coordinator, bid, tx);
                 }
             }

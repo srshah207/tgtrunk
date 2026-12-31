@@ -380,3 +380,64 @@ fn preview_ready_discards_stale_generation_and_applies_current() {
     assert_eq!(views.add_folder.preview.cloud, 1);
     assert_eq!(views.add_folder.preview.skipped_over_limit, 1);
 }
+
+#[test]
+fn binding_open_target_uses_real_mount_root_not_display_label() {
+    let target = crate::binding_open_target(None).expect("mount root should resolve");
+    assert_ne!(target, "TgTrunk mount");
+    assert!(
+        target.ends_with(tgtrunk_model::DEFAULT_MOUNT_DIR_NAME),
+        "expected real mount path ending with {}, got {target}",
+        tgtrunk_model::DEFAULT_MOUNT_DIR_NAME
+    );
+}
+
+#[test]
+fn update_binding_notice_includes_eviction_counts_when_present() {
+    let ev = tgtrunk_model::EvictionSummary {
+        binding_id: BindingId::new(),
+        evicted_files: 2,
+        freed_bytes: 2048,
+        kept_unsynced_files: 0,
+    };
+    let with_ev = super::backend_tasks::format_update_binding_notice("Photos", Some(&ev));
+    assert!(with_ev.contains("Photos"), "got {with_ev}");
+    assert!(with_ev.contains("2 files"), "got {with_ev}");
+
+    let without_ev = super::backend_tasks::format_update_binding_notice("Photos", None);
+    assert_eq!(without_ev, "Updated sync settings for \"Photos\"");
+}
+
+#[test]
+fn onboarding_finish_helper_keeps_valid_mappings_and_reports_errors() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let valid_dir = temp.path().join("Photos");
+    fs::create_dir_all(&valid_dir).expect("mkdir");
+    let missing_dir = temp.path().join("Missing");
+    let mount_root = temp.path().join("TgTrunk");
+    let inside_mount = mount_root.join("Sub");
+    fs::create_dir_all(&inside_mount).expect("mkdir mount sub");
+    let mk_draft = |p: PathBuf| super::onboarding_port::FirstSyncDraft {
+        local_root: p,
+        channel_id: ChannelId::new(-1_001),
+        channel_title: "Main".to_owned(),
+        remote_prefix: None,
+        sync_mode: SyncMode::Mirror,
+        delete_policy: DeletePolicy::KeepRemote,
+    };
+    let (valid, errors) = super::dispatch::partition_onboarding_mappings(
+        vec![
+            mk_draft(valid_dir),
+            mk_draft(missing_dir),
+            mk_draft(inside_mount),
+        ],
+        Some(&mount_root),
+    );
+    assert_eq!(valid.len(), 1);
+    assert_eq!(errors.len(), 2);
+    assert!(
+        errors[0].contains("Folder does not exist"),
+        "got {errors:?}"
+    );
+    assert!(errors[1].contains("virtual cloud drive"), "got {errors:?}");
+}

@@ -9,7 +9,7 @@ use tgtrunk_fs::{EchoGuard, LocalFs};
 use tgtrunk_meta::LoroMetadataStore;
 use tgtrunk_model::{
     AccountInfo, BindingEvent, BindingId, ChannelSummary, DeviceId, DryRunPreview, FileSystem,
-    MetadataStore, TgTrunkError, Transport, WorkspaceStore,
+    MetadataStore, SnapshotIndexStore, TgTrunkError, Transport, WorkspaceStore,
 };
 use tgtrunk_secrets::{KEY_API_HASH, KEY_API_ID, KeyringSecretStore};
 use tgtrunk_store::SqliteWorkspaceStore;
@@ -22,10 +22,10 @@ use crate::{KEYRING_SERVICE, SystemClock, peer_id_from_device, start_tdlib_trans
 
 pub use super::backend_tasks::{
     AddBindingRequest, PreviewRequest, clear_dir_contents, dir_size_bytes,
-    spawn_add_binding_with_promotion, spawn_apply_update, spawn_confirm_deletes,
-    spawn_evict_binding, spawn_evict_single_file, spawn_fetch_node, spawn_preview_binding,
-    spawn_restart_after_sign_out, spawn_rollback_update, spawn_sync_all, spawn_sync_all_user,
-    spawn_sync_binding, spawn_update_binding, spawn_update_check,
+    spawn_add_binding_with_promotion, spawn_add_bindings_with_promotion, spawn_apply_update,
+    spawn_confirm_deletes, spawn_evict_binding, spawn_evict_single_file, spawn_fetch_node,
+    spawn_preview_binding, spawn_restart_after_sign_out, spawn_rollback_update, spawn_sync_all,
+    spawn_sync_all_user, spawn_sync_binding, spawn_update_binding, spawn_update_check,
 };
 use super::runtime::CachedSnapshot;
 use super::state::ActiveScreen;
@@ -108,14 +108,18 @@ pub fn build_coordinator(
     });
     let meta_factory: CliMetaFactory =
         Box::new(move || Ok(Arc::new(LoroMetadataStore::new(peer_id)?) as Arc<dyn MetadataStore>));
-    Ok(Arc::new(MultiBindingCoordinator::new(
-        transport,
-        ws,
-        Arc::new(SystemClock),
-        fs_factory,
-        meta_factory,
-        EngineConfig::default(),
-    )))
+    Ok(Arc::new(
+        MultiBindingCoordinator::new(
+            transport,
+            Arc::clone(&ws),
+            Arc::new(SystemClock),
+            fs_factory,
+            meta_factory,
+            EngineConfig::default(),
+        )
+        // Share the same SQLite snapshot index as `tgtrunkd` until Phase 4 removes TUI's coordinator.
+        .with_snapshot_index(ws as Arc<dyn SnapshotIndexStore>),
+    ))
 }
 
 pub fn spawn_tdlib_connect(

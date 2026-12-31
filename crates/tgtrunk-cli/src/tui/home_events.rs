@@ -207,17 +207,17 @@ fn handle_left_click(
             .bindings
             .iter()
             .find(|b| b.binding.binding_id == bid)
-            .map(|b| {
-                let shown = crate::display_binding_root(b.binding.local_root.as_deref());
+            .and_then(|b| {
+                let target = crate::binding_open_target(b.binding.local_root.as_deref())?;
                 let leaf = super::workspace::leaf_folder_name(b.binding.local_root.as_deref());
                 let rect = ws.hitmap.rect_of(HomeHitTarget::FolderCard(bid));
                 ws.trigger_open_feedback(
-                    b.binding.local_root.clone().unwrap_or_default(),
+                    std::path::PathBuf::from(&target),
                     &leaf,
                     rect,
                     Instant::now(),
                 );
-                Action::OpenExternal(shown)
+                Some(Action::OpenExternal(target))
             }),
         HomeHitTarget::FolderSync(bid) => Some(Action::TriggerSyncBinding(bid)),
         HomeHitTarget::FolderFreeSpace(bid) => Some(Action::EvictBindingLocalFiles(bid)),

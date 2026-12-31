@@ -273,13 +273,5 @@ fn local_paths_overlap(a: &Path, b: &Path) -> bool {
 }
 
 fn prefixes_overlap(a: &str, b: &str) -> bool {
-    let a = a.trim_matches('/');
-    let b = b.trim_matches('/');
-    if a.is_empty() || b.is_empty() {
-        return true;
-    }
-    let (la, lb) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
-    la == lb
-        || la.strip_prefix(&lb).is_some_and(|r| r.starts_with('/'))
-        || lb.strip_prefix(&la).is_some_and(|r| r.starts_with('/'))
+    tgtrunk_model::remote_prefixes_overlap(a, b)
 }
