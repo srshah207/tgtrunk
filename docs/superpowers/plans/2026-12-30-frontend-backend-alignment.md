@@ -62,10 +62,11 @@ TARGET (single owner)
 - [x] **2.1 Share upload caps & policy labels** — done (SSOT in `tgtrunk-model`).
   - Replace hardcoded `2 * 1024^3` (`crates/tgtrunk-cli/src/tui/file_index.rs:17-18`, `crates/tgtrunk-cli/src/main.rs:48`) with `tgtrunk_sync::MAX_FILE_BYTES_FREE` (`2_000 MiB`) and `MAX_FILE_BYTES_PREMIUM` (`4_000 MiB`).
   - Unify `SyncMode` / `DeletePolicy` labels across `crates/tgtrunk-cli/src/main.rs:1820-1830`, `crates/tgtrunk-cli/src/tui/policy_labels.rs`, and `crates/tgtrunk-cli/src/tui/add_folder_render.rs:77`.
-- [ ] **2.2 Fix Settings `BindingRemove` confirmation & in-TUI update deadlock** (~1–1.5 hrs)
-  - Gate `BindingRemove` in Sequoia Settings (`crates/tgtrunk-cli/src/tui/settings_macos.rs:195`, `settings_macos_tabs.rs:260-264`) behind the confirmation modal.
-  - Fix `spawn_apply_update` / `spawn_rollback_update` self-deadlock on TUI's own `tgtrunkd.lock` (`crates/tgtrunk-cli/src/tui/backend_tasks.rs:344,378`, `crates/tgtrunk-cli/src/daemon_client.rs:227-234`).
-  - Render `Updating`, `AfterUpdate`, and `Error` states + update/rollback buttons in Sequoia Settings (`settings_macos_tabs.rs:84-87`, `settings_macos.rs:64-97`).
+- [x] **2.2 Fix Settings `BindingRemove` confirmation & in-TUI update deadlock** — done.
+  - Gate `BindingRemove` in Sequoia Settings (`settings_macos.rs`, `runtime.rs`, `dispatch.rs`, `actions_exec.rs`) behind the confirmation modal.
+  - Fix `spawn_apply_update` / `spawn_rollback_update` self-deadlock on TUI's own `tgtrunkd.lock` (`stop_external_daemon_any_version`).
+  - Render `Updating`, `AfterUpdate`, and `Error` states + `Update Now` / `Roll Back` / `Retry` buttons in Sequoia Settings (`settings_macos_tabs.rs`).
+  - **Follow-up (once a proper release process exists):** live-verify `Update Now`, `Downloading`, `Roll Back`, `Retry`, and real in-TUI upgrade/rollback against an actual newer GitHub Release.
 - [ ] **2.3 Fold `ExtraUiPrefs` into `UiPreferences` & apply `start_at_login` on boot** (~1–1.5 hrs)
   - Eliminate the shadow `ExtraUiPrefs` struct (`crates/tgtrunk-cli/src/tui/state.rs:137-162`): move real settings into `ui_preferences`/`UiPreferences` via migration, remove dead toggles, render `DesktopNotifyMode` as a 3-state selector (`Off | Silent | Sound`), and wire `default_sync_mode` into `AddSyncSheet`.
   - Apply saved `ui_preferences.start_at_login` inside `tgtrunkd` startup (`crates/tgtrunk-daemon/src/backend.rs:181-195,1530-1536`).

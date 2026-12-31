@@ -174,6 +174,11 @@ pub async fn dispatch_action(
             }
             ctx.schedule_reload();
         }
+        Action::RequestRemoveBinding(id) => {
+            views
+                .workspace
+                .set_overlay(super::workspace::WorkspaceOverlay::ConfirmRemove(id));
+        }
         Action::ConfirmRemoveBinding(id) => {
             let res = match &ctx.coordinator {
                 Some(c) => c.remove_binding(id),

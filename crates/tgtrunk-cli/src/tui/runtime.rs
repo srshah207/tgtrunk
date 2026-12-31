@@ -489,6 +489,25 @@ pub fn render_screen(
                     .workspace
                     .modals
                     .set_chrome(super::modal_host::ModalKind::SyncSettingsRow(bid), ch);
+            } else if let super::workspace::WorkspaceOverlay::ConfirmRemove(bid) =
+                views.workspace.overlay
+            {
+                let ch = super::workspace_overlays::render_confirm_remove(
+                    frame,
+                    area,
+                    bid,
+                    state,
+                    &mut views.workspace.hitmap,
+                    views
+                        .workspace
+                        .modals
+                        .is_close_hovered(super::modal_host::ModalKind::ConfirmDialog(bid)),
+                    theme,
+                );
+                views
+                    .workspace
+                    .modals
+                    .set_chrome(super::modal_host::ModalKind::ConfirmDialog(bid), ch);
             }
         }
     }

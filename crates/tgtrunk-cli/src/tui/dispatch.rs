@@ -205,6 +205,24 @@ pub fn handle_key_event(
         }
         ActiveScreen::Activity => activity::handle_key(key, state, &mut views.activity),
         ActiveScreen::Settings => {
+            if let super::workspace::WorkspaceOverlay::ConfirmRemove(bid) = views.workspace.overlay
+            {
+                return match key.code {
+                    KeyCode::Esc => {
+                        views
+                            .workspace
+                            .set_overlay(super::workspace::WorkspaceOverlay::None);
+                        None
+                    }
+                    KeyCode::Enter => {
+                        views
+                            .workspace
+                            .set_overlay(super::workspace::WorkspaceOverlay::None);
+                        Some(Action::ConfirmRemoveBinding(bid))
+                    }
+                    _ => None,
+                };
+            }
             super::settings_macos::handle_key(key, state, &mut views.mac_settings_tab)
         }
     }
@@ -527,12 +545,20 @@ pub(super) fn handle_mouse_event_live(
             }
             super::workspace::handle_mouse(mouse, state, &mut views.workspace)
         }
-        ActiveScreen::Settings => super::settings_macos::handle_mouse(
-            mouse,
-            state,
-            &mut views.mac_settings_tab,
-            &views.mac_settings_hits,
-        ),
+        ActiveScreen::Settings => {
+            if matches!(
+                views.workspace.overlay,
+                super::workspace::WorkspaceOverlay::ConfirmRemove(_)
+            ) {
+                return super::workspace::handle_mouse(mouse, state, &mut views.workspace);
+            }
+            super::settings_macos::handle_mouse(
+                mouse,
+                state,
+                &mut views.mac_settings_tab,
+                &views.mac_settings_hits,
+            )
+        }
         _ => super::runtime::handle_pointer_click(mouse, hits),
     }
 }

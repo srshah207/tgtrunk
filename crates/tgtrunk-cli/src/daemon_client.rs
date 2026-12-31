@@ -221,6 +221,19 @@ pub async fn stop_daemon_before_swap(
 
 /// Stops any running `tgtrunkd` even across version mismatch, returning `true` if one was stopped.
 pub async fn stop_running_daemon_any_version(data_dir: &Path, timeout: Duration) -> Result<bool> {
+    stop_running_daemon_any_version_inner(data_dir, timeout, false).await
+}
+
+/// Stops an external `tgtrunkd` without deadlocking when the caller itself holds `tgtrunkd.lock`.
+pub async fn stop_external_daemon_any_version(data_dir: &Path, timeout: Duration) -> Result<bool> {
+    stop_running_daemon_any_version_inner(data_dir, timeout, true).await
+}
+
+async fn stop_running_daemon_any_version_inner(
+    data_dir: &Path,
+    timeout: Duration,
+    caller_holds_lock: bool,
+) -> Result<bool> {
     let endpoint = resolve_ipc_endpoint(data_dir)?;
     let lock_path = daemon_lock_path(data_dir);
     let stopped_via_ipc = match IpcDaemonClient::send_shutdown_ignoring_version(&endpoint).await {
@@ -228,7 +241,8 @@ pub async fn stop_running_daemon_any_version(data_dir: &Path, timeout: Duration)
         Err(TgTrunkError::DaemonUnavailable(_)) => false,
         Err(err) => return Err(err.into()),
     };
-    if stopped_via_ipc || is_daemon_lock_held(data_dir)? {
+    let should_wait = stopped_via_ipc || (!caller_holds_lock && is_daemon_lock_held(data_dir)?);
+    if should_wait {
         let path = lock_path.clone();
         tokio::task::spawn_blocking(move || wait_for_lock_release(&path, timeout))
             .await
@@ -358,5 +372,15 @@ mod tests {
             assert!(is_daemon_lock_held(dir.path()).expect("check held"));
         }
         assert!(!is_daemon_lock_held(dir.path()).expect("check released"));
+    }
+
+    #[tokio::test]
+    async fn stop_external_daemon_any_version_does_not_wait_on_caller_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _tui_lock = acquire_exclusive_daemon_lock(dir.path()).expect("tui lock");
+        let stopped = stop_external_daemon_any_version(dir.path(), Duration::from_millis(200))
+            .await
+            .expect("must not deadlock on caller lock");
+        assert!(!stopped);
     }
 }

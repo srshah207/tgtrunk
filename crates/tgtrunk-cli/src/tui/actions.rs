@@ -83,6 +83,7 @@ pub enum Action {
     ToggleBindingSyncMode(BindingId),
     ToggleBindingDeletePolicy(BindingId),
     ClearDismissedNodes(BindingId),
+    RequestRemoveBinding(BindingId),
     ConfirmRemoveBinding(BindingId),
     TriggerSyncAll,
     TriggerSyncBinding(BindingId),

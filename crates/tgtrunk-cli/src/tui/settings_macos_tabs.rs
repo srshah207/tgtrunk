@@ -82,31 +82,104 @@ pub fn render_general(
     );
 
     let b3 = MacCard::render(f, cards[4], Some("UPDATES"), t);
-    let upd = match &s.update_state {
-        UpdateViewState::Available(r) => format!("Update v{} available", r.version),
-        UpdateViewState::Checking => "Checking for updates…".to_owned(),
-        _ => format!("TgTrunk v{} · Up to date", env!("CARGO_PKG_VERSION")),
+    let (upd, upd_color, primary_btn, secondary_btn) = match &s.update_state {
+        UpdateViewState::Available(r) => (
+            format!("Update v{} available", r.version),
+            t.accent,
+            Some((
+                "Update Now",
+                ButtonVariant::Primary,
+                SettingsHitTarget::StartUpdate,
+            )),
+            Some(("Check for Updates", SettingsHitTarget::CheckUpdates)),
+        ),
+        UpdateViewState::Checking => ("Checking for updates…".to_owned(), t.muted, None, None),
+        UpdateViewState::Updating => (
+            "Downloading and verifying update…".to_owned(),
+            t.accent,
+            None,
+            None,
+        ),
+        UpdateViewState::AfterUpdate {
+            version,
+            previous_version,
+            ..
+        } => (
+            format!("Updated to v{version} — restart to finish"),
+            t.ok,
+            previous_version.as_ref().map(|_| {
+                (
+                    "Roll Back",
+                    ButtonVariant::Secondary,
+                    SettingsHitTarget::RollbackUpdate,
+                )
+            }),
+            None,
+        ),
+        UpdateViewState::Error(msg) => (
+            truncate_end(msg, usize::from(b3.width).saturating_sub(18)),
+            t.warn,
+            Some((
+                "Retry",
+                ButtonVariant::Secondary,
+                SettingsHitTarget::CheckUpdates,
+            )),
+            None,
+        ),
+        UpdateViewState::Idle => (
+            format!("TgTrunk v{} · Up to date", env!("CARGO_PKG_VERSION")),
+            t.text,
+            Some((
+                "Check for Updates",
+                ButtonVariant::Secondary,
+                SettingsHitTarget::CheckUpdates,
+            )),
+            None,
+        ),
     };
-    let bw = MacButton::width("Check for Updates", ButtonVariant::Secondary);
-    let row = Layout::horizontal([C::Min(10), C::Length(1), C::Length(bw)])
-        .split(Rect::new(b3.x, b3.y, b3.width, 1));
+    let mut constraints = vec![C::Min(10)];
+    if let Some((lbl, variant, _)) = primary_btn {
+        constraints.push(C::Length(1));
+        constraints.push(C::Length(MacButton::width(lbl, variant)));
+    }
+    if let Some((lbl, _)) = secondary_btn {
+        constraints.push(C::Length(1));
+        constraints.push(C::Length(MacButton::width(lbl, ButtonVariant::Secondary)));
+    }
+    let row = Layout::horizontal(constraints).split(Rect::new(b3.x, b3.y, b3.width, 1));
     f.render_widget(
         Paragraph::new(Line::styled(
             truncate_end(&upd, usize::from(row[0].width)),
-            Style::default().fg(t.text).bg(t.card_bg),
+            Style::default().fg(upd_color).bg(t.card_bg),
         )),
         row[0],
     );
-    MacButton::render_frame(
-        f,
-        row[2],
-        "Check for Updates",
-        ButtonVariant::Secondary,
-        ButtonState::Normal,
-        t.card_bg,
-        t,
-    );
-    hits.push(row[2], SettingsHitTarget::CheckUpdates);
+    let mut col_idx = 2;
+    if let Some((lbl, variant, target)) = primary_btn {
+        MacButton::render_frame(
+            f,
+            row[col_idx],
+            lbl,
+            variant,
+            ButtonState::Normal,
+            t.card_bg,
+            t,
+        );
+        hits.push(row[col_idx], target);
+        col_idx += 2;
+    }
+    if let Some((lbl, target)) = secondary_btn {
+        MacButton::render_frame(
+            f,
+            row[col_idx],
+            lbl,
+            ButtonVariant::Secondary,
+            ButtonState::Normal,
+            t.card_bg,
+            t,
+        );
+        hits.push(row[col_idx], target);
+    }
 }
 
 pub fn render_sync_rules(

@@ -69,6 +69,8 @@ pub enum SettingsHitTarget {
     ToggleNotifyDone,
     ToggleWarn2Gb,
     CheckUpdates,
+    StartUpdate,
+    RollbackUpdate,
     CycleDefaultMode,
     CycleDefaultDelete,
     ToggleKeepOldVersions,
@@ -173,6 +175,8 @@ fn dispatch_target(
         SettingsHitTarget::ToggleWarn2Gb => Some(Action::ToggleExtraPref("warn_2gb")),
         SettingsHitTarget::ToggleAnimations => Some(Action::ToggleExtraPref("animations")),
         SettingsHitTarget::CheckUpdates => Some(Action::CheckUpdates),
+        SettingsHitTarget::StartUpdate => Some(Action::StartUpdate),
+        SettingsHitTarget::RollbackUpdate => Some(Action::RollbackUpdate),
         SettingsHitTarget::CycleDefaultMode => Some(Action::ToggleExtraPref("default_mode")),
         SettingsHitTarget::CycleDefaultDelete => {
             let mut next = state.preferences.clone();
@@ -198,7 +202,7 @@ fn dispatch_target(
         SettingsHitTarget::BindingFreeSpace(bid) => Some(Action::EvictBindingLocalFiles(bid)),
         SettingsHitTarget::BindingTogglePause(bid) => Some(Action::TogglePauseBinding(bid)),
         SettingsHitTarget::BindingSettings(bid) => Some(Action::OpenSyncSettings(bid)),
-        SettingsHitTarget::BindingRemove(bid) => Some(Action::ConfirmRemoveBinding(bid)),
+        SettingsHitTarget::BindingRemove(bid) => Some(Action::RequestRemoveBinding(bid)),
         SettingsHitTarget::UpdateApiKeys => {
             Some(Action::Notice("Sign out to update API keys".to_owned()))
         }

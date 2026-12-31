@@ -342,7 +342,7 @@ pub fn spawn_apply_update(release: AvailableRelease, tx: mpsc::Sender<RuntimeMsg
             })
             .await??;
             let data_dir = crate::app_data_dir()?;
-            let was_running = crate::daemon_client::stop_running_daemon_any_version(
+            let was_running = crate::daemon_client::stop_external_daemon_any_version(
                 &data_dir,
                 crate::daemon_client::DAEMON_STOP_TIMEOUT,
             )
@@ -374,7 +374,7 @@ pub fn spawn_rollback_update(tx: mpsc::Sender<RuntimeMsg>) {
                 .ok_or_else(|| anyhow::anyhow!("executable has no parent directory"))?
                 .to_path_buf();
             let data_dir = crate::app_data_dir()?;
-            let was_running = crate::daemon_client::stop_running_daemon_any_version(
+            let was_running = crate::daemon_client::stop_external_daemon_any_version(
                 &data_dir,
                 crate::daemon_client::DAEMON_STOP_TIMEOUT,
             )

@@ -272,3 +272,128 @@ fn quick_look_cloud_and_spotlight_search_return_clean_results() {
         .collect();
     assert!(sp.contains("Spotlight") && sp.contains("Work Vault") && !sp.contains("-100999888"));
 }
+
+#[test]
+fn settings_remove_binding_requests_confirmation_instead_of_deleting() {
+    let s = sample_state();
+    let bid = s.bindings[0].binding.binding_id;
+    let tech = TechnicalPaths {
+        data_dir: PathBuf::from(r"C:\data"),
+        db_path: PathBuf::from(r"C:\data\local.db"),
+        log_path: PathBuf::from(r"C:\data\tgtrunk.log"),
+        device_id: None,
+        tdlib_cache_bytes: 0,
+    };
+    let t = theme();
+    let mut hits = settings_macos::MacSettingsHits::default();
+    let mut term = Terminal::new(TestBackend::new(110, 28)).expect("term");
+    term.draw(|f| {
+        settings_macos::render(
+            f,
+            f.area(),
+            &s,
+            MacSettingsTab::SyncRules,
+            &tech,
+            &mut hits,
+            &t,
+        );
+    })
+    .expect("draw");
+    let col = hits_col(&hits, settings_macos::SettingsHitTarget::BindingRemove(bid));
+    let row = hits_row(&hits, settings_macos::SettingsHitTarget::BindingRemove(bid));
+    let mut tab = MacSettingsTab::SyncRules;
+    let act = settings_macos::handle_mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &s,
+        &mut tab,
+        &hits,
+    );
+    assert!(
+        !matches!(act, Some(Action::ConfirmRemoveBinding(_))),
+        "Settings Remove button must NOT delete immediately without confirmation, got {act:?}"
+    );
+}
+
+#[test]
+fn general_updates_card_renders_all_states_and_action_buttons() {
+    use super::state::UpdateViewState;
+    use crate::release_updater::AvailableRelease;
+
+    let tech = TechnicalPaths {
+        data_dir: PathBuf::from(r"C:\data"),
+        db_path: PathBuf::from(r"C:\data\local.db"),
+        log_path: PathBuf::from(r"C:\data\tgtrunk.log"),
+        device_id: None,
+        tdlib_cache_bytes: 0,
+    };
+    let t = theme();
+    let draw_general = |state: &AppState| -> String {
+        let mut hits = settings_macos::MacSettingsHits::default();
+        let mut term = Terminal::new(TestBackend::new(105, 28)).expect("term");
+        term.draw(|f| {
+            settings_macos::render(
+                f,
+                f.area(),
+                state,
+                MacSettingsTab::General,
+                &tech,
+                &mut hits,
+                &t,
+            );
+        })
+        .expect("draw");
+        term.backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect()
+    };
+
+    let mut s = sample_state();
+    s.update_state = UpdateViewState::Available(AvailableRelease {
+        version: "0.2.0".to_owned(),
+        tag: "v0.2.0".to_owned(),
+        asset_name: "tgtrunk.zip".to_owned(),
+        download_url: "https://example.invalid/app.zip".to_owned(),
+        checksums_url: "https://example.invalid/SHA256SUMS.txt".to_owned(),
+        checksums_sig_url: "https://example.invalid/SHA256SUMS.txt.minisig".to_owned(),
+        release_notes: "Fixes".to_owned(),
+    });
+    let avail = draw_general(&s);
+    assert!(
+        avail.contains("Update v0.2.0 available") && avail.contains("Update Now"),
+        "Available must show Update Now button:\n{avail}"
+    );
+
+    s.update_state = UpdateViewState::Updating;
+    let updating = draw_general(&s);
+    assert!(
+        updating.contains("Updating") || updating.contains("Downloading"),
+        "Updating must not show Up to date:\n{updating}"
+    );
+    assert!(!updating.contains("Up to date"));
+
+    s.update_state = UpdateViewState::AfterUpdate {
+        version: "0.2.0".to_owned(),
+        notes: "Fixes".to_owned(),
+        previous_version: Some("0.1.0".to_owned()),
+    };
+    let after = draw_general(&s);
+    assert!(
+        after.contains("0.2.0") && after.contains("Roll Back"),
+        "AfterUpdate must show version and Roll Back button:\n{after}"
+    );
+
+    s.update_state = UpdateViewState::Error("network down".to_owned());
+    let err = draw_general(&s);
+    assert!(
+        err.contains("network down") && err.contains("Retry"),
+        "Error must show error message and Retry button:\n{err}"
+    );
+}
