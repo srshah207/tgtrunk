@@ -279,6 +279,10 @@ pub trait WorkspaceStore: Send + Sync {
     }
     fn get_binding(&self, binding_id: BindingId) -> Result<Option<SyncBinding>, TgTrunkError>;
     fn list_bindings(&self) -> Result<Vec<SyncBinding>, TgTrunkError>;
+    /// Lists mount-only bindings (`local_root IS NULL`); defaults to empty for mirror-only fakes.
+    fn list_mount_only_bindings(&self) -> Result<Vec<SyncBinding>, TgTrunkError> {
+        Ok(Vec::new())
+    }
     fn delete_binding(&self, binding_id: BindingId) -> Result<(), TgTrunkError>;
     fn binding_store(&self, binding_id: BindingId) -> Arc<dyn LocalStore>;
 

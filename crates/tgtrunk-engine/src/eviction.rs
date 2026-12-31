@@ -15,13 +15,18 @@ use tgtrunk_sync::MAX_FILE_BYTES_FREE;
 /// Evicts verified local copies inside `local_root`, returning freed bytes and kept count.
 pub fn evict_verified_local_files(
     binding_id: BindingId,
-    _sync_mode: SyncMode,
+    sync_mode: SyncMode,
     local_root: &Path,
     fs_adapter: &dyn FileSystem,
     local_store: &dyn LocalStore,
     active_transfer_paths: &HashSet<RelPath>,
     only_rel: Option<&RelPath>,
 ) -> Result<EvictionSummary, TgTrunkError> {
+    if sync_mode != SyncMode::OnDemand {
+        return Err(TgTrunkError::InvalidState(
+            "cannot evict local copies from a Mirror binding".to_owned(),
+        ));
+    }
     let synced = local_store.list_synced_files()?;
     let skipped_os = local_store.list_os_skipped()?;
     let pending_paths: HashSet<RelPath> = local_store

@@ -50,7 +50,7 @@ TARGET (single owner)
   - Released `ready_permit` / `resume_guard` / `_upload_permit` / download `_permit` before `wait_if_paused` (`crates/tgtrunk-engine/src/engine.rs`).
   - Prevented sibling `resume_guards` from starving `acquire_priority()` (`crates/tgtrunk-engine/src/concurrency.rs`).
   - Kept `delete_messages` on Pause (user choice Option 1: TDLib `sendMessage`/`uploadFile` lack native mid-send byte-range pause, so deleting stops bandwidth cleanly; UI copy will note restart-on-resume in Phase 2/4).
-- [ ] **1.5 Fix `SignOut` leak, hidden mount-only rows & eviction mode guard** (~1 hr)
+- [x] **1.5 Fix `SignOut` leak, hidden mount-only rows & eviction mode guard** — done.
   - Disconnect `rt.live_mount` (not `self.mount_provider`) and tie `wb_cancel` to `watch_cancel` in `crates/tgtrunk-daemon/src/backend.rs:878,1933-1949`.
   - Include mount-only bindings (`local_root IS NULL`) in `list_statuses` / `coordinator_or_store_statuses` (`crates/tgtrunk-store/src/workspace_store.rs:494-508`, `crates/tgtrunk-engine/src/coordinator.rs:353-354`, `crates/tgtrunk-daemon/src/backend.rs:1158-1194`).
   - Guard `_sync_mode` inside `evict_verified_local_files` (`crates/tgtrunk-engine/src/eviction.rs:18`) so `Mirror` bindings are never silently evicted.

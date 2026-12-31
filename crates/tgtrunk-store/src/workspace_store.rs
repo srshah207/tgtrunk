@@ -508,6 +508,11 @@ impl WorkspaceStore for SqliteWorkspaceStore {
         Ok(bindings)
     }
 
+    fn list_mount_only_bindings(&self) -> Result<Vec<SyncBinding>, TgTrunkError> {
+        let conn = lock_connection(&self.conn)?;
+        crate::mount_store::list_mount_only_bindings_conn(&conn)
+    }
+
     fn delete_binding(&self, binding_id: BindingId) -> Result<(), TgTrunkError> {
         let conn = lock_connection(&self.conn)?;
         conn.execute(

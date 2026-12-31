@@ -89,19 +89,27 @@ impl SqliteWorkspaceStore {
     /// Lists all mount-only bindings (`local_root IS NULL`).
     pub fn list_mount_only_bindings(&self) -> Result<Vec<SyncBinding>, TgTrunkError> {
         let conn = lock_connection(&self.conn)?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT binding_id, channel_id, local_root, remote_prefix,
-                        sync_mode, delete_policy, paused, created_at
-                 FROM sync_bindings
-                 WHERE local_root IS NULL
-                 ORDER BY created_at ASC, binding_id ASC",
-            )
-            .map_err(storage_err)?;
-        let rows = stmt.query_map([], row_to_binding).map_err(storage_err)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
+        list_mount_only_bindings_conn(&conn)
     }
+}
 
+pub(crate) fn list_mount_only_bindings_conn(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<SyncBinding>, TgTrunkError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT binding_id, channel_id, local_root, remote_prefix,
+                    sync_mode, delete_policy, paused, created_at
+             FROM sync_bindings
+             WHERE local_root IS NULL
+             ORDER BY created_at ASC, binding_id ASC",
+        )
+        .map_err(storage_err)?;
+    let rows = stmt.query_map([], row_to_binding).map_err(storage_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
+}
+
+impl SqliteWorkspaceStore {
     /// Upserts one node's hydration, pin, and staged write-back state so it survives restarts.
     pub fn upsert_mount_node_state(&self, state: &MountNodeState) -> Result<(), TgTrunkError> {
         let conn = lock_connection(&self.conn)?;

@@ -363,7 +363,8 @@ where
     }
 
     pub fn list_statuses(&self) -> Result<Vec<BindingStatus>, TgTrunkError> {
-        let bindings = self.workspace_store.list_bindings()?;
+        let mut bindings = self.workspace_store.list_bindings()?;
+        bindings.extend(self.workspace_store.list_mount_only_bindings()?);
         let channels: HashMap<ChannelId, ChannelRecord> = self
             .workspace_store
             .list_channels()?

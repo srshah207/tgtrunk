@@ -68,6 +68,7 @@ struct RuntimeState {
     transport: Option<Arc<TdlibTransport>>,
     coordinator: Option<Arc<DaemonCoordinator>>,
     live_mount: Option<Arc<dyn VirtualDriveProvider>>,
+    mount_cancel: Option<CancellationToken>,
     watch_cancel: Option<CancellationToken>,
     watch_task: Option<tokio::task::JoinHandle<()>>,
     auth_step: DaemonAuthStep,
@@ -136,6 +137,7 @@ impl CoordinatorDaemonBackend {
                 transport: None,
                 coordinator: None,
                 live_mount: None,
+                mount_cancel: None,
                 watch_cancel: None,
                 watch_task: None,
                 auth_step: DaemonAuthStep::Starting,
@@ -198,17 +200,21 @@ impl CoordinatorDaemonBackend {
     /// Cancels active watchers, awaits teardown, and closes `TDLib` before releasing `tgtrunkd.lock`.
     pub async fn stop_services(&self) {
         let _guard = self.lifecycle_lock.lock().await;
-        let (wc, wt, tr, live_mount) = {
+        let (wc, wt, mc, tr, live_mount) = {
             let mut rt = self.runtime.write().await;
             rt.coordinator = None;
             (
                 rt.watch_cancel.take(),
                 rt.watch_task.take(),
+                rt.mount_cancel.take(),
                 rt.transport.take(),
                 rt.live_mount.take(),
             )
         };
         if let Some(cancel) = wc {
+            cancel.cancel();
+        }
+        if let Some(cancel) = mc {
             cancel.cancel();
         }
         if let Some(task) = wt {
@@ -874,8 +880,15 @@ impl CoordinatorDaemonBackend {
             warn!("failed seeding PublishedIndex on cold restart: {err}");
         }
         provider.publish_entries(&entries).await?;
-        self.runtime.write().await.live_mount = Some(provider);
         let wb_cancel = self.shutdown.child_token();
+        {
+            let mut rt = self.runtime.write().await;
+            // Cancel any prior mount watcher/flush/drain loops before replacing live_mount.
+            if let Some(prev) = rt.mount_cancel.replace(wb_cancel.clone()) {
+                prev.cancel();
+            }
+            rt.live_mount = Some(provider);
+        }
         crate::mount_worker::spawn_mount_fs_watcher(
             home.clone(),
             self.mount_wb.clone(),
@@ -1192,7 +1205,9 @@ impl CoordinatorDaemonBackend {
                 .map(|c| (c.channel_id, c))
                 .collect::<std::collections::HashMap<_, _>>();
             let mut list = Vec::new();
-            for binding in self.ws.list_bindings()? {
+            let mut bindings = self.ws.list_bindings()?;
+            bindings.extend(self.ws.list_mount_only_bindings()?);
+            for binding in bindings {
                 let store = self.ws.binding_store(binding.binding_id);
                 let ch = channels.get(&binding.channel_id);
                 list.push(tgtrunk_model::BindingStatus {
@@ -1932,21 +1947,26 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
             }
             DaemonCommand::SignOut => {
                 let _guard = self.lifecycle_lock.lock().await;
-                let (wc, wt, tr) = {
+                let (wc, wt, mc, live_mount, tr) = {
                     let mut rt = self.runtime.write().await;
                     (
                         rt.watch_cancel.take(),
                         rt.watch_task.take(),
+                        rt.mount_cancel.take(),
+                        rt.live_mount.take(),
                         rt.transport.clone(),
                     )
                 };
                 if let Some(cancel) = wc {
                     cancel.cancel();
                 }
+                if let Some(cancel) = mc {
+                    cancel.cancel();
+                }
                 if let Some(task) = wt {
                     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
                 }
-                if let Some(provider) = &self.mount_provider {
+                if let Some(provider) = live_mount.as_ref().or(self.mount_provider.as_ref()) {
                     let _ = provider.disconnect_callbacks().await;
                 }
                 // Retain `rt.transport` until `log_out()` succeeds so errors never strand the daemon.
@@ -1978,5 +1998,99 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
 
     fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent> {
         self.events.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use tgtrunk_model::{MountRootConfig, VirtualMountEntry};
+
+    struct NoopAutostart;
+    impl AutoStartRegistrar for NoopAutostart {
+        fn is_enabled(&self) -> Result<bool, TgTrunkError> {
+            Ok(false)
+        }
+        fn set_enabled(&self, _enabled: bool) -> Result<(), TgTrunkError> {
+            Ok(())
+        }
+    }
+
+    struct DisconnectSpyProvider {
+        disconnected: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl VirtualDriveProvider for DisconnectSpyProvider {
+        async fn register_root(&self, _cfg: &MountRootConfig) -> Result<(), TgTrunkError> {
+            Ok(())
+        }
+        async fn unregister_root(&self) -> Result<(), TgTrunkError> {
+            Ok(())
+        }
+        async fn disconnect_callbacks(&self) -> Result<(), TgTrunkError> {
+            self.disconnected
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn publish_entries(
+            &self,
+            _entries: &[VirtualMountEntry],
+        ) -> Result<(), TgTrunkError> {
+            Ok(())
+        }
+        async fn report_hydration_progress(
+            &self,
+            _id: NodeId,
+            _done: u64,
+            _total: u64,
+        ) -> Result<(), TgTrunkError> {
+            Ok(())
+        }
+        async fn notify_entry_changed(
+            &self,
+            _entry: &VirtualMountEntry,
+        ) -> Result<(), TgTrunkError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_out_disconnects_live_mount_even_without_fallback_provider() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ws = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("ws"));
+        let backend = CoordinatorDaemonBackend::new(
+            temp.path().to_path_buf(),
+            "0.1.0",
+            ws,
+            Arc::new(NoopAutostart),
+            CancellationToken::new(),
+        )
+        .with_mount_provider(None);
+
+        let spy = Arc::new(DisconnectSpyProvider {
+            disconnected: AtomicBool::new(false),
+        });
+        let mount_cancel = CancellationToken::new();
+        {
+            let mut rt = backend.runtime.write().await;
+            rt.live_mount = Some(Arc::clone(&spy) as Arc<dyn VirtualDriveProvider>);
+            rt.mount_cancel = Some(mount_cancel.clone());
+        }
+
+        let _ = backend.handle_command(DaemonCommand::SignOut).await;
+        assert!(
+            mount_cancel.is_cancelled(),
+            "SignOut must cancel mount watcher/flush/drain token"
+        );
+        assert!(
+            spy.disconnected.load(std::sync::atomic::Ordering::SeqCst),
+            "SignOut must disconnect rt.live_mount"
+        );
+        assert!(
+            backend.runtime.read().await.live_mount.is_none(),
+            "SignOut must clear rt.live_mount"
+        );
     }
 }

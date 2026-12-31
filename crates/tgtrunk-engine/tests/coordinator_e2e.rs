@@ -3929,3 +3929,85 @@ async fn paused_download_releases_slot_so_sibling_download_completes() {
     let summary = task.await.expect("join").expect("peer sync ok");
     assert_eq!(summary.downloaded, 2);
 }
+
+#[tokio::test]
+async fn evict_binding_local_files_refuses_mirror_binding() {
+    let clock = Arc::new(FakeClock::new(1_766_840_000));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("MirrorNoEvict")
+        .await
+        .expect("ch");
+    let root = TempDir::new().expect("root");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let coord = build_coordinator(transport, store, clock, 1030);
+    let binding = coord
+        .add_binding(
+            root.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Docs")),
+            SyncMode::Mirror,
+            DeletePolicy::KeepRemote,
+        )
+        .expect("add mirror binding");
+    write_file(root.path(), "keep.txt", b"must stay on disk");
+    coord
+        .sync_binding(binding.binding_id)
+        .await
+        .expect("sync mirror");
+
+    let res =
+        coord.evict_binding_local_files(binding.binding_id, &std::collections::HashSet::new());
+    assert!(
+        matches!(res, Err(TgTrunkError::InvalidState(_))),
+        "Mirror bindings must refuse local eviction, got {res:?}"
+    );
+    assert!(
+        root.path().join("keep.txt").exists(),
+        "local copy in Mirror binding must remain on disk"
+    );
+}
+
+#[tokio::test]
+async fn coordinator_list_statuses_includes_mount_only_bindings() {
+    let clock = Arc::new(FakeClock::new(1_766_841_000));
+    let transport = Arc::new(FakeTransport::new((*clock).clone()));
+    let ch = transport
+        .create_private_channel("MountOnlyStatus")
+        .await
+        .expect("ch");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    store
+        .upsert_channel(&tgtrunk_model::ChannelRecord {
+            channel_id: ch.id,
+            title: ch.title.clone(),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            last_seen_at: Some(1),
+        })
+        .expect("upsert ch");
+    let mount_binding = tgtrunk_model::SyncBinding {
+        binding_id: tgtrunk_model::BindingId::new(),
+        channel_id: ch.id,
+        local_root: None,
+        remote_prefix: Some(rel("Cloud")),
+        sync_mode: SyncMode::OnDemand,
+        delete_policy: DeletePolicy::KeepRemote,
+        paused: false,
+        created_at: 1,
+    };
+    store
+        .create_mount_only_binding(&mount_binding)
+        .expect("create mount-only binding");
+
+    let coord = build_coordinator(transport, store, clock, 1040);
+    let statuses = coord.list_statuses().expect("list statuses");
+    assert!(
+        statuses
+            .iter()
+            .any(|s| s.binding.binding_id == mount_binding.binding_id),
+        "list_statuses must include mount-only bindings, got {statuses:?}"
+    );
+}

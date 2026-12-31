@@ -364,6 +364,50 @@ async fn create_mount_binding_dynamically_refreshes_live_provider() {
 }
 
 #[tokio::test]
+async fn list_bindings_and_status_include_mount_only_bindings() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let ws = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("ws"));
+    let backend = CoordinatorDaemonBackend::new(
+        temp.path().to_path_buf(),
+        "0.1.0",
+        Arc::clone(&ws),
+        Arc::new(NoopAutostart),
+        CancellationToken::new(),
+    )
+    .with_mount_root(temp.path().join("TgTrunk"))
+    .with_mount_provider(None);
+
+    let DaemonResponse::Binding(binding) = backend
+        .handle_command(DaemonCommand::CreateBinding(BindingDraft {
+            local_root: None,
+            channel_id: ChannelId::new(-1_099),
+            channel_title: "CloudOnly".to_owned(),
+            remote_prefix: Some(RelPath::parse("Media").expect("rel")),
+            mode: SyncMode::OnDemand,
+            delete_policy: DeletePolicy::KeepRemote,
+        }))
+        .await
+    else {
+        panic!("expected Binding response");
+    };
+
+    let DaemonResponse::Bindings(list) = backend.handle_command(DaemonCommand::ListBindings).await
+    else {
+        panic!("expected Bindings response");
+    };
+    assert!(
+        list.iter()
+            .any(|s| s.binding.binding_id == binding.binding_id),
+        "ListBindings must include mount-only bindings, got {list:?}"
+    );
+
+    let DaemonResponse::Status(status) = backend.handle_command(DaemonCommand::Status).await else {
+        panic!("expected Status response");
+    };
+    assert_eq!(status.bindings_count, 1);
+}
+
+#[tokio::test]
 async fn mirror_delete_enforces_mass_delete_guard_and_dirty_replay_validates_sha_and_size() {
     let temp = tempfile::tempdir().expect("tempdir");
     let ws = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("ws"));
