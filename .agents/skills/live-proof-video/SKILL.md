@@ -16,6 +16,8 @@ Portable, zero-hardcoded-path workflow stored in `.agents/skills/live-proof-vide
 
 ## Workflow
 
+> **Real-user rule:** Record the actual user workflow end-to-end (real file content / Explorer when relevant + real clicks/typing in the compiled TUI/CLI + privacy-cropped real Telegram Desktop). Never replace real interaction with static text/diagram slides.
+
 1. **Back up live DB & run automated tests first.**
    - Stop stale `tgtrunk` / `tgtrunkd` processes if they lock binaries or TDLib.
    - Copy `<local_data_dir>/local.db*` into a scratch directory; test migrations and live actions against the **copy** unless explicitly told to mutate live data.
