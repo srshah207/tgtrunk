@@ -502,6 +502,9 @@ pub async fn dispatch_action(
                 && let Some(bid) = state.transfers.retry_issue(&id)
                 && let Some(c) = &ctx.coordinator
             {
+                if let Some(rel) = transfer_rel_path(&id) {
+                    c.clear_session_skip(bid, &rel);
+                }
                 backend::spawn_sync_binding(Arc::clone(c), bid, ctx.msg_tx.clone());
             }
         }

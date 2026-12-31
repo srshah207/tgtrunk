@@ -31,6 +31,8 @@ pub struct LocalState {
     pub files: Vec<LocalFileInput>,
     pub os_skipped_nodes: HashSet<NodeId>,
     pub local_dismissed_nodes: HashSet<NodeId>,
+    /// Paths the user cancelled this session — leave local and remote untouched.
+    pub skipped_paths: HashSet<RelPath>,
 }
 
 /// Policy and clock inputs governing one planning pass.
@@ -174,7 +176,9 @@ pub fn plan_sync(
         .collect();
 
     for rel_path in all_paths {
-        if is_under_suppressed_prefix(rel_path, &suppressed_prefixes) {
+        if is_under_suppressed_prefix(rel_path, &suppressed_prefixes)
+            || local.skipped_paths.contains(rel_path)
+        {
             continue;
         }
         match (
@@ -1728,5 +1732,82 @@ mod tests {
             }]
         );
         assert_eq!(plan.warnings.len(), 1);
+    }
+
+    #[test]
+    fn skipped_paths_suppresses_remote_delete_under_mirror_policy() {
+        let node = test_node(641);
+        let synced = file_entry(
+            node,
+            "notes.txt",
+            9,
+            100,
+            test_sha('1'),
+            Some(MessageId::new(90)),
+        );
+        let mut skipped_paths = HashSet::new();
+        skipped_paths.insert(rel("notes.txt"));
+        let local = LocalState {
+            skipped_paths,
+            ..LocalState::default()
+        };
+        let remote = TreeSnapshot {
+            dirs: vec![],
+            files: vec![synced.clone()],
+        };
+        let opts = PlanOptions {
+            delete_policy: DeletePolicy::Mirror,
+            ..default_opts()
+        };
+
+        let plan = plan_sync(&local, &remote, &[synced], &opts);
+        assert_eq!(plan.actions, Vec::<SyncAction>::new());
+        assert_eq!(plan.blocked_deletes, Vec::<SyncAction>::new());
+    }
+
+    #[test]
+    fn skipped_paths_suppresses_remote_edit_overwrite_and_remote_delete_local() {
+        let node_edited = test_node(642);
+        let node_deleted = test_node(643);
+        let syn_edited = file_entry(
+            node_edited,
+            "edited.txt",
+            10,
+            100,
+            test_sha('a'),
+            Some(MessageId::new(91)),
+        );
+        let rem_edited = file_entry(
+            node_edited,
+            "edited.txt",
+            15,
+            200,
+            test_sha('b'),
+            Some(MessageId::new(92)),
+        );
+        let syn_deleted = file_entry(
+            node_deleted,
+            "gone.txt",
+            10,
+            100,
+            test_sha('c'),
+            Some(MessageId::new(93)),
+        );
+        let mut skipped_paths = HashSet::new();
+        skipped_paths.insert(rel("edited.txt"));
+        skipped_paths.insert(rel("gone.txt"));
+        let local = LocalState {
+            files: vec![local_file("gone.txt", 10, 100, Some(test_sha('c')))],
+            skipped_paths,
+            ..LocalState::default()
+        };
+        let remote = TreeSnapshot {
+            dirs: vec![],
+            files: vec![rem_edited],
+        };
+
+        let plan = plan_sync(&local, &remote, &[syn_edited, syn_deleted], &default_opts());
+        assert_eq!(plan.actions, Vec::<SyncAction>::new());
+        assert_eq!(plan.blocked_deletes, Vec::<SyncAction>::new());
     }
 }

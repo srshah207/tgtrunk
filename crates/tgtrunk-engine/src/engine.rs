@@ -733,6 +733,12 @@ where
         }
     }
 
+    pub fn clear_session_skip(&self, rel_path: &RelPath) {
+        if let Ok(mut state) = self.binding_state.lock() {
+            state.session_skipped.remove(rel_path);
+        }
+    }
+
     fn register_transfer_control(
         &self,
         rel_path: &RelPath,
@@ -1710,6 +1716,7 @@ where
 
         let mut dirs = Vec::new();
         let mut files = Vec::new();
+        let mut skipped_paths = HashSet::new();
         let mut to_hash = Vec::new();
         let mut resuming_uploads = Vec::new();
         let mut new_uploads = Vec::new();
@@ -1743,6 +1750,8 @@ where
             }
             if let Some(&(s, m)) = skip_snapshot.get(&entry.rel_path) {
                 if s == entry.size && m == entry.mtime {
+                    // Report cancelled paths explicitly so plan_sync leaves both sides untouched.
+                    skipped_paths.insert(entry.rel_path);
                     continue;
                 }
                 skip_snapshot.remove(&entry.rel_path);
@@ -1819,6 +1828,7 @@ where
                 files,
                 os_skipped_nodes: self.local_store.list_os_skipped()?,
                 local_dismissed_nodes: self.local_store.list_local_dismissed()?,
+                skipped_paths,
             },
             resuming_uploads,
             new_uploads,

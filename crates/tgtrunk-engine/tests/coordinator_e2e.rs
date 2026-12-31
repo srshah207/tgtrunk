@@ -3020,3 +3020,244 @@ async fn download_pipeline_supports_cancel_via_cancellable_transport() {
     assert_eq!(cancelled.lock().expect("lock").len(), 1);
     assert!(!root_b.path().join("movie.bin").exists());
 }
+
+#[tokio::test]
+async fn cancelled_edit_upload_does_not_delete_remote_under_mirror_delete_policy() {
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tgtrunk_model::{
+        AccountInfo, ChannelId, ChannelSummary, MessageId, PendingUploadInfo, RemoteMessage,
+        RemoteUpdate, TransferProgress,
+    };
+
+    struct HoldArmedUploadTransport {
+        inner: FakeTransport,
+        hold_armed: AtomicBool,
+        entered: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl Transport for HoldArmedUploadTransport {
+        async fn auth_login(&self) -> Result<(), TgTrunkError> {
+            self.inner.auth_login().await
+        }
+        async fn list_channels(&self) -> Result<Vec<ChannelSummary>, TgTrunkError> {
+            self.inner.list_channels().await
+        }
+        async fn create_private_channel(
+            &self,
+            title: &str,
+        ) -> Result<ChannelSummary, TgTrunkError> {
+            self.inner.create_private_channel(title).await
+        }
+        async fn get_pinned_message(
+            &self,
+            channel_id: ChannelId,
+        ) -> Result<Option<RemoteMessage>, TgTrunkError> {
+            self.inner.get_pinned_message(channel_id).await
+        }
+        async fn list_messages_after(
+            &self,
+            channel_id: ChannelId,
+            after_msg_id: MessageId,
+        ) -> Result<Vec<RemoteMessage>, TgTrunkError> {
+            self.inner
+                .list_messages_after(channel_id, after_msg_id)
+                .await
+        }
+        async fn list_pending_uploads(
+            &self,
+            channel_id: ChannelId,
+        ) -> Result<Vec<PendingUploadInfo>, TgTrunkError> {
+            self.inner.list_pending_uploads(channel_id).await
+        }
+        async fn upload_document(
+            &self,
+            channel_id: ChannelId,
+            path: &Path,
+            file_name: &str,
+            caption: &str,
+            progress: Option<mpsc::Sender<TransferProgress>>,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            self.inner
+                .upload_document(channel_id, path, file_name, caption, progress)
+                .await
+        }
+        async fn upload_document_cancellable(
+            &self,
+            channel_id: ChannelId,
+            path: &Path,
+            file_name: &str,
+            caption: &str,
+            progress: Option<mpsc::Sender<TransferProgress>>,
+            mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            if self.hold_armed.swap(false, Ordering::SeqCst) {
+                self.entered.notify_waiters();
+                if let Some(ref mut rx) = cancel {
+                    while !*rx.borrow_and_update() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    return Err(TgTrunkError::Cancelled);
+                }
+            }
+            self.inner
+                .upload_document(channel_id, path, file_name, caption, progress)
+                .await
+        }
+        async fn upload_bytes(
+            &self,
+            channel_id: ChannelId,
+            bytes: &[u8],
+            file_name: &str,
+            caption: &str,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            self.inner
+                .upload_bytes(channel_id, bytes, file_name, caption)
+                .await
+        }
+        async fn edit_message_media_bytes(
+            &self,
+            channel_id: ChannelId,
+            msg_id: MessageId,
+            bytes: &[u8],
+            file_name: &str,
+            caption: &str,
+        ) -> Result<RemoteMessage, TgTrunkError> {
+            self.inner
+                .edit_message_media_bytes(channel_id, msg_id, bytes, file_name, caption)
+                .await
+        }
+        async fn download_to_staging(
+            &self,
+            remote_file_id: &str,
+            file_id: Option<i32>,
+            progress: Option<mpsc::Sender<TransferProgress>>,
+        ) -> Result<PathBuf, TgTrunkError> {
+            self.inner
+                .download_to_staging(remote_file_id, file_id, progress)
+                .await
+        }
+        async fn remove_staged_file(&self, staged_path: &Path) -> Result<(), TgTrunkError> {
+            self.inner.remove_staged_file(staged_path).await
+        }
+        async fn delete_messages(
+            &self,
+            channel_id: ChannelId,
+            msg_ids: &[MessageId],
+        ) -> Result<(), TgTrunkError> {
+            self.inner.delete_messages(channel_id, msg_ids).await
+        }
+        async fn pin_message(
+            &self,
+            channel_id: ChannelId,
+            msg_id: MessageId,
+        ) -> Result<(), TgTrunkError> {
+            self.inner.pin_message(channel_id, msg_id).await
+        }
+        async fn is_premium(&self) -> Result<bool, TgTrunkError> {
+            self.inner.is_premium().await
+        }
+        async fn account_info(&self) -> Result<AccountInfo, TgTrunkError> {
+            self.inner.account_info().await
+        }
+        async fn log_out(&self) -> Result<(), TgTrunkError> {
+            self.inner.log_out().await
+        }
+        fn subscribe_updates(&self) -> tokio::sync::broadcast::Receiver<RemoteUpdate> {
+            self.inner.subscribe_updates()
+        }
+    }
+
+    let clock = Arc::new(FakeClock::new(1_766_809_000));
+    let transport = Arc::new(HoldArmedUploadTransport {
+        inner: FakeTransport::new((*clock).clone()),
+        hold_armed: AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+    });
+    let ch = transport
+        .create_private_channel("CancelEditDeleteBoth")
+        .await
+        .expect("ch");
+    let root = TempDir::new().expect("root");
+    let store = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("db"));
+    let next_peer = Arc::new(AtomicUsize::new(970));
+    let coord = Arc::new(MultiBindingCoordinator::new(
+        Arc::clone(&transport),
+        store,
+        clock,
+        local_fs_for,
+        move || {
+            let p = next_peer.fetch_add(1, Ordering::SeqCst) as u64;
+            Ok(Arc::new(LoroMetadataStore::new(p)?) as Arc<dyn MetadataStore>)
+        },
+        fast_config(),
+    ));
+    let binding = coord
+        .add_binding(
+            root.path(),
+            ch.id,
+            &ch.title,
+            Some(rel("Docs")),
+            SyncMode::Mirror,
+            DeletePolicy::Mirror,
+        )
+        .expect("add");
+
+    write_file(root.path(), "notes.txt", b"version-1");
+    let first = coord
+        .sync_binding(binding.binding_id)
+        .await
+        .expect("initial sync");
+    assert_eq!(first.uploaded, 1);
+    assert_eq!(transport.inner.deleted_msg_ids(), vec![]);
+
+    // Edit to v2 (different size) and cancel mid-upload.
+    write_file(
+        root.path(),
+        "notes.txt",
+        b"version-2-edited-with-more-bytes",
+    );
+    transport.hold_armed.store(true, Ordering::SeqCst);
+    let c_task = Arc::clone(&coord);
+    let handle = tokio::spawn(async move { c_task.sync_binding(binding.binding_id).await });
+    tokio::time::timeout(Duration::from_secs(2), transport.entered.notified())
+        .await
+        .expect("v2 upload entered");
+    coord.cancel_transfer(binding.binding_id, &rel("notes.txt"));
+    let cancelled_sync = handle.await.expect("join").expect("cancelled sync ok");
+    assert_eq!(cancelled_sync.uploaded, 0);
+
+    // Next passive sync must NOT mistake the cancelled edit for a local delete.
+    let second = coord
+        .sync_binding(binding.binding_id)
+        .await
+        .expect("passive sync after cancel");
+    assert_eq!(
+        second.deleted_remote, 0,
+        "cancelled edit must not delete remote v1 under DeletePolicy::Mirror"
+    );
+    assert_eq!(
+        transport.inner.deleted_msg_ids(),
+        vec![],
+        "remote v1 message must remain intact after cancelling v2"
+    );
+    assert_eq!(
+        second.uploaded, 0,
+        "cancelled v2 must stay skipped passively"
+    );
+    assert_eq!(
+        fs::read(root.path().join("notes.txt")).expect("read local"),
+        b"version-2-edited-with-more-bytes"
+    );
+
+    // Clearing that single file's session skip lets Retry upload v2 right away.
+    coord.clear_session_skip(binding.binding_id, &rel("notes.txt"));
+    let resumed = coord
+        .sync_binding(binding.binding_id)
+        .await
+        .expect("sync after clear_session_skip");
+    assert_eq!(resumed.uploaded, 1);
+}

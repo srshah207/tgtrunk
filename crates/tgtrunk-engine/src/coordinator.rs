@@ -317,6 +317,14 @@ where
         }
     }
 
+    pub fn clear_session_skip(&self, binding_id: BindingId, rel_path: &RelPath) {
+        if let Ok(runtimes) = self.lock_bindings()
+            && let Some(rt) = runtimes.get(&binding_id)
+        {
+            rt.engine.clear_session_skip(rel_path);
+        }
+    }
+
     pub fn pause_all_transfers(&self) {
         if let Ok(runtimes) = self.lock_bindings() {
             for rt in runtimes.values() {
@@ -1492,6 +1500,7 @@ async fn scan_local_for_preview(
         files,
         os_skipped_nodes: HashSet::new(),
         local_dismissed_nodes: HashSet::new(),
+        skipped_paths: HashSet::new(),
     })
 }
 
