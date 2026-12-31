@@ -27,9 +27,9 @@ pub fn render_general(
     t: &ThemeTokens,
 ) {
     let cards = Layout::vertical([
-        C::Length(6),
+        C::Length(4),
         C::Length(1),
-        C::Length(6),
+        C::Length(4),
         C::Length(1),
         C::Length(4),
         C::Min(0),
@@ -45,41 +45,46 @@ pub fn render_general(
         hits,
         t,
     );
-    MacCard::row_divider(f, Rect::new(b1.x, b1.y + 1, b1.width, 1), t);
-    toggle_row(
-        f,
-        Rect::new(b1.x, b1.y + 2, b1.width, 1),
-        "Pause sync on metered connections",
-        s.extra_prefs.pause_on_metered,
-        SettingsHitTarget::ToggleMetered,
-        hits,
-        t,
-    );
 
     let b2 = MacCard::render(f, cards[2], Some("NOTIFICATIONS"), t);
-    let notify_lbl = format!(
-        "Desktop notifications: {}",
-        s.extra_prefs.desktop_notify_mode.label()
+    let notify_modes = tgtrunk_model::DesktopNotifyMode::ALL;
+    let btn_specs: Vec<(tgtrunk_model::DesktopNotifyMode, ButtonVariant, u16)> = notify_modes
+        .iter()
+        .map(|&m| {
+            let v = if s.preferences.desktop_notify_mode == m {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Secondary
+            };
+            (m, v, MacButton::width(m.label(), v))
+        })
+        .collect();
+    let mut n_constraints = vec![C::Min(10)];
+    for &(_, _, w) in &btn_specs {
+        n_constraints.push(C::Length(1));
+        n_constraints.push(C::Length(w));
+    }
+    let nrow = Layout::horizontal(n_constraints).split(Rect::new(b2.x, b2.y, b2.width, 1));
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            "Desktop notifications",
+            Style::default().fg(t.text).bg(t.card_bg),
+        )),
+        nrow[0],
     );
-    toggle_row(
-        f,
-        Rect::new(b2.x, b2.y, b2.width, 1),
-        &notify_lbl,
-        s.extra_prefs.desktop_notify_mode.is_enabled(),
-        SettingsHitTarget::ToggleNotifyDone,
-        hits,
-        t,
-    );
-    MacCard::row_divider(f, Rect::new(b2.x, b2.y + 1, b2.width, 1), t);
-    toggle_row(
-        f,
-        Rect::new(b2.x, b2.y + 2, b2.width, 1),
-        "Warn when files exceed 2 GB limit",
-        s.extra_prefs.warn_over_2gb,
-        SettingsHitTarget::ToggleWarn2Gb,
-        hits,
-        t,
-    );
+    for (i, &(mode, variant, _)) in btn_specs.iter().enumerate() {
+        let slot = nrow[2 + i * 2];
+        MacButton::render_frame(
+            f,
+            slot,
+            mode.label(),
+            variant,
+            ButtonState::Normal,
+            t.card_bg,
+            t,
+        );
+        hits.push(slot, SettingsHitTarget::SetNotifyMode(mode));
+    }
 
     let b3 = MacCard::render(f, cards[4], Some("UPDATES"), t);
     let (upd, upd_color, primary_btn, secondary_btn) = match &s.update_state {
@@ -193,7 +198,7 @@ pub fn render_sync_rules(
     let def_body = MacCard::render(f, rows[0], Some("DEFAULTS FOR NEW FOLDERS"), t);
     let mode_lbl = format!(
         "{}  ▾",
-        super::policy_labels::storage_mode_short_label(s.extra_prefs.default_sync_mode)
+        super::policy_labels::storage_mode_short_label(s.preferences.default_sync_mode)
     );
     let del_lbl = format!(
         "{}  ▾",
@@ -580,16 +585,6 @@ pub fn render_appearance(
         hits,
         t,
     );
-    MacCard::row_divider(f, Rect::new(b3.x, b3.y + 3, b3.width, 1), t);
-    toggle_row(
-        f,
-        Rect::new(b3.x, b3.y + 4, b3.width, 1),
-        "Smooth animations",
-        s.extra_prefs.smooth_animations,
-        SettingsHitTarget::ToggleAnimations,
-        hits,
-        t,
-    );
 }
 
 pub fn render_storage(
@@ -745,19 +740,19 @@ pub fn render_technical(
         f,
         Rect::new(b_dev.x, b_dev.y, b_dev.width, 1),
         "Developer mode",
-        s.extra_prefs.developer_mode,
+        s.preferences.developer_mode,
         SettingsHitTarget::ToggleDeveloperMode,
         hits,
         t,
     );
     MacCard::row_divider(f, Rect::new(b_dev.x, b_dev.y + 1, b_dev.width, 1), t);
-    let cur = tgtrunk_engine::clamp_parallel_transfers(s.extra_prefs.parallel_transfers);
-    let dec_v = if s.extra_prefs.developer_mode && cur > tgtrunk_engine::MIN_PARALLEL_TRANSFERS {
+    let cur = tgtrunk_engine::clamp_parallel_transfers(s.preferences.parallel_transfers);
+    let dec_v = if s.preferences.developer_mode && cur > tgtrunk_engine::MIN_PARALLEL_TRANSFERS {
         ButtonVariant::Secondary
     } else {
         ButtonVariant::Disabled
     };
-    let inc_v = if s.extra_prefs.developer_mode && cur < tgtrunk_engine::MAX_PARALLEL_TRANSFERS {
+    let inc_v = if s.preferences.developer_mode && cur < tgtrunk_engine::MAX_PARALLEL_TRANSFERS {
         ButtonVariant::Secondary
     } else {
         ButtonVariant::Disabled
@@ -779,7 +774,7 @@ pub fn render_technical(
                 usize::from(row[0].width),
             ),
             Style::default()
-                .fg(if s.extra_prefs.developer_mode {
+                .fg(if s.preferences.developer_mode {
                     t.text
                 } else {
                     t.muted
@@ -793,7 +788,7 @@ pub fn render_technical(
         Paragraph::new(Line::styled(
             format!(" {cur} "),
             Style::default()
-                .fg(if s.extra_prefs.developer_mode {
+                .fg(if s.preferences.developer_mode {
                     t.text
                 } else {
                     t.muted

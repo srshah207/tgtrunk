@@ -397,3 +397,82 @@ fn general_updates_card_renders_all_states_and_action_buttons() {
         "Error must show error message and Retry button:\n{err}"
     );
 }
+
+#[test]
+fn open_add_sync_sheet_uses_saved_default_sync_mode() {
+    let mut s = sample_state();
+    s.preferences.default_sync_mode = SyncMode::OnDemand;
+    let mut ws = super::workspace::WorkspaceState::new();
+    ws.open_add_sync_sheet(&s);
+    assert_eq!(
+        ws.add_sync.sync_mode,
+        SyncMode::OnDemand,
+        "Add Sync sheet must initialize sync_mode from saved preferences"
+    );
+}
+
+#[test]
+fn general_notifications_renders_three_state_selector_updating_ssot() {
+    use tgtrunk_model::DesktopNotifyMode;
+
+    let s = sample_state();
+    let tech = TechnicalPaths {
+        data_dir: PathBuf::from(r"C:\data"),
+        db_path: PathBuf::from(r"C:\data\local.db"),
+        log_path: PathBuf::from(r"C:\data\tgtrunk.log"),
+        device_id: None,
+        tdlib_cache_bytes: 0,
+    };
+    let t = theme();
+    let mut hits = settings_macos::MacSettingsHits::default();
+    let mut term = Terminal::new(TestBackend::new(100, 26)).expect("term");
+    term.draw(|f| {
+        settings_macos::render(
+            f,
+            f.area(),
+            &s,
+            MacSettingsTab::General,
+            &tech,
+            &mut hits,
+            &t,
+        );
+    })
+    .expect("draw");
+    let txt: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    assert!(
+        txt.contains("Off") && txt.contains("Silent") && txt.contains("Sound"),
+        "expected Off | Silent | Sound buttons:\n{txt}"
+    );
+    assert!(
+        !txt.contains("metered") && !txt.contains("exceed 2 GB"),
+        "dead toggles must be removed:\n{txt}"
+    );
+
+    let mut tab = MacSettingsTab::General;
+    let act = settings_macos::handle_mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: hits_col(
+                &hits,
+                settings_macos::SettingsHitTarget::SetNotifyMode(DesktopNotifyMode::Sound),
+            ),
+            row: hits_row(
+                &hits,
+                settings_macos::SettingsHitTarget::SetNotifyMode(DesktopNotifyMode::Sound),
+            ),
+            modifiers: KeyModifiers::NONE,
+        },
+        &s,
+        &mut tab,
+        &hits,
+    );
+    assert!(
+        matches!(act, Some(Action::UpdatePreferences(p)) if p.desktop_notify_mode == DesktopNotifyMode::Sound)
+    );
+}

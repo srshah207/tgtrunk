@@ -910,7 +910,66 @@ fn default_true() -> bool {
     true
 }
 
-/// Persisted TUI appearance, default binding policy, and release-update state.
+fn default_parallel_transfers() -> usize {
+    2
+}
+
+/// Cross-OS desktop notification delivery preference (`Off | Silent | Sound`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopNotifyMode {
+    Off,
+    #[default]
+    Silent,
+    Sound,
+}
+
+impl DesktopNotifyMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Silent, Self::Sound];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Silent => "silent",
+            Self::Sound => "sound",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Silent => "Silent",
+            Self::Sound => "Sound",
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+impl fmt::Display for DesktopNotifyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for DesktopNotifyMode {
+    type Err = TgTrunkError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "off" => Ok(Self::Off),
+            "silent" => Ok(Self::Silent),
+            "sound" => Ok(Self::Sound),
+            _ => Err(TgTrunkError::InvalidState(format!(
+                "unknown desktop notify mode '{raw}'"
+            ))),
+        }
+    }
+}
+
+/// Single source of truth for persisted UI, policy-default, notification, and update settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPreferences {
     pub theme: ThemeBase,
@@ -924,6 +983,14 @@ pub struct UiPreferences {
     pub start_at_login: bool,
     #[serde(default = "default_true")]
     pub keep_old_versions: bool,
+    #[serde(default)]
+    pub desktop_notify_mode: DesktopNotifyMode,
+    #[serde(default)]
+    pub default_sync_mode: SyncMode,
+    #[serde(default)]
+    pub developer_mode: bool,
+    #[serde(default = "default_parallel_transfers")]
+    pub parallel_transfers: usize,
 }
 
 impl Default for UiPreferences {
@@ -940,6 +1007,10 @@ impl Default for UiPreferences {
             previous_version: None,
             start_at_login: true,
             keep_old_versions: true,
+            desktop_notify_mode: DesktopNotifyMode::Silent,
+            default_sync_mode: SyncMode::Mirror,
+            developer_mode: false,
+            parallel_transfers: default_parallel_transfers(),
         }
     }
 }

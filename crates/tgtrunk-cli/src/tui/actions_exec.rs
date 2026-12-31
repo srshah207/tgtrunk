@@ -88,6 +88,14 @@ pub async fn dispatch_action(
         Action::UpdatePreferences(prefs) => {
             state.preferences = *prefs;
             let _ = ctx.ws.save_ui_preferences(&state.preferences);
+            if let Some(c) = &ctx.coordinator {
+                let effective = if state.preferences.developer_mode {
+                    tgtrunk_engine::clamp_parallel_transfers(state.preferences.parallel_transfers)
+                } else {
+                    tgtrunk_engine::DEFAULT_PARALLEL_TRANSFERS
+                };
+                c.set_max_parallel_transfers(effective);
+            }
             ctx.refresh_theme(state);
         }
         Action::ResetAppearance => {
@@ -352,44 +360,6 @@ pub async fn dispatch_action(
             views
                 .workspace
                 .set_overlay(super::workspace::WorkspaceOverlay::None);
-        }
-        Action::ToggleExtraPref(key) => match key {
-            "metered" => state.extra_prefs.pause_on_metered = !state.extra_prefs.pause_on_metered,
-            "notify_done" => {
-                let next = state.extra_prefs.desktop_notify_mode.cycle();
-                state.extra_prefs.desktop_notify_mode = next;
-                state.extra_prefs.notify_on_complete = next.is_enabled();
-            }
-            "warn_2gb" => state.extra_prefs.warn_over_2gb = !state.extra_prefs.warn_over_2gb,
-            "animations" => {
-                state.extra_prefs.smooth_animations = !state.extra_prefs.smooth_animations;
-            }
-            "default_mode" => {
-                state.extra_prefs.default_sync_mode = match state.extra_prefs.default_sync_mode {
-                    SyncMode::Mirror => SyncMode::OnDemand,
-                    SyncMode::OnDemand => SyncMode::Mirror,
-                };
-            }
-            "developer_mode" => {
-                state.extra_prefs.developer_mode = !state.extra_prefs.developer_mode;
-                if !state.extra_prefs.developer_mode {
-                    let def = tgtrunk_engine::DEFAULT_PARALLEL_TRANSFERS;
-                    state.extra_prefs.parallel_transfers = def;
-                    if let Some(c) = &ctx.coordinator {
-                        c.set_max_parallel_transfers(def);
-                    }
-                }
-            }
-            _ => {}
-        },
-        Action::SetParallelTransfers(n) => {
-            if state.extra_prefs.developer_mode {
-                let clamped = tgtrunk_engine::clamp_parallel_transfers(n);
-                state.extra_prefs.parallel_transfers = clamped;
-                if let Some(c) = &ctx.coordinator {
-                    c.set_max_parallel_transfers(clamped);
-                }
-            }
         }
         Action::OpenSkippedFiles => {
             state.screen = ActiveScreen::Files;

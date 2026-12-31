@@ -26,6 +26,12 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!("../migrations/0008_keep_old_versions.up.sql")).down(include_str!(
             "../migrations/0008_keep_old_versions.down.sql"
         )),
+        M::up(include_str!(
+            "../migrations/0009_ui_preferences_ssot.up.sql"
+        ))
+        .down(include_str!(
+            "../migrations/0009_ui_preferences_ssot.down.sql"
+        )),
     ])
 }
 
@@ -66,7 +72,7 @@ mod tests {
             .expect("enable foreign keys");
         m.to_latest(&mut conn).expect("migrate to latest");
 
-        assert_eq!(user_version(&conn), 8);
+        assert_eq!(user_version(&conn), 9);
         assert_eq!(
             table_names(&conn),
             vec![
@@ -89,7 +95,7 @@ mod tests {
 
         m.to_latest(&mut conn)
             .expect("re-migrate to latest idempotently");
-        assert_eq!(user_version(&conn), 8);
+        assert_eq!(user_version(&conn), 9);
     }
 
     #[test]
@@ -700,8 +706,8 @@ mod tests {
         .expect("seed channel");
 
         crate::sqlite_store::run_migrations_with_fk_guard(&mut conn)
-            .expect("upgrade v6 -> v7 with FK guard");
-        assert_eq!(user_version(&conn), 8);
+            .expect("upgrade v6 -> latest with FK guard");
+        assert_eq!(user_version(&conn), 9);
         assert!(table_names(&conn).contains(&"snapshot_index".to_owned()));
 
         conn.execute(
@@ -728,8 +734,9 @@ mod tests {
         assert_eq!(user_version(&conn), 6);
         assert!(!table_names(&conn).contains(&"snapshot_index".to_owned()));
 
-        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn).expect("re-upgrade v6 -> v7");
-        assert_eq!(user_version(&conn), 8);
+        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn)
+            .expect("re-upgrade v6 -> latest");
+        assert_eq!(user_version(&conn), 9);
     }
 
     #[test]
@@ -750,8 +757,8 @@ mod tests {
         .expect("seed v7 ui_preferences");
 
         crate::sqlite_store::run_migrations_with_fk_guard(&mut conn)
-            .expect("upgrade v7 -> v8 with FK guard");
-        assert_eq!(user_version(&conn), 8);
+            .expect("upgrade v7 -> latest with FK guard");
+        assert_eq!(user_version(&conn), 9);
         let (keep, autostart, theme): (i64, i64, String) = conn
             .query_row(
                 "SELECT keep_old_versions, start_at_login, theme FROM ui_preferences WHERE singleton_id = 1",
@@ -773,8 +780,9 @@ mod tests {
             .expect("fk on");
         assert_eq!(user_version(&conn), 7);
 
-        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn).expect("re-upgrade v7 -> v8");
-        assert_eq!(user_version(&conn), 8);
+        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn)
+            .expect("re-upgrade v7 -> latest");
+        assert_eq!(user_version(&conn), 9);
         let autostart_after: i64 = conn
             .query_row(
                 "SELECT start_at_login FROM ui_preferences WHERE singleton_id = 1",
@@ -783,5 +791,56 @@ mod tests {
             )
             .expect("query start_at_login after round-trip");
         assert_eq!(autostart_after, 0);
+    }
+
+    #[test]
+    fn migrations_upgrade_populated_v8_to_v9_and_round_trips() {
+        let m = migrations();
+        m.validate().expect("migrations must be valid");
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("enable foreign keys");
+        m.to_version(&mut conn, 8).expect("migrate to v8");
+        conn.execute(
+            "UPDATE ui_preferences SET keep_old_versions = 0 WHERE singleton_id = 1",
+            [],
+        )
+        .expect("seed v8 row");
+
+        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn)
+            .expect("upgrade v8 -> v9 with FK guard");
+        assert_eq!(user_version(&conn), 9);
+        let (notify, mode, dev, par, keep): (String, String, i64, i64, i64) = conn
+            .query_row(
+                "SELECT desktop_notify_mode, default_sync_mode, developer_mode,
+                        parallel_transfers, keep_old_versions
+                 FROM ui_preferences WHERE singleton_id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .expect("query migrated v9 row");
+        assert_eq!(notify, "silent");
+        assert_eq!(mode, "mirror");
+        assert_eq!(dev, 0);
+        assert_eq!(par, 2);
+        assert_eq!(keep, 0);
+
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("fk off");
+        m.to_version(&mut conn, 8).expect("downgrade v9 -> v8");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("fk on");
+        assert_eq!(user_version(&conn), 8);
+
+        crate::sqlite_store::run_migrations_with_fk_guard(&mut conn).expect("re-upgrade v8 -> v9");
+        assert_eq!(user_version(&conn), 9);
     }
 }

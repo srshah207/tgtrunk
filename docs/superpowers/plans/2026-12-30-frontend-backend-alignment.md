@@ -67,7 +67,7 @@ TARGET (single owner)
   - Fix `spawn_apply_update` / `spawn_rollback_update` self-deadlock on TUI's own `tgtrunkd.lock` (`stop_external_daemon_any_version`).
   - Render `Updating`, `AfterUpdate`, and `Error` states + `Update Now` / `Roll Back` / `Retry` buttons in Sequoia Settings (`settings_macos_tabs.rs`).
   - **Follow-up (once a proper release process exists):** live-verify `Update Now`, `Downloading`, `Roll Back`, `Retry`, and real in-TUI upgrade/rollback against an actual newer GitHub Release.
-- [ ] **2.3 Fold `ExtraUiPrefs` into `UiPreferences` & apply `start_at_login` on boot** (~1–1.5 hrs)
+- [x] **2.3 Fold `ExtraUiPrefs` into `UiPreferences` & apply `start_at_login` on boot** — done (migration `0009`, SSOT + consumers).
   - Eliminate the shadow `ExtraUiPrefs` struct (`crates/tgtrunk-cli/src/tui/state.rs:137-162`): move real settings into `ui_preferences`/`UiPreferences` via migration, remove dead toggles, render `DesktopNotifyMode` as a 3-state selector (`Off | Silent | Sound`), and wire `default_sync_mode` into `AddSyncSheet`.
   - Apply saved `ui_preferences.start_at_login` inside `tgtrunkd` startup (`crates/tgtrunk-daemon/src/backend.rs:181-195,1530-1536`).
 - [ ] **2.4 Align TUI path, promotion, rule-update & GC parity** (~1.5 hrs)

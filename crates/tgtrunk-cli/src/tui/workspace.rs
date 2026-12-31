@@ -191,6 +191,7 @@ impl WorkspaceState {
     }
 
     pub fn open_add_sync_sheet(&mut self, state: &AppState) {
+        self.add_sync.sync_mode = state.preferences.default_sync_mode;
         self.add_sync.delete_policy = state.preferences.default_delete_policy;
         self.add_sync.error = None;
         if self.add_sync.folder_path.trim().is_empty() {

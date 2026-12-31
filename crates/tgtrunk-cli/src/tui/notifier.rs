@@ -5,37 +5,8 @@
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
 
+pub use tgtrunk_model::DesktopNotifyMode;
 use tgtrunk_model::TgTrunkError;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DesktopNotifyMode {
-    Off,
-    #[default]
-    Silent,
-    Sound,
-}
-
-impl DesktopNotifyMode {
-    pub const fn cycle(self) -> Self {
-        match self {
-            Self::Silent => Self::Sound,
-            Self::Sound => Self::Off,
-            Self::Off => Self::Silent,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::Silent => "Silent banner",
-            Self::Sound => "Sound",
-        }
-    }
-
-    pub const fn is_enabled(self) -> bool {
-        !matches!(self, Self::Off)
-    }
-}
 
 /// Mockable cross-platform desktop notification port.
 pub trait NotifierPort: Send + Sync {
@@ -193,13 +164,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn desktop_notify_mode_defaults_to_silent_and_cycles_cleanly() {
+    fn desktop_notify_mode_defaults_to_silent_and_round_trips_str() {
         assert_eq!(DesktopNotifyMode::default(), DesktopNotifyMode::Silent);
-        assert_eq!(DesktopNotifyMode::Silent.cycle(), DesktopNotifyMode::Sound);
-        assert_eq!(DesktopNotifyMode::Sound.cycle(), DesktopNotifyMode::Off);
-        assert_eq!(DesktopNotifyMode::Off.cycle(), DesktopNotifyMode::Silent);
+        for mode in DesktopNotifyMode::ALL {
+            assert_eq!(mode.as_str().parse::<DesktopNotifyMode>().ok(), Some(mode));
+        }
         assert!(!DesktopNotifyMode::Off.is_enabled());
         assert!(DesktopNotifyMode::Silent.is_enabled());
+        assert!(DesktopNotifyMode::Sound.is_enabled());
     }
 
     #[test]

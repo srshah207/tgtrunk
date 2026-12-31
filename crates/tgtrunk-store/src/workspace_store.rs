@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, types::Type};
 use tgtrunk_model::{
-    AppState, BindingId, ChannelId, ChannelRecord, DeletePolicy, DeviceId, FileEntry, LocalStore,
-    MessageId, NodeId, QueueJob, QueueJobId, QueueJobKind, RelPath, SyncBinding, SyncMode,
-    TgTrunkError, ThemeAccent, ThemeBase, UiCorners, UiDensity, UiPreferences, WorkspaceStore,
-    strip_verbatim_prefix,
+    AppState, BindingId, ChannelId, ChannelRecord, DeletePolicy, DesktopNotifyMode, DeviceId,
+    FileEntry, LocalStore, MessageId, NodeId, QueueJob, QueueJobId, QueueJobKind, RelPath,
+    SyncBinding, SyncMode, TgTrunkError, ThemeAccent, ThemeBase, UiCorners, UiDensity,
+    UiPreferences, WorkspaceStore, strip_verbatim_prefix,
 };
 
 use crate::sqlite_store::{
@@ -536,7 +536,8 @@ impl WorkspaceStore for SqliteWorkspaceStore {
             .query_row(
                 "SELECT theme, accent, density, corners, default_delete_policy,
                         last_seen_version, pending_release_notes, previous_version,
-                        start_at_login, keep_old_versions
+                        start_at_login, keep_old_versions, desktop_notify_mode,
+                        default_sync_mode, developer_mode, parallel_transfers
                  FROM ui_preferences WHERE singleton_id = 1",
                 [],
                 row_to_ui_preferences,
@@ -552,8 +553,9 @@ impl WorkspaceStore for SqliteWorkspaceStore {
             "INSERT INTO ui_preferences (
                 singleton_id, theme, accent, density, corners, default_delete_policy,
                 last_seen_version, pending_release_notes, previous_version,
-                start_at_login, keep_old_versions
-             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                start_at_login, keep_old_versions, desktop_notify_mode,
+                default_sync_mode, developer_mode, parallel_transfers
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(singleton_id) DO UPDATE SET
                 theme = excluded.theme,
                 accent = excluded.accent,
@@ -564,7 +566,11 @@ impl WorkspaceStore for SqliteWorkspaceStore {
                 pending_release_notes = excluded.pending_release_notes,
                 previous_version = excluded.previous_version,
                 start_at_login = excluded.start_at_login,
-                keep_old_versions = excluded.keep_old_versions",
+                keep_old_versions = excluded.keep_old_versions,
+                desktop_notify_mode = excluded.desktop_notify_mode,
+                default_sync_mode = excluded.default_sync_mode,
+                developer_mode = excluded.developer_mode,
+                parallel_transfers = excluded.parallel_transfers",
             params![
                 prefs.theme.as_str(),
                 prefs.accent.as_str(),
@@ -576,6 +582,10 @@ impl WorkspaceStore for SqliteWorkspaceStore {
                 prefs.previous_version,
                 i64::from(prefs.start_at_login),
                 i64::from(prefs.keep_old_versions),
+                prefs.desktop_notify_mode.as_str(),
+                sync_mode_to_str(prefs.default_sync_mode),
+                i64::from(prefs.developer_mode),
+                i64::try_from(prefs.parallel_transfers).unwrap_or(2),
             ],
         )
         .map_err(storage_err)?;
@@ -959,12 +969,23 @@ fn row_to_ui_preferences(row: &Row<'_>) -> rusqlite::Result<UiPreferences> {
     let previous_version: Option<String> = row.get(7)?;
     let start_at_login: i64 = row.get(8)?;
     let keep_old_versions: i64 = row.get(9)?;
+    let raw_notify_mode: String = row.get(10)?;
+    let raw_default_sync_mode: String = row.get(11)?;
+    let developer_mode: i64 = row.get(12)?;
+    let parallel_transfers: i64 = row.get(13)?;
 
     let delete_policy = str_to_delete_policy(&raw_delete_policy).ok_or_else(|| {
         rusqlite::Error::FromSqlConversionFailure(
             4,
             Type::Text,
             format!("unknown delete policy '{raw_delete_policy}'").into(),
+        )
+    })?;
+    let default_sync_mode = str_to_sync_mode(&raw_default_sync_mode).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            11,
+            Type::Text,
+            format!("unknown sync mode '{raw_default_sync_mode}'").into(),
         )
     })?;
 
@@ -979,6 +1000,10 @@ fn row_to_ui_preferences(row: &Row<'_>) -> rusqlite::Result<UiPreferences> {
         previous_version,
         start_at_login: start_at_login != 0,
         keep_old_versions: keep_old_versions != 0,
+        desktop_notify_mode: parse_from_sql::<DesktopNotifyMode>(&raw_notify_mode, 10)?,
+        default_sync_mode,
+        developer_mode: developer_mode != 0,
+        parallel_transfers: usize::try_from(parallel_transfers).unwrap_or(2).max(1),
     })
 }
 
@@ -1369,6 +1394,10 @@ mod tests {
             previous_version: Some("0.1.0".to_owned()),
             start_at_login: false,
             keep_old_versions: false,
+            desktop_notify_mode: DesktopNotifyMode::Sound,
+            default_sync_mode: SyncMode::OnDemand,
+            developer_mode: true,
+            parallel_transfers: 4,
         };
         ws.save_ui_preferences(&custom).expect("save custom prefs");
         assert_eq!(ws.load_ui_preferences().expect("load custom prefs"), custom);

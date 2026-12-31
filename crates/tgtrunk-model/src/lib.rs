@@ -27,10 +27,11 @@ pub use ports::{
 };
 pub use types::{
     AccountInfo, AppState, BindingEvent, BindingId, BindingStatus, BindingUpdate, ChannelId,
-    ChannelRecord, ChannelSummary, DeletePolicy, DeviceId, DirEntry, DryRunPreview,
-    EvictionSummary, FileEntry, LocalScanEntry, MAX_FILE_BYTES_FREE, MAX_FILE_BYTES_PREMIUM,
-    MessageId, NodeId, NodeKind, PendingUploadInfo, QueueJob, QueueJobId, QueueJobKind,
-    QueuedTransferItem, RelPath, RemoteMessage, RemoteUpdate, ScanResult, Sha256Hex, SyncBinding,
-    SyncEvent, SyncMode, SyncSide, ThemeAccent, ThemeBase, TransferDirection, TransferProgress,
-    TreeSnapshot, UiCorners, UiDensity, UiPreferences, max_file_bytes, strip_verbatim_prefix,
+    ChannelRecord, ChannelSummary, DeletePolicy, DesktopNotifyMode, DeviceId, DirEntry,
+    DryRunPreview, EvictionSummary, FileEntry, LocalScanEntry, MAX_FILE_BYTES_FREE,
+    MAX_FILE_BYTES_PREMIUM, MessageId, NodeId, NodeKind, PendingUploadInfo, QueueJob, QueueJobId,
+    QueueJobKind, QueuedTransferItem, RelPath, RemoteMessage, RemoteUpdate, ScanResult, Sha256Hex,
+    SyncBinding, SyncEvent, SyncMode, SyncSide, ThemeAccent, ThemeBase, TransferDirection,
+    TransferProgress, TreeSnapshot, UiCorners, UiDensity, UiPreferences, max_file_bytes,
+    strip_verbatim_prefix,
 };

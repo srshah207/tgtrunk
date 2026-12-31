@@ -65,9 +65,7 @@ pub enum SettingsHitTarget {
     AddFolder,
     NewChannel,
     ToggleLogin,
-    ToggleMetered,
-    ToggleNotifyDone,
-    ToggleWarn2Gb,
+    SetNotifyMode(tgtrunk_model::DesktopNotifyMode),
     CheckUpdates,
     StartUpdate,
     RollbackUpdate,
@@ -86,7 +84,6 @@ pub enum SettingsHitTarget {
     SetAccent(ThemeAccent),
     ToggleDensity,
     ToggleCorners,
-    ToggleAnimations,
     ClearCache,
     EvictUnused,
     ViewSkipped,
@@ -170,14 +167,22 @@ fn dispatch_target(
             next.start_at_login = !next.start_at_login;
             Some(Action::UpdatePreferences(Box::new(next)))
         }
-        SettingsHitTarget::ToggleMetered => Some(Action::ToggleExtraPref("metered")),
-        SettingsHitTarget::ToggleNotifyDone => Some(Action::ToggleExtraPref("notify_done")),
-        SettingsHitTarget::ToggleWarn2Gb => Some(Action::ToggleExtraPref("warn_2gb")),
-        SettingsHitTarget::ToggleAnimations => Some(Action::ToggleExtraPref("animations")),
+        SettingsHitTarget::SetNotifyMode(mode) => {
+            let mut next = state.preferences.clone();
+            next.desktop_notify_mode = mode;
+            Some(Action::UpdatePreferences(Box::new(next)))
+        }
         SettingsHitTarget::CheckUpdates => Some(Action::CheckUpdates),
         SettingsHitTarget::StartUpdate => Some(Action::StartUpdate),
         SettingsHitTarget::RollbackUpdate => Some(Action::RollbackUpdate),
-        SettingsHitTarget::CycleDefaultMode => Some(Action::ToggleExtraPref("default_mode")),
+        SettingsHitTarget::CycleDefaultMode => {
+            let mut next = state.preferences.clone();
+            next.default_sync_mode = match next.default_sync_mode {
+                SyncMode::Mirror => SyncMode::OnDemand,
+                SyncMode::OnDemand => SyncMode::Mirror,
+            };
+            Some(Action::UpdatePreferences(Box::new(next)))
+        }
         SettingsHitTarget::CycleDefaultDelete => {
             let mut next = state.preferences.clone();
             next.default_delete_policy = match next.default_delete_policy {
@@ -238,16 +243,25 @@ fn dispatch_target(
         SettingsHitTarget::ViewSkipped => Some(Action::OpenSkippedFiles),
         SettingsHitTarget::OpenLogFolder => Some(Action::OpenLogFolder),
         SettingsHitTarget::CopyDiagnostics => Some(Action::CopyDiagnostics),
-        SettingsHitTarget::ToggleDeveloperMode => Some(Action::ToggleExtraPref("developer_mode")),
-        SettingsHitTarget::ParallelTransfersDec => state.extra_prefs.developer_mode.then(|| {
-            Action::SetParallelTransfers(tgtrunk_engine::clamp_parallel_transfers(
-                state.extra_prefs.parallel_transfers.saturating_sub(1),
-            ))
+        SettingsHitTarget::ToggleDeveloperMode => {
+            let mut next = state.preferences.clone();
+            next.developer_mode = !next.developer_mode;
+            if !next.developer_mode {
+                next.parallel_transfers = tgtrunk_engine::DEFAULT_PARALLEL_TRANSFERS;
+            }
+            Some(Action::UpdatePreferences(Box::new(next)))
+        }
+        SettingsHitTarget::ParallelTransfersDec => state.preferences.developer_mode.then(|| {
+            let mut next = state.preferences.clone();
+            next.parallel_transfers =
+                tgtrunk_engine::clamp_parallel_transfers(next.parallel_transfers.saturating_sub(1));
+            Action::UpdatePreferences(Box::new(next))
         }),
-        SettingsHitTarget::ParallelTransfersInc => state.extra_prefs.developer_mode.then(|| {
-            Action::SetParallelTransfers(tgtrunk_engine::clamp_parallel_transfers(
-                state.extra_prefs.parallel_transfers.saturating_add(1),
-            ))
+        SettingsHitTarget::ParallelTransfersInc => state.preferences.developer_mode.then(|| {
+            let mut next = state.preferences.clone();
+            next.parallel_transfers =
+                tgtrunk_engine::clamp_parallel_transfers(next.parallel_transfers.saturating_add(1));
+            Action::UpdatePreferences(Box::new(next))
         }),
     }
 }

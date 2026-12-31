@@ -465,8 +465,8 @@ fn home_plus_sync_is_apple_blue_even_on_ink_theme() {
 fn technical_info_developer_mode_controls_parallel_transfers_default_two_clamped_one_to_four() {
     let t = graphite();
     let (mut s, v, _, _) = seeded_syncing_app();
-    assert!(!s.extra_prefs.developer_mode);
-    assert_eq!(s.extra_prefs.parallel_transfers, 2);
+    assert!(!s.preferences.developer_mode);
+    assert_eq!(s.preferences.parallel_transfers, 2);
 
     let mut hits = MacSettingsHits::default();
     let mut term = Terminal::new(TestBackend::new(120, 30)).expect("term");
@@ -528,9 +528,9 @@ fn technical_info_developer_mode_controls_parallel_transfers_default_two_clamped
             &mut cur,
             &hits,
         ),
-        Some(Action::ToggleExtraPref("developer_mode"))
+        Some(Action::UpdatePreferences(p)) if p.developer_mode
     ));
-    s.extra_prefs.developer_mode = true;
+    s.preferences.developer_mode = true;
     term.draw(|f| {
         settings_macos::render(
             f,
@@ -558,7 +558,7 @@ fn technical_info_developer_mode_controls_parallel_transfers_default_two_clamped
             &mut cur,
             &hits,
         ),
-        Some(Action::SetParallelTransfers(3))
+        Some(Action::UpdatePreferences(p)) if p.parallel_transfers == 3
     ));
     let dec_r = hits
         .rect_of(SettingsHitTarget::ParallelTransfersDec)
@@ -575,7 +575,7 @@ fn technical_info_developer_mode_controls_parallel_transfers_default_two_clamped
             &mut cur,
             &hits,
         ),
-        Some(Action::SetParallelTransfers(1))
+        Some(Action::UpdatePreferences(p)) if p.parallel_transfers == 1
     ));
 }
 

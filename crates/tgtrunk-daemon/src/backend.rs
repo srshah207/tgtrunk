@@ -183,6 +183,12 @@ impl CoordinatorDaemonBackend {
 
     /// Starts `TDLib` automatically when API credentials already exist in the OS keychain.
     pub async fn bootstrap(self: &Arc<Self>) {
+        // Apply persisted start-at-login preference right on daemon boot so OS startup never drifts.
+        if let Ok(prefs) = self.ws.load_ui_preferences()
+            && let Err(err) = self.autostart.set_enabled(prefs.start_at_login)
+        {
+            warn!(enabled = prefs.start_at_login, error = %err, "failed to apply start_at_login on boot");
+        }
         let secrets = KeyringSecretStore::new(KEYRING_SERVICE);
         let has_creds = secrets.get(KEY_API_ID).ok().flatten().is_some()
             && secrets.get(KEY_API_HASH).ok().flatten().is_some();
@@ -2091,6 +2097,54 @@ mod tests {
         assert!(
             backend.runtime.read().await.live_mount.is_none(),
             "SignOut must clear rt.live_mount"
+        );
+    }
+
+    #[derive(Default)]
+    struct RecordingAutostart {
+        calls: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl AutoStartRegistrar for RecordingAutostart {
+        fn is_enabled(&self) -> Result<bool, TgTrunkError> {
+            Ok(self
+                .calls
+                .lock()
+                .expect("lock")
+                .last()
+                .copied()
+                .unwrap_or(true))
+        }
+        fn set_enabled(&self, enabled: bool) -> Result<(), TgTrunkError> {
+            self.calls.lock().expect("lock").push(enabled);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_applies_saved_start_at_login_preference() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ws = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("ws"));
+        let mut prefs = ws.load_ui_preferences().expect("load prefs");
+        prefs.start_at_login = false;
+        ws.save_ui_preferences(&prefs).expect("save prefs");
+        let autostart = Arc::new(RecordingAutostart::default());
+        let backend = Arc::new(
+            CoordinatorDaemonBackend::new(
+                temp.path().to_path_buf(),
+                "0.1.0",
+                ws,
+                Arc::clone(&autostart) as Arc<dyn AutoStartRegistrar>,
+                CancellationToken::new(),
+            )
+            .with_mount_provider(None),
+        );
+
+        backend.bootstrap().await;
+        assert_eq!(
+            *autostart.calls.lock().expect("lock"),
+            vec![false],
+            "daemon bootstrap must apply persisted start_at_login preference"
         );
     }
 }

@@ -109,8 +109,6 @@ pub enum Action {
     OpenCreateChannel,
     OpenSyncSettings(BindingId),
     UpdateBinding(Box<BindingUpdate>),
-    ToggleExtraPref(&'static str),
-    SetParallelTransfers(usize),
     OpenSkippedFiles,
     OpenLiveSync,
     OpenLogFolder,

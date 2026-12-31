@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use tgtrunk_model::{
     AccountInfo, BindingId, BindingStatus, ChannelId, MessageId, NodeId, RelPath, Sha256Hex,
-    SyncMode, ThemeAccent, ThemeBase, UiCorners, UiDensity, UiPreferences, strip_verbatim_prefix,
+    ThemeAccent, ThemeBase, UiCorners, UiDensity, UiPreferences, strip_verbatim_prefix,
 };
 
 use super::file_index::WorkspaceFileIndex;
@@ -133,34 +133,6 @@ pub enum ConnectionStatus {
     },
 }
 
-/// Extended UI toggles not stored in SQLite `0004` (avoids colliding with backend migrations).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtraUiPrefs {
-    pub pause_on_metered: bool,
-    pub notify_on_complete: bool,
-    pub desktop_notify_mode: super::notifier::DesktopNotifyMode,
-    pub warn_over_2gb: bool,
-    pub smooth_animations: bool,
-    pub default_sync_mode: SyncMode,
-    pub developer_mode: bool,
-    pub parallel_transfers: usize,
-}
-
-impl Default for ExtraUiPrefs {
-    fn default() -> Self {
-        Self {
-            pause_on_metered: false,
-            notify_on_complete: true,
-            desktop_notify_mode: super::notifier::DesktopNotifyMode::Silent,
-            warn_over_2gb: true,
-            smooth_animations: true,
-            default_sync_mode: SyncMode::Mirror,
-            developer_mode: false,
-            parallel_transfers: tgtrunk_engine::DEFAULT_PARALLEL_TRANSFERS,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct AppState {
     pub screen: ActiveScreen,
@@ -170,7 +142,6 @@ pub struct AppState {
     pub show_help: bool,
     pub show_technical_info: bool,
     pub preferences: UiPreferences,
-    pub extra_prefs: ExtraUiPrefs,
     pub bindings: Vec<BindingStatus>,
     pub file_rows: Vec<FileRow>,
     pub transfers: TransferTracker,
