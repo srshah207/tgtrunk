@@ -151,6 +151,28 @@ class HeadlessTuiSession:
                 return idx
         return None
 
+    def find_text_span(self, needle: str) -> tuple[int, int, int] | None:
+        """Returns `(row, start_col, end_col_exclusive)` for the first match."""
+        for idx, line in enumerate(self.lines()):
+            pos = line.find(needle)
+            if pos >= 0:
+                return (idx, pos, pos + len(needle))
+        return None
+
+    def cell_pixel_box(
+        self,
+        row: int,
+        col_start: int,
+        col_end: int,
+        pad_x: int = 10,
+        pad_y: int = 8,
+    ) -> tuple[int, int, int, int]:
+        x0 = pad_x + col_start * self.cell_w - 3
+        y0 = pad_y + row * self.cell_h - 2
+        x1 = pad_x + col_end * self.cell_w + 3
+        y1 = pad_y + (row + 1) * self.cell_h + 2
+        return (x0, y0, x1, y1)
+
     def find_colored_cell_on_row(
         self,
         row: int,

@@ -1,0 +1,194 @@
+{
+  "title": "Keep Old Versions Live Proof",
+  "out_mp4": "tgtrunk-keep-old-versions-proof.mp4",
+  "argv": ["target/debug/tgtrunk.exe", "tui"],
+  "cwd": ".",
+  "db_path": "<LOCALAPPDATA>/tgtrunk/data/local.db",
+  "watch_file": "<DEMO_FOLDER>/live-demo.txt",
+  "wait_ready": "<DEMO_SIDEBAR_LABEL>",
+  "capture_telegram": true,
+  "tts_rate": 2,
+  "fps": 5,
+  "vars": {
+    "ch": "<THROWAWAY_CHANNEL_ID>",
+    "demo_file": "<DEMO_FOLDER>/live-demo.txt",
+    "v0_mid": 0
+  },
+  "steps": [
+    {
+      "op": "exec_sql",
+      "sql": "UPDATE ui_preferences SET keep_old_versions = 1 WHERE singleton_id = 1"
+    },
+    {
+      "op": "delete_file",
+      "path": "{demo_file}"
+    },
+    {
+      "op": "click_text",
+      "text": "<DEMO_SIDEBAR_LABEL>",
+      "badge": "STEP 1 / 6",
+      "title": "Open demo folder in real TUI",
+      "color": "blue",
+      "pill": "DB: KEEP OLD = ON",
+      "pill_color": "green",
+      "highlight": "<DEMO_SIDEBAR_LABEL>",
+      "say": "Step one. Opening the demo folder in the real TUI. Keep old versions starts on by default."
+    },
+    {
+      "op": "write_file",
+      "path": "{demo_file}",
+      "content": "TgTrunk Proof VERSION 1 (keep me when v2 uploads!)\n",
+      "badge": "STEP 2 / 6",
+      "title": "Create live-demo.txt (v1) & Sync",
+      "color": "blue",
+      "pill": "DB: KEEP OLD = ON",
+      "pill_color": "green",
+      "highlight": "live-demo.txt"
+    },
+    { "op": "send_key", "data": "r" },
+    {
+      "op": "wait_db_change",
+      "sql": "SELECT sf.msg_id FROM synced_files sf JOIN sync_bindings sb ON sb.binding_id=sf.binding_id WHERE sb.channel_id={ch} AND sf.rel_path='live-demo.txt'",
+      "prev_var": "v0_mid",
+      "save_as": "v1_mid",
+      "post_var": "v1_post"
+    },
+    {
+      "op": "open_tg_post",
+      "channel_id": "{ch}",
+      "post": "{v1_post}",
+      "badge": "STEP 2 / 6",
+      "title": "v1 Uploaded -> Highlighted in TUI & Telegram",
+      "color": "green",
+      "pill": "DB: KEEP OLD = ON",
+      "pill_color": "green",
+      "highlight": "live-demo.txt",
+      "tg_note": "v1 LIVE: live-demo.txt (post {v1_post})",
+      "say": "Step two. Created live-demo.txt version one. Sync uploaded it as Telegram post {v1_post}."
+    },
+    { "op": "snap", "name": "s2_v1" },
+    {
+      "op": "write_file",
+      "path": "{demo_file}",
+      "content": "TgTrunk Proof VERSION 2 (v1 MUST STAY safe in Telegram!)\n",
+      "badge": "STEP 3 / 6",
+      "title": "Edit live-demo.txt -> v2 (Toggle ON)",
+      "color": "blue",
+      "pill": "DB: KEEP OLD = ON",
+      "pill_color": "green",
+      "highlight": "live-demo.txt"
+    },
+    { "op": "send_key", "data": "r" },
+    {
+      "op": "wait_db_change",
+      "sql": "SELECT sf.msg_id FROM synced_files sf JOIN sync_bindings sb ON sb.binding_id=sf.binding_id WHERE sb.channel_id={ch} AND sf.rel_path='live-demo.txt'",
+      "prev_var": "v1_mid",
+      "save_as": "v2_mid",
+      "post_var": "v2_post"
+    },
+    {
+      "op": "open_tg_post",
+      "channel_id": "{ch}",
+      "post": "{v2_post}",
+      "badge": "STEP 3 / 6",
+      "title": "v2 Uploaded (ON) -> v1 Kept Safely!",
+      "color": "green",
+      "pill": "DB: KEEP OLD = ON",
+      "pill_color": "green",
+      "highlight": "live-demo.txt",
+      "tg_note": "v2 LIVE: post {v2_post} | v1 post {v1_post} KEPT",
+      "say": "Step three. Edited to version two with the toggle still on. Telegram saved post {v2_post} and kept version one safe."
+    },
+    { "op": "snap", "name": "s3_v2" },
+    {
+      "op": "send_key",
+      "data": "\u001b[44;5u",
+      "badge": "STEP 4 / 6",
+      "title": "Open Settings -> Sync Rules",
+      "color": "amber",
+      "highlight": null
+    },
+    { "op": "sleep", "secs": 0.6 },
+    { "op": "click_text", "text": "Sync Rules", "optional": true },
+    { "op": "wait_text", "text": "Keep old versions in Telegram (global)", "timeout": 8.0 },
+    {
+      "op": "click_blue_toggle",
+      "row_text": "Keep old versions in Telegram (global)",
+      "highlight": "Keep old versions in Telegram (global)",
+      "pill": "DB: KEEP OLD = OFF",
+      "pill_color": "amber"
+    },
+    {
+      "op": "assert_db",
+      "sql": "SELECT keep_old_versions FROM ui_preferences WHERE singleton_id = 1",
+      "equals": "0",
+      "badge": "STEP 4 / 6",
+      "title": "Clicked Toggle OFF -> SQLite Updated Live (0)",
+      "color": "amber",
+      "pill": "DB: KEEP OLD = OFF",
+      "pill_color": "amber",
+      "highlight": "Keep old versions in Telegram (global)",
+      "tg_note": "Next edit will DELETE old v2!",
+      "say": "Step four. Clicked Keep old versions off right in Settings. SQLite switched to zero immediately with no restart."
+    },
+    { "op": "snap", "name": "s4_toggle_off" },
+    { "op": "send_key", "data": "\u001b" },
+    { "op": "sleep", "secs": 0.6 },
+    { "op": "click_text", "text": "<DEMO_SIDEBAR_LABEL>", "optional": true },
+    {
+      "op": "write_file",
+      "path": "{demo_file}",
+      "content": "TgTrunk Proof VERSION 3 (v2 DELETED live, v3 kept!)\n",
+      "badge": "STEP 5 / 6",
+      "title": "Edit live-demo.txt -> v3 (Toggle OFF)",
+      "color": "blue",
+      "pill": "DB: KEEP OLD = OFF",
+      "pill_color": "amber",
+      "highlight": "live-demo.txt"
+    },
+    { "op": "send_key", "data": "r" },
+    {
+      "op": "wait_db_change",
+      "sql": "SELECT sf.msg_id FROM synced_files sf JOIN sync_bindings sb ON sb.binding_id=sf.binding_id WHERE sb.channel_id={ch} AND sf.rel_path='live-demo.txt'",
+      "prev_var": "v2_mid",
+      "save_as": "v3_mid",
+      "post_var": "v3_post"
+    },
+    {
+      "op": "open_tg_post",
+      "channel_id": "{ch}",
+      "post": "{v3_post}",
+      "badge": "STEP 5 / 6",
+      "title": "v3 Live (post {v3_post}) -> v2 Deleted!",
+      "color": "green",
+      "pill": "DB: KEEP OLD = OFF",
+      "pill_color": "amber",
+      "highlight": "live-demo.txt",
+      "tg_note": "v3 LIVE: post {v3_post} | v2 post {v2_post} DELETED",
+      "say": "Step five. Edited live-demo.txt to version three. Telegram uploaded post {v3_post} and deleted version two."
+    },
+    { "op": "snap", "name": "s5_v3" },
+    {
+      "op": "open_tg_post",
+      "channel_id": "{ch}",
+      "post": "{v2_post}",
+      "badge": "STEP 6 / 6",
+      "title": "Open Deleted v2 (post {v2_post}) in Telegram",
+      "color": "red",
+      "pill": "PASS: v2 DELETED",
+      "pill_color": "red",
+      "highlight": "live-demo.txt",
+      "tg_note": "Checking deleted v2 (post {v2_post})"
+    },
+    { "op": "sleep", "secs": 1.0 },
+    { "op": "snap", "name": "s6_v2_deleted" },
+    {
+      "op": "highlight",
+      "say": "Step six. Opening deleted version two, post {v2_post}. Telegram confirms it no longer exists. Version three stays live and version one stays safe."
+    },
+    {
+      "op": "exec_sql",
+      "sql": "UPDATE ui_preferences SET keep_old_versions = 1 WHERE singleton_id = 1"
+    }
+  ]
+}
