@@ -22,7 +22,7 @@ use tgtrunk_model::{
     DaemonAuthStep, DaemonCommand, DaemonEvent, DaemonHandshake, DaemonHealth,
     DaemonProtocolVersion, DaemonResponse, DaemonStatus, DeletePolicy, DeviceId, FileSystem,
     HydrationState, MetadataStore, MountNodeState, NodeId, RelPath, SecretStore,
-    SnapshotIndexStore, SyncBinding, TgTrunkError, Transport, VirtualDriveProvider,
+    SnapshotIndexStore, SyncBinding, SyncMode, TgTrunkError, Transport, VirtualDriveProvider,
     VirtualMountEntry, WorkspaceStore,
 };
 use tgtrunk_secrets::{KEY_API_HASH, KEY_API_ID, KeyringSecretStore, get_or_create_tdlib_db_key};
@@ -1433,6 +1433,25 @@ fn err_reply(err: impl ToString) -> DaemonResponse {
     }
 }
 
+type SyncAllBatch = Vec<(BindingId, Result<tgtrunk_engine::SyncSummary, TgTrunkError>)>;
+
+fn format_sync_all_response(result: Result<SyncAllBatch, TgTrunkError>) -> DaemonResponse {
+    match result {
+        Ok(outcomes) => {
+            let failed: Vec<_> = outcomes
+                .into_iter()
+                .filter_map(|(_, r)| r.err().map(|e| e.to_string()))
+                .collect();
+            if failed.is_empty() {
+                DaemonResponse::Ack
+            } else {
+                err_reply(format!("sync failed: {}", failed.join("; ")))
+            }
+        }
+        Err(err) => err_reply(err),
+    }
+}
+
 async fn run_blocking<T, F>(work: F) -> Result<T, TgTrunkError>
 where
     T: Send + 'static,
@@ -1565,20 +1584,14 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
                 let Some(coord) = self.runtime.read().await.coordinator.clone() else {
                     return err_reply("Telegram not connected yet");
                 };
-                match coord.sync_all().await {
-                    Ok(outcomes) => {
-                        let failed: Vec<_> = outcomes
-                            .into_iter()
-                            .filter_map(|(_, r)| r.err().map(|e| e.to_string()))
-                            .collect();
-                        if failed.is_empty() {
-                            DaemonResponse::Ack
-                        } else {
-                            err_reply(format!("sync failed: {}", failed.join("; ")))
-                        }
-                    }
-                    Err(err) => err_reply(err),
-                }
+                format_sync_all_response(coord.sync_all().await)
+            }
+            DaemonCommand::SyncAllUserRequested => {
+                let Some(coord) = self.runtime.read().await.coordinator.clone() else {
+                    return err_reply("Telegram not connected yet");
+                };
+                // User-initiated sync clears in-session skips so cancelled files retry cleanly.
+                format_sync_all_response(coord.sync_all_user_requested().await)
             }
             DaemonCommand::SyncBinding { binding_id } => {
                 let Some(coord) = self.runtime.read().await.coordinator.clone() else {
@@ -1788,14 +1801,17 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
                     &draft.local_root,
                     self.runtime.read().await.coordinator.clone(),
                 ) {
-                    (Some(local_root), Some(c)) => c.add_binding(
-                        local_root,
-                        draft.channel_id,
-                        &draft.channel_title,
-                        draft.remote_prefix,
-                        draft.mode,
-                        draft.delete_policy,
-                    ),
+                    (Some(local_root), Some(c)) => {
+                        c.add_binding_with_promotion(
+                            local_root,
+                            draft.channel_id,
+                            &draft.channel_title,
+                            draft.remote_prefix,
+                            draft.mode,
+                            draft.delete_policy,
+                        )
+                        .await
+                    }
                     (local_root, _) => {
                         let binding = SyncBinding {
                             binding_id: BindingId::new(),
@@ -1850,6 +1866,52 @@ impl DaemonRequestHandler for CoordinatorDaemonBackend {
                     Ok(()) => DaemonResponse::Ack,
                     Err(err) => err_reply(err),
                 }
+            }
+            DaemonCommand::UpdateBinding(update) => {
+                let coord = self.runtime.read().await.coordinator.clone();
+                if let Some(c) = coord {
+                    return match c.update_binding_with_summary(update).await {
+                        Ok(out) => DaemonResponse::BindingUpdated(out),
+                        Err(err) => err_reply(err),
+                    };
+                }
+                let res = self.ws.get_binding(update.binding_id).and_then(|opt| {
+                    let Some(mut b) = opt else {
+                        return Err(TgTrunkError::NotFound("binding not found".to_owned()));
+                    };
+                    if b.remote_prefix != update.remote_prefix {
+                        return Err(TgTrunkError::InvalidState(
+                            "Telegram not connected yet".to_owned(),
+                        ));
+                    }
+                    let switched_to_mirror =
+                        b.sync_mode == SyncMode::OnDemand && update.sync_mode == SyncMode::Mirror;
+                    b.sync_mode = update.sync_mode;
+                    b.delete_policy = update.delete_policy;
+                    self.ws.update_binding(&b)?;
+                    Ok(tgtrunk_model::BindingUpdateOutcome {
+                        binding: b,
+                        prefix_changed: false,
+                        switched_to_mirror,
+                        eviction: None,
+                    })
+                });
+                match res {
+                    Ok(out) => DaemonResponse::BindingUpdated(out),
+                    Err(err) => err_reply(err),
+                }
+            }
+            DaemonCommand::ListRemoteFiles { binding_id } => {
+                let Some(coord) = self.runtime.read().await.coordinator.clone() else {
+                    return err_reply("Telegram not connected yet");
+                };
+                DaemonResponse::RemoteFiles(coord.list_remote_files(binding_id))
+            }
+            DaemonCommand::ListBlockedDeletePaths { binding_id } => {
+                let Some(coord) = self.runtime.read().await.coordinator.clone() else {
+                    return err_reply("Telegram not connected yet");
+                };
+                DaemonResponse::BlockedDeletePaths(coord.list_blocked_delete_paths(binding_id))
             }
             DaemonCommand::ResyncDismissed { binding_id } => {
                 let Some(coord) = self.runtime.read().await.coordinator.clone() else {
@@ -2147,5 +2209,93 @@ mod tests {
             vec![false],
             "daemon bootstrap must apply persisted start_at_login preference"
         );
+    }
+
+    #[tokio::test]
+    async fn nm_and_rule_commands_enforce_offline_guards_and_persist_non_rename_updates() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ws = Arc::new(SqliteWorkspaceStore::open_in_memory().expect("ws"));
+        let ch_id = ChannelId::new(-100_999);
+        ws.upsert_channel(&ChannelRecord {
+            channel_id: ch_id,
+            title: "Rules".to_owned(),
+            checkpoint_msg_id: None,
+            last_loro_vv: None,
+            last_snapshot_edit_date: 0,
+            last_seen_at: Some(1),
+        })
+        .expect("channel");
+        let bid = BindingId::new();
+        ws.create_binding(&SyncBinding {
+            binding_id: bid,
+            channel_id: ch_id,
+            local_root: Some(temp.path().to_path_buf()),
+            remote_prefix: Some(RelPath::parse("Docs").expect("rel")),
+            sync_mode: SyncMode::Mirror,
+            delete_policy: DeletePolicy::KeepRemote,
+            paused: false,
+            created_at: 1,
+        })
+        .expect("binding");
+        let backend = CoordinatorDaemonBackend::new(
+            temp.path().to_path_buf(),
+            "0.1.0",
+            Arc::clone(&ws),
+            Arc::new(NoopAutostart),
+            CancellationToken::new(),
+        )
+        .with_mount_provider(None);
+
+        assert!(matches!(
+            backend.handle_command(DaemonCommand::SyncAllUserRequested).await,
+            DaemonResponse::Error { message, .. } if message.contains("not connected")
+        ));
+        assert!(matches!(
+            backend
+                .handle_command(DaemonCommand::ListRemoteFiles { binding_id: bid })
+                .await,
+            DaemonResponse::Error { message, .. } if message.contains("not connected")
+        ));
+        assert!(matches!(
+            backend
+                .handle_command(DaemonCommand::ListBlockedDeletePaths { binding_id: bid })
+                .await,
+            DaemonResponse::Error { message, .. } if message.contains("not connected")
+        ));
+
+        // Offline prefix rename must refuse (cannot update Loro metadata without coordinator).
+        assert!(matches!(
+            backend
+                .handle_command(DaemonCommand::UpdateBinding(tgtrunk_model::BindingUpdate {
+                    binding_id: bid,
+                    sync_mode: SyncMode::OnDemand,
+                    delete_policy: DeletePolicy::KeepRemote,
+                    remote_prefix: Some(RelPath::parse("Renamed").expect("rel")),
+                    evict_synced_local_now: false,
+                }))
+                .await,
+            DaemonResponse::Error { message, .. } if message.contains("not connected")
+        ));
+
+        // Offline mode/policy update persists cleanly without requiring Telegram connection.
+        match backend
+            .handle_command(DaemonCommand::UpdateBinding(tgtrunk_model::BindingUpdate {
+                binding_id: bid,
+                sync_mode: SyncMode::OnDemand,
+                delete_policy: DeletePolicy::Mirror,
+                remote_prefix: Some(RelPath::parse("Docs").expect("rel")),
+                evict_synced_local_now: false,
+            }))
+            .await
+        {
+            DaemonResponse::BindingUpdated(out) => {
+                assert_eq!(out.binding.sync_mode, SyncMode::OnDemand);
+                assert_eq!(out.binding.delete_policy, DeletePolicy::Mirror);
+                assert!(!out.prefix_changed);
+                assert!(!out.switched_to_mirror);
+                assert!(out.eviction.is_none());
+            }
+            other => panic!("expected BindingUpdated, got {other:?}"),
+        }
     }
 }

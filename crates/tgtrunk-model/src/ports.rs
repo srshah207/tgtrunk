@@ -359,6 +359,7 @@ pub trait SyncDaemonClient: Send + Sync {
     async fn get_ui_preferences(&self) -> Result<UiPreferences, TgTrunkError>;
     async fn subscribe_events(&self) -> Result<mpsc::Receiver<DaemonEvent>, TgTrunkError>;
     async fn sync_all(&self) -> Result<(), TgTrunkError>;
+    async fn sync_all_user_requested(&self) -> Result<(), TgTrunkError>;
     async fn sync_binding(&self, binding_id: BindingId) -> Result<(), TgTrunkError>;
     async fn fetch_node(&self, binding_id: BindingId, node_id: NodeId) -> Result<(), TgTrunkError>;
     async fn pin_node(
@@ -395,6 +396,18 @@ pub trait SyncDaemonClient: Send + Sync {
         mode: SyncMode,
         delete_policy: DeletePolicy,
     ) -> Result<(), TgTrunkError>;
+    async fn update_binding(
+        &self,
+        update: crate::types::BindingUpdate,
+    ) -> Result<crate::types::BindingUpdateOutcome, TgTrunkError>;
+    async fn list_remote_files(
+        &self,
+        binding_id: BindingId,
+    ) -> Result<Vec<FileEntry>, TgTrunkError>;
+    async fn list_blocked_delete_paths(
+        &self,
+        binding_id: BindingId,
+    ) -> Result<Vec<RelPath>, TgTrunkError>;
     async fn resync_dismissed(&self, binding_id: BindingId) -> Result<(), TgTrunkError>;
     async fn remove_binding(&self, binding_id: BindingId) -> Result<bool, TgTrunkError>;
     async fn create_channel(&self, title: &str) -> Result<ChannelSummary, TgTrunkError>;

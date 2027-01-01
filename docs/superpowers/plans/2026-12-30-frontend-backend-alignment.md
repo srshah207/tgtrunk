@@ -83,7 +83,7 @@ TARGET (single owner)
 
 ## Phase 3 — Backend IPC Parity (`tgtrunkd` Full Owner, ~1–1.5 days)
 
-- [ ] **3.1 Expose N:M & rule APIs in `tgtrunkd` / IPC** (~2–3 hrs)
+- [x] **3.1 Expose N:M & rule APIs in `tgtrunkd` / IPC** — done.
   - Add/upgrade IPC commands for `add_binding_with_promotion`, `BindingUpdate`, `sync_all_user_requested`, `list_remote_files`, and `list_blocked_delete_paths` (replacing legacy calls in `crates/tgtrunk-daemon/src/backend.rs:1697-1824`).
 - [ ] **3.2 Expose transfer, eviction & auth APIs in `tgtrunkd` / IPC** (~2–3 hrs)
   - Expose `evict_binding_local_files`, `evict_single_file`, `pause_transfer`, `resume_transfer`, `cancel_transfer`, `clear_session_skip`, `pause_all`/`resume_all`, `set_max_parallel_transfers`, `resend_code`, and `request_qr_code_auth`.

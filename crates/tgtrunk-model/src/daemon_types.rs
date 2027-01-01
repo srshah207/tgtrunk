@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
-    AccountInfo, BindingEvent, BindingId, BindingStatus, ChannelId, ChannelSummary, DeletePolicy,
-    DryRunPreview, FileEntry, NodeId, RelPath, SyncBinding, SyncMode, UiPreferences,
+    AccountInfo, BindingEvent, BindingId, BindingStatus, BindingUpdate, BindingUpdateOutcome,
+    ChannelId, ChannelSummary, DeletePolicy, DryRunPreview, FileEntry, NodeId, RelPath,
+    SyncBinding, SyncMode, UiPreferences,
 };
 
 /// Wire protocol version checked on every IPC handshake before commands are accepted.
@@ -108,6 +109,7 @@ pub enum DaemonCommand {
     ListDismissedCounts,
     GetUiPreferences,
     SyncAll,
+    SyncAllUserRequested,
     SyncBinding {
         binding_id: BindingId,
     },
@@ -151,6 +153,13 @@ pub enum DaemonCommand {
         mode: SyncMode,
         delete_policy: DeletePolicy,
     },
+    UpdateBinding(BindingUpdate),
+    ListRemoteFiles {
+        binding_id: BindingId,
+    },
+    ListBlockedDeletePaths {
+        binding_id: BindingId,
+    },
     ResyncDismissed {
         binding_id: BindingId,
     },
@@ -193,6 +202,9 @@ pub enum DaemonResponse {
     DismissedCounts(Vec<(BindingId, usize)>),
     UiPreferences(UiPreferences),
     Binding(SyncBinding),
+    BindingUpdated(BindingUpdateOutcome),
+    RemoteFiles(Vec<FileEntry>),
+    BlockedDeletePaths(Vec<RelPath>),
     BindingRemoved(bool),
     Preview(DryRunPreview),
     Channel(ChannelSummary),

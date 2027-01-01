@@ -48,6 +48,33 @@ impl DaemonRequestHandler for TestHandler {
                 flood_wait_secs: None,
             }),
             DaemonCommand::SetAutostart { enabled } => DaemonResponse::Autostart(enabled),
+            DaemonCommand::UpdateBinding(update) => {
+                DaemonResponse::BindingUpdated(tgtrunk_model::BindingUpdateOutcome {
+                    binding: tgtrunk_model::SyncBinding {
+                        binding_id: update.binding_id,
+                        channel_id: tgtrunk_model::ChannelId::new(-100_123),
+                        local_root: None,
+                        remote_prefix: update.remote_prefix,
+                        sync_mode: update.sync_mode,
+                        delete_policy: update.delete_policy,
+                        paused: false,
+                        created_at: 0,
+                    },
+                    prefix_changed: true,
+                    switched_to_mirror: update.sync_mode == tgtrunk_model::SyncMode::Mirror,
+                    eviction: None,
+                })
+            }
+            DaemonCommand::ListRemoteFiles { .. } => DaemonResponse::RemoteFiles(Vec::new()),
+            DaemonCommand::ListBlockedDeletePaths { .. } => {
+                match tgtrunk_model::RelPath::parse("blocked/old.txt") {
+                    Ok(p) => DaemonResponse::BlockedDeletePaths(vec![p]),
+                    Err(err) => DaemonResponse::Error {
+                        message: err.to_string(),
+                        version_mismatch: None,
+                    },
+                }
+            }
             DaemonCommand::ShutdownForUpdate => {
                 let _ = self.events.send(DaemonEvent::ShuttingDown);
                 self.shutdown.cancel();
@@ -317,4 +344,101 @@ async fn list_cached_files_pages_through_all_entries_and_duplicate_bind_is_rejec
         .expect("symlinked socket parent dir must be rejected");
         assert!(err.to_string().to_ascii_lowercase().contains("symlink"));
     }
+}
+
+#[tokio::test]
+async fn nm_and_rule_commands_round_trip_across_fake_and_loopback() {
+    use tgtrunk_model::{BindingDraft, BindingUpdate, ChannelId, DeletePolicy, RelPath, SyncMode};
+
+    let fake = FakeDaemonClient::new(env!("CARGO_PKG_VERSION"));
+    let created = fake
+        .create_binding(BindingDraft {
+            local_root: None,
+            channel_id: ChannelId::new(-100_123),
+            channel_title: "Work".to_owned(),
+            remote_prefix: Some(RelPath::parse("Old").expect("rel")),
+            mode: SyncMode::OnDemand,
+            delete_policy: DeletePolicy::KeepRemote,
+        })
+        .await
+        .expect("fake create");
+    fake.sync_all_user_requested().await.expect("fake sync all");
+    let updated = fake
+        .update_binding(BindingUpdate {
+            binding_id: created.binding_id,
+            sync_mode: SyncMode::Mirror,
+            delete_policy: DeletePolicy::KeepRemote,
+            remote_prefix: Some(RelPath::parse("New").expect("rel")),
+            evict_synced_local_now: false,
+        })
+        .await
+        .expect("fake update_binding");
+    assert!(updated.prefix_changed);
+    assert!(updated.switched_to_mirror);
+    assert_eq!(
+        updated.binding.remote_prefix.as_ref().map(RelPath::as_str),
+        Some("New")
+    );
+    assert_eq!(
+        fake.list_remote_files(created.binding_id)
+            .await
+            .expect("fake remote files"),
+        Vec::new()
+    );
+    assert_eq!(
+        fake.list_blocked_delete_paths(created.binding_id)
+            .await
+            .expect("fake blocked paths"),
+        Vec::<RelPath>::new()
+    );
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let ep = unique_test_endpoint(&temp, "nm-rules");
+    let (events, _) = broadcast::channel(8);
+    let cancel = CancellationToken::new();
+    let handler: Arc<dyn DaemonRequestHandler> = Arc::new(TestHandler {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol: DaemonProtocolVersion::CURRENT,
+        events,
+        shutdown: cancel.clone(),
+    });
+    let srv = IpcDaemonServer::bind(ep.clone(), handler, cancel.clone())
+        .await
+        .expect("bind");
+    let srv_task = tokio::spawn(srv.run());
+    let client = IpcDaemonClient::connect(ep, env!("CARGO_PKG_VERSION"))
+        .await
+        .expect("connect");
+
+    client
+        .sync_all_user_requested()
+        .await
+        .expect("ipc sync_all_user_requested");
+    let ipc_updated = client
+        .update_binding(BindingUpdate {
+            binding_id: created.binding_id,
+            sync_mode: SyncMode::Mirror,
+            delete_policy: DeletePolicy::KeepRemote,
+            remote_prefix: Some(RelPath::parse("New").expect("rel")),
+            evict_synced_local_now: false,
+        })
+        .await
+        .expect("ipc update_binding");
+    assert!(ipc_updated.prefix_changed);
+    assert_eq!(
+        client
+            .list_remote_files(created.binding_id)
+            .await
+            .expect("ipc remote files"),
+        Vec::new()
+    );
+    assert_eq!(
+        client
+            .list_blocked_delete_paths(created.binding_id)
+            .await
+            .expect("ipc blocked paths"),
+        vec![RelPath::parse("blocked/old.txt").expect("rel")]
+    );
+    cancel.cancel();
+    let _ = srv_task.await;
 }

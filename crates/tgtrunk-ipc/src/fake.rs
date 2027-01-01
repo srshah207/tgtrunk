@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tgtrunk_model::{
-    AccountInfo, BindingDraft, BindingId, BindingStatus, CachedFileEntry, ChannelSummary,
-    DaemonAuthStep, DaemonEvent, DaemonHandshake, DaemonHealth, DaemonProtocolVersion,
-    DaemonStatus, DeletePolicy, DryRunPreview, NodeId, SyncBinding, SyncDaemonClient, SyncMode,
-    TgTrunkError, UiPreferences,
+    AccountInfo, BindingDraft, BindingId, BindingStatus, BindingUpdate, BindingUpdateOutcome,
+    CachedFileEntry, ChannelSummary, DaemonAuthStep, DaemonEvent, DaemonHandshake, DaemonHealth,
+    DaemonProtocolVersion, DaemonStatus, DeletePolicy, DryRunPreview, FileEntry, NodeId, RelPath,
+    SyncBinding, SyncDaemonClient, SyncMode, TgTrunkError, UiPreferences,
 };
 use tokio::sync::{RwLock, broadcast, mpsc};
 
@@ -17,6 +17,8 @@ struct FakeState {
     daemon_version: String,
     bindings: Vec<BindingStatus>,
     cached_files: HashMap<BindingId, Vec<CachedFileEntry>>,
+    remote_files: HashMap<BindingId, Vec<FileEntry>>,
+    blocked_delete_paths: HashMap<BindingId, Vec<RelPath>>,
     dismissed_counts: Vec<(BindingId, usize)>,
     channels: Vec<ChannelSummary>,
     prefs: UiPreferences,
@@ -28,6 +30,7 @@ struct FakeState {
     shutdown_calls: usize,
     set_autostart_calls: Vec<bool>,
     sync_all_calls: usize,
+    sync_all_user_calls: usize,
     sync_binding_calls: Vec<BindingId>,
     fetch_calls: Vec<(BindingId, NodeId)>,
     sign_out_calls: usize,
@@ -41,6 +44,8 @@ impl Default for FakeState {
             daemon_version: String::new(),
             bindings: Vec::new(),
             cached_files: HashMap::new(),
+            remote_files: HashMap::new(),
+            blocked_delete_paths: HashMap::new(),
             dismissed_counts: Vec::new(),
             channels: Vec::new(),
             prefs: UiPreferences::default(),
@@ -52,6 +57,7 @@ impl Default for FakeState {
             shutdown_calls: 0,
             set_autostart_calls: Vec::new(),
             sync_all_calls: 0,
+            sync_all_user_calls: 0,
             sync_binding_calls: Vec::new(),
             fetch_calls: Vec::new(),
             sign_out_calls: 0,
@@ -235,6 +241,11 @@ impl SyncDaemonClient for FakeDaemonClient {
         Ok(())
     }
 
+    async fn sync_all_user_requested(&self) -> Result<(), TgTrunkError> {
+        self.inner.write().await.sync_all_user_calls += 1;
+        Ok(())
+    }
+
     async fn sync_binding(&self, binding_id: BindingId) -> Result<(), TgTrunkError> {
         self.inner.write().await.sync_binding_calls.push(binding_id);
         Ok(())
@@ -355,6 +366,60 @@ impl SyncDaemonClient for FakeDaemonClient {
             b.binding.delete_policy = delete_policy;
         }
         Ok(())
+    }
+
+    async fn update_binding(
+        &self,
+        update: BindingUpdate,
+    ) -> Result<BindingUpdateOutcome, TgTrunkError> {
+        let mut st = self.inner.write().await;
+        let Some(status) = st
+            .bindings
+            .iter_mut()
+            .find(|s| s.binding.binding_id == update.binding_id)
+        else {
+            return Err(TgTrunkError::NotFound("binding not found".to_owned()));
+        };
+        let prefix_changed = status.binding.remote_prefix != update.remote_prefix;
+        let switched_to_mirror =
+            status.binding.sync_mode == SyncMode::OnDemand && update.sync_mode == SyncMode::Mirror;
+        status.binding.sync_mode = update.sync_mode;
+        status.binding.delete_policy = update.delete_policy;
+        status.binding.remote_prefix = update.remote_prefix;
+        Ok(BindingUpdateOutcome {
+            binding: status.binding.clone(),
+            prefix_changed,
+            switched_to_mirror,
+            eviction: None,
+        })
+    }
+
+    async fn list_remote_files(
+        &self,
+        binding_id: BindingId,
+    ) -> Result<Vec<FileEntry>, TgTrunkError> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .remote_files
+            .get(&binding_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn list_blocked_delete_paths(
+        &self,
+        binding_id: BindingId,
+    ) -> Result<Vec<RelPath>, TgTrunkError> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .blocked_delete_paths
+            .get(&binding_id)
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn resync_dismissed(&self, _binding_id: BindingId) -> Result<(), TgTrunkError> {

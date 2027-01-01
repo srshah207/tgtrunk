@@ -6,10 +6,10 @@ use async_trait::async_trait;
 use interprocess::local_socket::tokio::Stream as TokioStream;
 use interprocess::local_socket::traits::tokio::Stream as _;
 use tgtrunk_model::{
-    BindingDraft, BindingId, BindingStatus, CachedFilePage, ChannelSummary, DaemonCommand,
-    DaemonEvent, DaemonHandshake, DaemonProtocolVersion, DaemonResponse, DaemonStatus,
-    DeletePolicy, DryRunPreview, NodeId, SyncBinding, SyncDaemonClient, SyncMode, TgTrunkError,
-    UiPreferences,
+    BindingDraft, BindingId, BindingStatus, BindingUpdate, BindingUpdateOutcome, CachedFilePage,
+    ChannelSummary, DaemonCommand, DaemonEvent, DaemonHandshake, DaemonProtocolVersion,
+    DaemonResponse, DaemonStatus, DeletePolicy, DryRunPreview, FileEntry, NodeId, RelPath,
+    SyncBinding, SyncDaemonClient, SyncMode, TgTrunkError, UiPreferences,
 };
 use tokio::sync::{Mutex, mpsc};
 
@@ -242,6 +242,13 @@ impl SyncDaemonClient for IpcDaemonClient {
         }
     }
 
+    async fn sync_all_user_requested(&self) -> Result<(), TgTrunkError> {
+        match self.call(DaemonCommand::SyncAllUserRequested).await? {
+            DaemonResponse::Ack => Ok(()),
+            other => Err(unexpected("Ack", other)),
+        }
+    }
+
     async fn sync_binding(&self, binding_id: BindingId) -> Result<(), TgTrunkError> {
         match self.call(DaemonCommand::SyncBinding { binding_id }).await? {
             DaemonResponse::Ack => Ok(()),
@@ -393,6 +400,42 @@ impl SyncDaemonClient for IpcDaemonClient {
         {
             DaemonResponse::Ack => Ok(()),
             other => Err(unexpected("Ack", other)),
+        }
+    }
+
+    async fn update_binding(
+        &self,
+        update: BindingUpdate,
+    ) -> Result<BindingUpdateOutcome, TgTrunkError> {
+        match self.call(DaemonCommand::UpdateBinding(update)).await? {
+            DaemonResponse::BindingUpdated(out) => Ok(out),
+            other => Err(unexpected("BindingUpdated", other)),
+        }
+    }
+
+    async fn list_remote_files(
+        &self,
+        binding_id: BindingId,
+    ) -> Result<Vec<FileEntry>, TgTrunkError> {
+        match self
+            .call(DaemonCommand::ListRemoteFiles { binding_id })
+            .await?
+        {
+            DaemonResponse::RemoteFiles(files) => Ok(files),
+            other => Err(unexpected("RemoteFiles", other)),
+        }
+    }
+
+    async fn list_blocked_delete_paths(
+        &self,
+        binding_id: BindingId,
+    ) -> Result<Vec<RelPath>, TgTrunkError> {
+        match self
+            .call(DaemonCommand::ListBlockedDeletePaths { binding_id })
+            .await?
+        {
+            DaemonResponse::BlockedDeletePaths(paths) => Ok(paths),
+            other => Err(unexpected("BlockedDeletePaths", other)),
         }
     }
 
